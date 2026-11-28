@@ -1,0 +1,12 @@
+{
+  "repo": {
+    "allowedPaths": ["src"],
+    "protectedPaths": ["tests"],
+    "instructions": [],
+    "checks": [],
+    "maxToolCallsPerSlot": 80
+  },
+  "maxRounds": 10,
+  "maxCalls": 100,
+  "timeoutMs": 1200000
+}
