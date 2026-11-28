@@ -8,6 +8,7 @@ import type { FauxResponseFactory, Message } from "@earendil-works/pi-ai";
 import type { RoleTools } from "../src/pi/session.ts";
 import { parseConfig } from "../src/config.ts";
 import { BudgetExhausted, startRun } from "../src/run.ts";
+import { sha256 } from "../src/storage/runs.ts";
 
 test("Pi 1.7.0: real Agent, registry, faux requests, model override and projection gates", async (t) => {
   // Only skip absent top-level dependencies. Broken installs, wrong versions and API drift must fail.
@@ -85,6 +86,15 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal((await blocked.result).state, "budget_exhausted");
   assert.equal(faux.state.callCount, 3);
 
+  // A settled-budget violation cannot execute the tool request the provider already emitted.
+  let executed = 0;
+  faux.setResponses([toolReply("over-budget")]);
+  const overBudget = await startRun("pi-task-driven", parseConfig({ output, maxTokens: 1 }), {}, async (context) =>
+    createPiRoleRunner(host, context)({ role: "worker", cwd: output, prompt: "Read the fixture only if admitted", instructions: [],
+      tools: [{ ...tools[0]!, execute: async () => { executed++; return { content: [{ type: "text", text: "unexpected" }], details: {} }; } }], signal: context.signal }));
+  assert.equal((await overBudget.result).state, "budget_exhausted");
+  assert.equal(executed, 0);
+
   // Real native classifier registry path using a locally scripted provider, not the chat faux transport.
   const classifierProvider = "chungus-fixture-classifier";
   runtime.registerNativeProvider(createProvider({ id: classifierProvider, auth: { apiKey: { name: "Fixture", resolve: async () => ({ auth: {} }) } },
@@ -125,4 +135,32 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.match(await readFile(join(repositoryResult.directory, "attempts", "initial", "candidate", "change.patch"), "utf8"), /\+after/);
   assert.equal(await readFile(original, "utf8"), "before\n");
   assert.equal(git("status", "--porcelain"), "");
+
+  // A plain Pi agent interrupted after a settled tool batch must submit its candidate too.
+  faux.setResponses([fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "budgeted\n" }), { stopReason: "toolUse" })]);
+  const cappedRepo = await startRepository("pi-standard", parseConfig({ output, maxCalls: 1, repo: { allowedPaths: ["src"] } }),
+    { repo: source, task: "Update the value", pi: host });
+  const cappedResult = await cappedRepo.result;
+  assert.equal(cappedResult.state, "budget_exhausted");
+  const patch = await readFile(join(cappedResult.directory, "attempts", "initial", "candidate", "change.patch"), "utf8");
+  assert.match(patch, /\+budgeted/);
+  assert.equal((cappedResult.summary as { candidateSha256: string }).candidateSha256, sha256(patch));
+  assert.equal(await readFile(original, "utf8"), "before\n");
+
+  // The original GVS5H sequence must retain its completed code checkpoint after an equal call cutoff.
+  const { startReference } = await import("../src/run-reference.ts");
+  const taskFile = join(output, "reference-task.txt");
+  await writeFile(taskFile, "Print the integer one.");
+  faux.setResponses([
+    fauxAssistantMessage("### PLAN\nWrite the code\n### TASKS\n- Write solution"),
+    fauxAssistantMessage("### NOTES\nUse print\n### NEXT\n- Write solution"),
+    fauxAssistantMessage("### STATUS\ncontinue\n### NEXT\nWrite solution\n### TASKS\n- [todo] Write solution"),
+    fauxAssistantMessage("### STATUS\ndone\n### CODE\n\x60\x60\x60python\nprint(1)\n\x60\x60\x60\n### NOTES\nDone"),
+  ]);
+  const cappedReference = await startReference("gvs5h-v2", parseConfig({ output, maxCalls: 4 }), { taskFile, live: true, pi: host });
+  const referenceResult = await cappedReference.result;
+  assert.equal(referenceResult.state, "budget_exhausted", JSON.stringify(referenceResult.summary));
+  const code = await readFile(join(referenceResult.directory, "attempts", "initial", "candidate", "solution.py"), "utf8");
+  assert.equal(code, "print(1)");
+  assert.equal((referenceResult.summary as { candidateSha256: string }).candidateSha256, sha256(code));
 });

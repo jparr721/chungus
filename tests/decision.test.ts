@@ -7,7 +7,8 @@ import type { TestContext } from "node:test";
 import type { AssistantMessage, ClassifierContext, ClassifierResult, Context, ModelsClassifierOptions, ModelsSimpleStreamOptions, Usage } from "@earendil-works/pi-ai";
 import type { DecisionPolicy } from "../src/config.ts";
 import { parseConfig } from "../src/config.ts";
-import { createDecisionRanker, describeUsage, lexicalScores } from "../src/decision.ts";
+import { createDecisionRanker, describePiReply, describeUsage } from "../src/decision.ts";
+import { contextArtifact, lexicalScores, selectContext } from "../src/context.ts";
 import type { PiSession } from "../src/pi/session.ts";
 import type { RunContext } from "../src/run.ts";
 import { startRun } from "../src/run.ts";
@@ -65,7 +66,7 @@ test("disabled/heuristic decisions use no provider dispatch", async (t) => {
   const { result, events } = await fixture(t, async (run) => {
     assert.equal(createDecisionRanker(host(), run, { ...nativePolicy, mode: "disabled" }), undefined);
     const rank = createDecisionRanker(host(), run, { ...nativePolicy, mode: "heuristic" })!;
-    assert.deepEqual(await rank("context_relevance", query, candidates, signal), { a: 1, b: 0 });
+    assert.deepEqual(await rank("context_relevance", query, candidates, signal), {});
     assert.deepEqual(lexicalScores(query, candidates), { a: 1, b: 0 });
   });
   assert.equal(result.state, "completed");
@@ -98,7 +99,7 @@ test("invalid native score or missing usage is not trusted or reported as free",
   const adapter = host(() => ({ ...nativeResult({ item_0: { type: "bool", probability: 5 } }), usage: undefined }));
   const { result, events } = await fixture(t, async (run) => {
     const rank = createDecisionRanker(adapter, run, nativePolicy)!;
-    assert.deepEqual(await rank("context_compaction", query, candidates, signal), { a: 1, b: 0 });
+    assert.deepEqual(await rank("context_compaction", query, candidates, signal), {});
   });
   assert.equal(result.state, "completed");
   assert.equal(events.find(({ type }) => type === "decision")?.reason, "invalid_response");
@@ -137,6 +138,52 @@ test("fallback abstains on routing, continuation and effort; no lexical false po
   assert.equal(events.filter(({ type }) => type === "inference_start").length, 0);
 });
 
+test("context decision fallback runs exactly the direct heuristic instead of applying a classifier threshold", async (t) => {
+  const { result } = await fixture(t, async (run) => {
+    const rank = createDecisionRanker(host(), run, { ...nativePolicy, mode: "heuristic" })!;
+    const artifact = contextArtifact("Parser accepts tokens with unusual whitespace and comments before input processing");
+    const policy = { selection: "heuristic" as const, maxChars: 4000, compaction: "off" as const, observationChars: 1000,
+      recentObservations: 2, retrieve: false, retrievalLimit: 3, minScore: 0.9 };
+    const direct = await selectContext("required", "fix parser", [artifact], [], policy, signal);
+    const fallback = await selectContext("required", "fix parser", [artifact], [], { ...policy, selection: "decision" }, signal, rank);
+    assert.deepEqual(fallback, direct);
+    assert.deepEqual(direct.included, [artifact.id]);
+  });
+  assert.equal(result.state, "completed");
+});
+
+test("missing successful chat usage is unknown even with a priced catalog model", async (t) => {
+  const zero = { ...usage, input: 0, output: 0, totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const reply = { ...chatResult("nonempty answer"), usage: zero };
+  const price = { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 };
+  assert.equal((describePiReply(reply, price).usage as ReturnType<typeof describeUsage>).estimatedUsd, null);
+  assert.equal((describePiReply(reply, price).usage as ReturnType<typeof describeUsage>).totalTokens, null);
+  const { result } = await fixture(t, async (run) => {
+    await run.dispatch("worker", async () => reply, (message) => describePiReply(message, price));
+    assert.fail("Missing usage must stop a configured cost budget");
+  }, 10, 1);
+  assert.equal(result.state, "budget_exhausted");
+  const billed = { ...zero, cost: { ...zero.cost, total: 0.1, totalFromProvider: true } };
+  assert.equal(describeUsage(billed).billedUsd, 0.1);
+  assert.equal(describeUsage(billed).totalTokens, null);
+  assert.equal(describeUsage({ ...usage, totalTokens: 0 }).totalTokens, null);
+});
+
+test("context decision cache scopes do not change semantic query or reuse another revision", async (t) => {
+  const { result, events } = await fixture(t, async (run) => {
+    const rank = createDecisionRanker(host((context) => {
+      assert.equal(context.state.query, query);
+      return nativeResult();
+    }), run, nativePolicy)!;
+    await rank("context_relevance", query, candidates, signal, "revision-one");
+    await rank("context_relevance", query, candidates, signal, "revision-two");
+    await rank("context_relevance", query, candidates, signal, "revision-two");
+  });
+  assert.equal(result.state, "completed");
+  assert.deepEqual(events.filter(({ type }) => type === "decision").map(({ reason }) => reason), ["model", "model", "cache"]);
+});
+
 test("hard run cap propagates instead of falling back to a decision", async (t) => {
   const { result, events } = await fixture(t, async (run) => {
     const rank = createDecisionRanker(host(() => nativeResult()), run, nativePolicy)!;
@@ -158,7 +205,7 @@ test("an unpriced native classifier cannot bypass the settled cost gate", async 
   assert.equal(events.filter(({ type }) => type === "inference_end").length, 1);
   assert.equal(events.filter(({ type }) => type === "decision").length, 0);
   const receipt = events.find(({ type }) => type === "inference_end")?.usage;
-  assert.deepEqual(receipt, describeUsage(unpriced, true, false));
+  assert.deepEqual(receipt, describeUsage(unpriced, false));
 });
 
 test("aborted native response stops and does not score candidates", async (t) => {

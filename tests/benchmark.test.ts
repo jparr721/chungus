@@ -71,9 +71,11 @@ async function fixture(root: string) {
       order.push(`${task.id}:${condition.id}:${repetition}`);
       const directory = join(output, "run"), candidateDir = join(directory, "attempts", "initial", "candidate");
       await mkdir(candidateDir, { recursive: true });
-      await writeFile(join(candidateDir, "solution.py"), condition.id === "treatment" || task.id === "alpha" ? expected : "print(0)\n");
+      const code = condition.id === "treatment" || task.id === "alpha" ? expected : "print(0)\n";
+      await writeFile(join(candidateDir, "solution.py"), code);
       await writeFile(join(directory, "events.jsonl"), [...receipt("a", 0.25, null), { type: "run_end", calls: 1 }].map((event) => JSON.stringify(event)).join("\n"));
-      return { id: "offline-" + executes, mode: condition.mode, state: "completed", directory, summary: { status: "not_graded" } };
+      return { id: "offline-" + executes, mode: condition.mode, state: "completed", directory,
+        summary: { status: "not_graded", candidateSha256: sha256(code) } };
     },
     async grade(task, candidate) {
       grades++;
@@ -139,6 +141,31 @@ test("persisted candidate integrity is checked before reusing a result", async (
   await writeFile(candidate.path, "changed by something external");
   await assert.rejects(runBenchmark(options), /Frozen benchmark candidate changed/);
   assert.deepEqual(count(), { executes: 8, grades: 8 });
+});
+
+test("only declared digest-matching candidates from eligible terminal outcomes are graded", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "chungus-submission-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { options, count } = await fixture(root);
+  const report = await runBenchmark({ ...options, async execute(input, signal) {
+    const result = await options.execute(input, signal);
+    if (input.condition.id === "control") return { ...result, summary: { candidateSha256: "0".repeat(64) } };
+    return { ...result, state: "infra_error" };
+  } });
+  assert.equal(count().grades, 0);
+  assert.ok(report.attempts.every(({ grade }) => grade === "ungraded"));
+  assert.ok(report.attempts.filter(({ conditionId }) => conditionId === "control").every(({ errorStage }) => errorStage === "freeze"));
+});
+
+test("declared budget-exhausted candidates receive the same independent grading eligibility", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "chungus-budget-submission-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { options, count } = await fixture(root);
+  const report = await runBenchmark({ ...options, async execute(input, signal) {
+    return { ...await options.execute(input, signal), state: "budget_exhausted" };
+  } });
+  assert.equal(count().grades, 8);
+  assert.ok(report.attempts.every(({ candidate }) => candidate !== undefined));
 });
 
 test("repository manifest rejects mismatched commits and output under the source checkout before dispatch", async (t) => {

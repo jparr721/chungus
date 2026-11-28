@@ -63,7 +63,11 @@ function readWorkerResponse(stdout: Buffer): WorkerResponse {
   return response;
 }
 
-export function createPublicSampleVerifier(options: OciOptions) {
+export function sampleMatches(evidence: Pick<WorkerResponse, "status" | "exitCode">, got: string, expected: string, policy: "reference" | "strict"): boolean {
+  return got === expected && (policy === "reference" ? evidence.status !== "output_limit" : evidence.status === "exit" && evidence.exitCode === 0);
+}
+
+export function createPublicSampleVerifier(options: OciOptions, policy: "reference" | "strict" = "reference") {
   return async function verifyPublicSamples(
     code: string,
     tests: readonly PublicSample[],
@@ -91,7 +95,7 @@ export function createPublicSampleVerifier(options: OciOptions) {
 
       const { got, ...evidence } = readWorkerResponse(result.stdout);
       const expected = trimPython(sample.output);
-      const matches = evidence.status !== "output_limit" && got === expected;
+      const matches = sampleMatches(evidence, got, expected, policy);
       cases.push({ ...evidence, passed: matches });
       if (matches) passed += 1;
       else if (fail === null) fail = { input: prefix(sample.input, 600), expected: prefix(expected, 400), got: prefix(got, 400) };

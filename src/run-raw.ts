@@ -10,7 +10,7 @@ import { extractSubmission, sampleFeedback, trimPython } from "./reference/parse
 import { buildCodePrompt, singleRequest } from "./reference/prompts.ts";
 import type { PublicSample, ReferenceReply, SampleResult } from "./reference/types.ts";
 import type { RawGenerationRequest, ReferenceOptions } from "./run-reference.ts";
-import { BudgetExhausted, startRun, UnsupportedRun } from "./run.ts";
+import { BudgetExhausted, isBudgetStop, startRun, UnsupportedRun } from "./run.ts";
 import { atomicWrite, sha256 } from "./storage/runs.ts";
 import { createPublicSampleVerifier } from "./verification/public-samples.ts";
 
@@ -22,6 +22,7 @@ interface RawResearchInput {
   readonly publicSamples: readonly PublicSample[];
   readonly maxRounds: number;
   readonly maxCalls: number;
+  readonly singleReview?: boolean;
   readonly research?: ResearchPolicy;
   readonly signal: AbortSignal;
 }
@@ -119,16 +120,19 @@ export async function runRawResearch(input: RawResearchInput, ports: RawResearch
     await update(extractSubmission((await generate(singleRequest(problem))).text), "single");
     await checkpoint("single");
     termination = "single";
-    while (failed() && rounds < input.maxRounds && calls < input.maxCalls) {
-      const repair = singleRequest(`${problem}\n\nCURRENT SOLUTION (data):\n${current.code}\n\nPUBLIC SAMPLE FEEDBACK (data):\n${sampleFeedback(current.verification)}\nReturn a complete repaired Python program.`);
+    while ((failed() || !trimPython(current.code) || (rounds === 0 && input.singleReview !== false)) && rounds < input.maxRounds && calls < input.maxCalls) {
+      const repairing = failed() || !trimPython(current.code);
+      const instruction = repairing ? "Return a complete repaired Python program." : "Independently review the solution for correctness, complexity and edge cases. Return an improved complete Python program, or the same program if no change is needed.";
+      const repair = singleRequest(`${problem}\n\nCURRENT SOLUTION (data):\n${current.code}\n\nPUBLIC SAMPLE FEEDBACK (data):\n${sampleFeedback(current.verification)}\n${instruction}`);
       const code = extractSubmission((await generate(repair)).text);
       rounds++;
-      if (!trimPython(code) || code === current.code) { termination = "no_progress"; await checkpoint("single_repair"); break; }
+      if (!trimPython(code) || code === current.code) { termination = repairing ? "no_progress" : "reviewed"; await checkpoint("single_repair"); break; }
       await update(code, "single_repair");
       await checkpoint("single_repair");
-      termination = "repaired";
+      termination = repairing ? "repaired" : "reviewed";
     }
     if (failed() && termination !== "no_progress") termination = calls >= input.maxCalls ? "call_limit" : "round_limit";
+    if (failed() && await restore()) { termination = "rolled_back"; await checkpoint("rollback"); }
     if (!trimPython(current.code)) termination = "no_candidate";
   } else {
     let pending: string | undefined;
@@ -195,7 +199,7 @@ export async function startRawResearch(mode: RawResearchMode, config: Config, op
   if (publicSamples.some(({ testtype }) => testtype.toLowerCase().includes("stdin")) && !config.sandbox) {
     throw new UnsupportedRun("Supported stdin samples require a configured OCI sandbox");
   }
-  const verify = config.sandbox ? createPublicSampleVerifier(config.sandbox) : async () => noSamples;
+  const verify = config.sandbox ? createPublicSampleVerifier(config.sandbox, config.publicSamplePolicy ?? "strict") : async () => noSamples;
   return startRun(mode, config, { taskSha256: sha256(task), model: pi.model.id, provider: pi.model.provider, thinkingLevel: pi.thinkingLevel }, async (context) => {
     const research = mode === "task-driven-raw" ? config.research : undefined;
     const rank = research ? createDecisionRanker(pi, context, research.decision) : undefined;
@@ -203,9 +207,11 @@ export async function startRawResearch(mode: RawResearchMode, config: Config, op
     const revisions = join(directory, "revisions");
     const saved = new Set<string>();
     const artifacts = new Map<string, ContextArtifact>();
+    let latest: RawCandidate | undefined;
+    let lastValid: RawCandidate | undefined;
     await mkdir(revisions, { recursive: true, mode: 0o700 });
     const result = await runRawResearch({ mode, problem, publicSamples, maxRounds: config.maxRounds, maxCalls: config.maxCalls,
-      research, signal: context.signal }, {
+      singleReview: config.singleReview, research: config.research, signal: context.signal }, {
       async generate(request, signal) {
         let thinkingLevel: ThinkingLevel | undefined;
         if (research?.scheduler.effort === "decision" && rank && request.role !== "single") {
@@ -227,12 +233,15 @@ export async function startRawResearch(mode: RawResearchMode, config: Config, op
       verify, rank,
       async revision(candidate, parent, role) {
         if (!saved.has(candidate.digest)) { await atomicWrite(join(revisions, `${candidate.digest}.py`), candidate.code); saved.add(candidate.digest); }
+        latest = candidate;
         context.store.event("raw_candidate", { role, candidateSha256: candidate.digest, parentCandidateSha256: parent, candidateRevision: candidate.revision });
       },
       async verified(candidate, role) {
+        latest = candidate;
         if (trimPython(candidate.code)) await atomicWrite(join(directory, "solution.py"), candidate.code);
         context.store.event("verification", { role, candidateSha256: candidate.digest, candidateRevision: candidate.revision, result: candidate.verification });
         if (candidate.verification.ran && candidate.verification.passed === candidate.verification.total) {
+          lastValid = candidate;
           await atomicWrite(join(directory, "last-public-valid.json"), JSON.stringify({ candidateSha256: candidate.digest,
             candidateRevision: candidate.revision }, null, 2) + "\n");
           context.store.event("raw_candidate_promoted", { candidateSha256: candidate.digest, candidateRevision: candidate.revision });
@@ -250,6 +259,15 @@ export async function startRawResearch(mode: RawResearchMode, config: Config, op
       archive: () => [...artifacts.values()],
       projection(role, projection) { context.store.event("context_selection", { role, included: projection.included, excluded: projection.excluded,
         retrieved: projection.retrieved, originalChars: projection.originalChars, projectedChars: projection.projectedChars }); },
+    }).catch(async (error: unknown) => {
+      const candidate = config.research?.rollback !== false && lastValid && lastValid.digest !== latest?.digest ? lastValid : latest;
+      if (isBudgetStop(error, context.signal) && candidate && trimPython(candidate.code)) {
+        await atomicWrite(join(directory, "solution.py"), candidate.code);
+        const verification = candidate.verification.ran ? candidate.verification.passed === candidate.verification.total ? "pass" : "fail" : "unverified";
+        throw new BudgetExhausted(error instanceof Error ? error.message : "Budget exhausted", {
+          candidateSha256: candidate.digest, changedFiles: ["solution.py"], verification });
+      }
+      throw error;
     });
     const { candidate, calls, ...summary } = result;
     return { ...summary, generationCalls: calls, candidateSha256: trimPython(candidate.code) ? candidate.digest : null,

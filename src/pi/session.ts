@@ -96,6 +96,10 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
     const agent = new Agent({
       initialState: { model: selected.model, thinkingLevel: selected.thinkingLevel, systemPrompt, tools: [...input.tools] },
       toolExecution: "sequential",
+      async beforeToolCall() {
+        await settlement;
+        if (dispatchFailure || roleSignal.aborted) return { block: true, terminate: true, reason: "Inference or budget gate stopped this role" };
+      },
       async streamFn(model, context, options) {
         await settlement;
         if (dispatchFailure) throw dispatchFailure.error;

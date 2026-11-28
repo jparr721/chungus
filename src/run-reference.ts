@@ -5,9 +5,11 @@ import type { Config } from "./config.ts";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { PiSession } from "./pi/session.ts";
 import { describePiReply, resolvePiSession, sessionForRole } from "./pi/session.ts";
-import { runReference } from "./reference/index.ts";
+import { extractSubmission, runReference } from "./reference/index.ts";
+import { trimPython } from "./reference/parse.ts";
 import type { ReferenceInput, ReferenceMode, ReferencePorts, ReferenceReply, ReferenceRequest } from "./reference/index.ts";
-import { startRun, UnsupportedRun } from "./run.ts";
+import { BudgetExhausted, isBudgetStop, startRun, UnsupportedRun } from "./run.ts";
+import type { CandidateSubmission } from "./run.ts";
 import type { RunContext } from "./run.ts";
 import { atomicWrite, sha256 } from "./storage/runs.ts";
 import { createPublicSampleVerifier } from "./verification/public-samples.ts";
@@ -65,21 +67,35 @@ export async function startReference(mode: ReferenceMode, config: Config, option
   }
   const identity = { taskSha256: sha256(task), model: pi.model.id,
     provider: pi.model.provider, thinkingLevel: pi.thinkingLevel };
-  const verify: ReferencePorts["verify"] = config.sandbox ? createPublicSampleVerifier(config.sandbox) : async () => ({ ran: false });
+  const verify: ReferencePorts["verify"] = config.sandbox ? createPublicSampleVerifier(config.sandbox, config.publicSamplePolicy ?? "reference") : async () => ({ ran: false });
   return startRun(mode, config, identity, async (context) => {
+    const candidatePath = join(context.store.attempt, "candidate", "solution.py");
+    let latest: { code: string; verification: CandidateSubmission["verification"] } | undefined;
     const result = await runReference({ ...input, signal: context.signal }, {
       generate: (request, signal) => generateReferenceReply(pi, config, context, request, signal),
       verify,
       async checkpoint(checkpoint) {
         await context.ledger({ ...checkpoint.ledger }, { phase: checkpoint.phase, rounds: checkpoint.rounds,
           candidateRevision: checkpoint.candidateRevision });
+        if ("solution.py" in checkpoint.ledger) {
+          const code = extractSubmission("\x60\x60\x60python\n" + checkpoint.ledger["solution.py"].replace(/\r\n?/g, "\n") + "\n\x60\x60\x60");
+          const verified = checkpoint.verification?.candidateRevision === checkpoint.candidateRevision ? checkpoint.verification.result : undefined;
+          latest = trimPython(code) ? { code, verification: verified?.ran ? verified.passed === verified.total ? "pass" : "fail" : "unverified" } : undefined;
+        }
         if (checkpoint.phase === "verify" && checkpoint.verification) {
           const { candidateRevision, result } = checkpoint.verification;
           context.store.event("verification", { candidateRevision, result });
         }
       },
+    }).catch(async (error: unknown) => {
+      if (isBudgetStop(error, context.signal) && latest) {
+        await atomicWrite(candidatePath, latest.code);
+        throw new BudgetExhausted(error instanceof Error ? error.message : "Budget exhausted", {
+          candidateSha256: sha256(latest.code), changedFiles: ["solution.py"], verification: latest.verification });
+      }
+      throw error;
     });
-    if (result.submission) await atomicWrite(join(context.store.attempt, "candidate", "solution.py"), result.submission);
+    if (result.submission) await atomicWrite(candidatePath, result.submission);
     const verification = result.verification?.candidateRevision === result.candidateRevision ? result.verification : null;
     return { reason: result.reason, status: result.submission ? "not_graded" : "no_candidate", rounds: result.rounds,
       calls: result.nCalls, truncatedCalls: result.truncatedCalls, finishReason: result.finishReason,

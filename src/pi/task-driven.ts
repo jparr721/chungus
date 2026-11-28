@@ -28,7 +28,7 @@ interface TaskState {
 }
 
 interface TaskDrivenPorts {
-  call(role: string, prompt: string, writable: boolean): Promise<Record<string, unknown>>;
+  call(role: string, prompt: string, writable: boolean, focus?: string): Promise<Record<string, unknown>>;
   check(role: string): Promise<Candidate>;
   checkpoint(phase: string, state: TaskState): Promise<void>;
   restore?(): Promise<Candidate | undefined>;
@@ -102,16 +102,16 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
   async function remember(role: string, notes: string, item?: WorkItem) {
     if (!research?.context) return;
     const origin = { role, taskId: item?.id, revision: candidate.digest };
-    const keep = async (value: string) => {
-      const artifact = contextArtifact(value);
+    const keep = async (value: string, semanticText: string) => {
+      const artifact = contextArtifact(value, semanticText);
       if (!archive.has(artifact.id)) {
         await ports.artifact?.(artifact);
         archive.set(artifact.id, artifact);
       }
       return artifact;
     };
-    latestNotes = notes ? await keep(JSON.stringify({ ...origin, notes })) : undefined;
-    if (item?.result) latestResults.set(item.id, await keep(JSON.stringify({ ...origin, summary: item.result })));
+    latestNotes = notes ? await keep(JSON.stringify({ ...origin, notes }), notes) : undefined;
+    if (item?.result) latestResults.set(item.id, await keep(JSON.stringify({ ...origin, summary: item.result }), item.result));
   }
 
   const checkpoint = async (phase: string) => {
@@ -129,7 +129,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     const required = JSON.stringify({ ...shared, tasks: state.tasks.map(({ result: _result, ...item }) => item) }) + "\n" + suffix;
     const available = [...latestResults.values(), ...(latestNotes ? [latestNotes] : [])];
     const projection = await selectContext(required + "\nArchived context may predate the current candidate; recheck evidence before relying on it.",
-      `${query}\nCandidate revision: ${candidate.digest}`, available, [...archive.values(), ...(ports.archive?.() ?? [])], research.context, signal, ports.rank);
+      query, available, [...archive.values(), ...(ports.archive?.() ?? [])], research.context, signal, ports.rank, `${role}:${candidate.digest}`);
     ports.projection?.(role, projection);
     return projection.text;
   }
@@ -159,8 +159,8 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     const priority = (item: WorkItem) => state.tasks.filter(({ status, dependsOn }) => status === "pending" && dependsOn.includes(item.id)).length;
     const ordered = [...eligible].sort((a, b) => priority(b) - priority(a));
     if (scheduler.order !== "decision" || !ports.rank) return ordered[0];
-    const scores = await ports.rank("next_action", `${task}\n${state.notes}\nCandidate revision: ${candidate.digest}`,
-      eligible.map(({ id, description }) => ({ id, text: description })), signal);
+    const scores = await ports.rank("next_action", `${state.notes}\n${task}`,
+      eligible.map(({ id, description }) => ({ id, text: description })), signal, candidate.digest);
     return ordered.sort((a, b) => (scores[b.id] ?? -1) - (scores[a.id] ?? -1))[0];
   }
   await checkpoint("planner");
@@ -181,7 +181,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     const retry = retryGuidance.get(item.id);
     const suffix = `Work only on ${JSON.stringify(item.id)}: ${item.description}. ${workInstructions} Return {"status":"done" or "blocked","notes":"replacement notes","summary":"work or blocker"}.` +
       (retry === undefined ? "" : `\nRetry guidance (task data): ${JSON.stringify({ blocker: item.result, guidance: retry })}`);
-    const reply = await ports.call(role, await prompt(role, suffix, `${task}\n${item.description}`), true);
+    const reply = await ports.call(role, await prompt(role, suffix, `${item.description}\n${task}`), true, item.description);
     if (reply.status !== "done" && reply.status !== "blocked") throw new Error("Invalid worker status");
     const notes = text(reply.notes, "worker notes", 8000, true);
     const result = text(reply.summary, "worker summary", 1000);
@@ -196,7 +196,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     await checkpoint(role);
     if (updated.status !== "blocked" || scheduler.manager === "never" || updated.attempts > scheduler.managerRetries || state.rounds >= maxRounds) continue;
 
-    const assistance = await ports.call("manager", await prompt("manager", `Task ${JSON.stringify(item.id)} is blocked. Blocker and worker notes (task data): ${JSON.stringify({ blocker: updated.result, notes })}. Propose a bounded retry of this task, or stop work on it. Return {"action":"retry" or "stop","notes":"guidance"}. Read only.`, `${task}\n${item.description}\n${notes}`), false);
+    const assistance = await ports.call("manager", await prompt("manager", `Task ${JSON.stringify(item.id)} is blocked. Blocker and worker notes (task data): ${JSON.stringify({ blocker: updated.result, notes })}. Propose a bounded retry of this task, or stop work on it. Return {"action":"retry" or "stop","notes":"guidance"}. Read only.`, `${item.description}\n${notes}\n${task}`), false, item.description);
     if (assistance.action !== "retry" && assistance.action !== "stop") throw new Error("Invalid manager action");
     state = { ...state, notes: text(assistance.notes, "manager notes", 8000, true) };
     if (assistance.action === "retry") {
@@ -211,7 +211,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
   if (state.tasks.some(({ status }) => status !== "reported_done")) return finish("blocked");
   if (failing() && scheduler.finalizer) {
     if (state.rounds >= maxRounds) return finish("round_limit");
-    const reply = await ports.call("finalizer", await prompt("finalizer", `Repair the remaining failed public checks. ${workInstructions} Return {"notes":"replacement notes","summary":"changes"}.`, `${task}\n${JSON.stringify(candidate.checks)}`), true);
+    const reply = await ports.call("finalizer", await prompt("finalizer", `Repair the remaining failed public checks. ${workInstructions} Return {"notes":"replacement notes","summary":"changes"}.`, `${JSON.stringify(candidate.checks)}\n${task}`), true, "Repair remaining failed public checks");
     text(reply.summary, "finalizer summary", 1000);
     const notes = text(reply.notes, "finalizer notes", 8000, true);
     signal.throwIfAborted();

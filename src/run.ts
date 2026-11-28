@@ -5,21 +5,25 @@ import type { Mode, Config } from "./config.ts";
 import { atomicWrite, RunStore, sha256 } from "./storage/runs.ts";
 import type { RunState } from "./storage/runs.ts";
 
-interface VerifiedCandidate {
+export interface CandidateSubmission {
   readonly candidateSha256: string;
   readonly changedFiles: readonly string[];
-  readonly verification: "pass";
+  readonly verification: "pass" | "fail" | "unverified";
 }
 
 export class BudgetExhausted extends Error {
-  readonly verifiedCandidate: VerifiedCandidate | undefined;
+  readonly submission: CandidateSubmission | undefined;
 
-  constructor(message: string, verifiedCandidate?: VerifiedCandidate) {
+  constructor(message: string, submission?: CandidateSubmission) {
     super(message);
-    this.verifiedCandidate = verifiedCandidate;
+    this.submission = submission;
   }
 }
 export class UnsupportedRun extends Error {}
+
+export function isBudgetStop(error: unknown, signal: AbortSignal): boolean {
+  return signal.aborted ? signal.reason instanceof DOMException && signal.reason.name === "TimeoutError" : error instanceof BudgetExhausted;
+}
 
 export interface RunOutcome {
   readonly state: Exclude<RunState, "running">;
@@ -163,8 +167,10 @@ export async function startRun(
         : error instanceof UnsupportedRun ? "unsupported"
         : "infra_error";
       message = error instanceof Error ? error.message : "Unexpected run error";
-      const verifiedCandidate = state === "budget_exhausted" && error instanceof BudgetExhausted ? error.verifiedCandidate : undefined;
-      summary = { state, reason: message, ...(verifiedCandidate ? { verifiedCandidate } : {}) };
+      const submission = state === "budget_exhausted" && error instanceof BudgetExhausted ? error.submission : undefined;
+      // The deadline may fire just after execute returns its already-frozen submission.
+      const finished = state === "budget_exhausted" && summary && typeof summary === "object" ? summary : {};
+      summary = { ...finished, state, reason: message, ...(submission ?? {}) };
     } finally {
       clearInterval(cancelCheck);
     }

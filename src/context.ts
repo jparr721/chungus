@@ -14,10 +14,11 @@ export interface ContextPolicy {
 export interface ContextArtifact {
   readonly id: string;
   readonly text: string;
+  readonly semanticText?: string;
 }
 
 export type ContextRanker = (purpose: "context_relevance" | "context_compaction", query: string,
-  candidates: readonly ContextArtifact[], signal: AbortSignal) => Promise<Readonly<Record<string, number>>>;
+  candidates: readonly ContextArtifact[], signal: AbortSignal, scope?: string) => Promise<Readonly<Record<string, number>>>;
 
 export interface ContextProjection {
   readonly text: string;
@@ -28,8 +29,8 @@ export interface ContextProjection {
   readonly projectedChars: number;
 }
 
-export function contextArtifact(text: string): ContextArtifact {
-  return { id: createHash("sha256").update(text).digest("hex"), text };
+export function contextArtifact(text: string, semanticText?: string): ContextArtifact {
+  return { id: createHash("sha256").update(text).digest("hex"), text, ...(semanticText === undefined ? {} : { semanticText }) };
 }
 
 function distinct(artifacts: readonly ContextArtifact[]): ContextArtifact[] {
@@ -47,13 +48,21 @@ function terms(text: string): Set<string> {
   return new Set((text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []).filter((word) => word.length >= 3 && !stopWords.has(word)));
 }
 
+function overlap(wanted: ReadonlySet<string>, text: string): number {
+  const seen = terms(text);
+  return [...wanted].filter((word) => seen.has(word)).length / Math.max(1, wanted.size);
+}
+
+export function lexicalScores(query: string, candidates: readonly { id: string; text: string }[]): Readonly<Record<string, number>> {
+  const wanted = terms(query);
+  return Object.fromEntries(candidates.map(({ id, text }) => [id, overlap(wanted, text)]));
+}
+
 function relevance(query: string, candidates: readonly ContextArtifact[]): { artifact: ContextArtifact; score: number; exact: boolean; index: number }[] {
   const wanted = terms(query);
   return candidates.map((artifact, index) => {
     const exact = query.includes(artifact.id);
-    const seen = terms(artifact.text);
-    const matches = [...wanted].filter((word) => seen.has(word)).length;
-    return { artifact, exact, score: exact ? 1 : matches / Math.max(1, wanted.size), index };
+    return { artifact, exact, score: exact ? 1 : overlap(wanted, artifact.semanticText ?? artifact.text), index };
   }).sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score || b.index - a.index);
 }
 
@@ -64,12 +73,12 @@ export function retrieveContext(query: string, archive: readonly ContextArtifact
 }
 
 async function scores(purpose: Parameters<ContextRanker>[0], query: string, candidates: readonly ContextArtifact[],
-  signal: AbortSignal, rank?: ContextRanker): Promise<Readonly<Record<string, number>> | undefined> {
+  signal: AbortSignal, rank?: ContextRanker, scope?: string): Promise<Readonly<Record<string, number>> | undefined> {
   signal.throwIfAborted();
   if (!rank || !candidates.length) return undefined;
   // Give a classifier a bounded shortlist, not the complete archive.
-  const shortlist = candidates.slice(0, 16).map(({ id, text }) => ({ id, text: text.slice(0, 2000) }));
-  const result = await rank(purpose, query.slice(0, 4000), shortlist, signal);
+  const shortlist = candidates.slice(0, 16).map(({ id, text, semanticText }) => ({ id, text: (semanticText ?? text).slice(0, 2000) }));
+  const result = await rank(purpose, query.slice(0, 4000), shortlist, signal, scope);
   signal.throwIfAborted();
   // A malformed decision must not authorize arbitrary IDs or non-finite scores.
   if (!result || Object.keys(result).length !== shortlist.length || shortlist.some(({ id }) =>
@@ -84,7 +93,7 @@ function render(required: string, artifacts: readonly ContextArtifact[]): string
 
 /** Select optional handoff data only. Character limits are measured in JS string units, never claimed as tokens. */
 export async function selectContext(required: string, query: string, available: readonly ContextArtifact[],
-  archive: readonly ContextArtifact[], policy: ContextPolicy, signal: AbortSignal, rank?: ContextRanker): Promise<ContextProjection> {
+  archive: readonly ContextArtifact[], policy: ContextPolicy, signal: AbortSignal, rank?: ContextRanker, scope?: string): Promise<ContextProjection> {
   signal.throwIfAborted();
   if (!Number.isSafeInteger(policy.maxChars) || policy.maxChars < 1) throw new Error("Invalid context character budget");
   if (required.length > policy.maxChars) throw new Error("Required context exceeds the character budget");
@@ -100,7 +109,7 @@ export async function selectContext(required: string, query: string, available: 
   }
   const ranked = relevance(query, policy.selection === "full" ? previous : candidates);
   const decision = policy.selection === "decision" ? await scores("context_relevance", query,
-    ranked.map(({ artifact }) => artifact), signal, rank) : undefined;
+    ranked.map(({ artifact }) => artifact), signal, rank, scope) : undefined;
   if (decision) ranked.sort((a, b) => Number(b.exact) - Number(a.exact) ||
     Number(Object.hasOwn(decision, b.artifact.id)) - Number(Object.hasOwn(decision, a.artifact.id)) ||
     (decision[b.artifact.id] ?? b.score) - (decision[a.artifact.id] ?? a.score) || b.index - a.index);
@@ -124,6 +133,19 @@ type TextResult = MessageLike & { role: "toolResult"; toolCallId: string; isErro
 
 function object(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+/** Rank observations by the current tool/action, not solely the opening role prompt. */
+export function activeContextQuery(messages: readonly MessageLike[], task: string): string {
+  const latest = messages.findLast((message) => message.role === "assistant");
+  const actions: string[] = [], narrative: string[] = [];
+  if (Array.isArray(latest?.content)) for (const part of latest.content) {
+    if (!object(part)) continue;
+    if (part.type === "toolCall" && typeof part.name === "string") actions.push(part.name + " " + JSON.stringify(part.arguments ?? {}));
+    else if (part.type === "text" && typeof part.text === "string") narrative.push(part.text);
+  }
+  const active = [...actions, ...narrative].join("\n").slice(0, 2000);
+  return active ? `${active}\n${task}` : task;
 }
 
 function textResult(message: MessageLike): message is TextResult {
@@ -155,7 +177,7 @@ function mask(artifact: ContextArtifact, plain: string, maxChars: number, retrie
 
 /** Project old tool observations only, retaining every message role, tool-call ID, and original transcript. */
 export async function compactObservations<T extends MessageLike>(messages: readonly T[], query: string,
-  policy: ContextPolicy, signal: AbortSignal, rank?: ContextRanker) {
+  policy: ContextPolicy, signal: AbortSignal, rank?: ContextRanker, scope?: string) {
   signal.throwIfAborted();
   const originalChars = JSON.stringify(messages).length;
   const result = [...messages];
@@ -170,21 +192,17 @@ export async function compactObservations<T extends MessageLike>(messages: reado
     if (!textResult(message) || recent.has(index) || last.has(message.toolCallId)) return [];
     const plain = message.content.map(({ text }) => text).join("\n");
     if (plain.length <= policy.observationChars) return [];
-    const artifact = contextArtifact(JSON.stringify(message.content));
+    const artifact = contextArtifact(JSON.stringify(message.content), plain);
     const replacement = mask(artifact, plain, policy.observationChars, policy.retrieve);
     if (replacement === undefined || JSON.stringify([{ type: "text", text: replacement }]).length >= artifact.text.length) return [];
     return [{ message, index, artifact, replacement }];
   });
   const ranked = relevance(query, distinct(candidates.map(({ artifact }) => artifact)));
   const decision = policy.compaction === "decision" ? await scores("context_compaction", query,
-    ranked.map(({ artifact }) => artifact), signal, rank) : undefined;
-  const lexical = new Map(ranked.map(({ artifact, score }) => [artifact.id, score]));
+    ranked.map(({ artifact }) => artifact), signal, rank, scope) : undefined;
   const archived: ContextArtifact[] = [];
   for (const { message, index, artifact, replacement } of candidates) {
-    if (policy.compaction === "decision") {
-      const score = decision?.[artifact.id];
-      if (query.includes(artifact.id) || (score === undefined ? (lexical.get(artifact.id) ?? 0) > 0 : score >= policy.minScore)) continue;
-    }
+    if (query.includes(artifact.id) || (decision?.[artifact.id] ?? -1) >= policy.minScore) continue;
     result[index] = { ...message, content: [{ type: "text", text: replacement }] } as T;
     archived.push(artifact);
   }

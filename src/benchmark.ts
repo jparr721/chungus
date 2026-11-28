@@ -263,15 +263,22 @@ async function prepare(options: BenchmarkOptions) {
 function candidateFilename(mode: Mode): string { return mode.startsWith("pi-") ? "change.patch" : "solution.py"; }
 
 async function freezeCandidate(outcome: RunOutcome, attemptDirectory: string): Promise<FrozenCandidate | undefined> {
+  if (outcome.state !== "completed" && outcome.state !== "budget_exhausted") return;
+  const summary = outcome.summary && typeof outcome.summary === "object" ? outcome.summary as Record<string, unknown> : {};
+  const declared = summary.candidateSha256;
   const filename = candidateFilename(outcome.mode);
   const bytes = await readFile(join(outcome.directory, "attempts", "initial", "candidate", filename)).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined;
     throw error;
   });
-  if (!bytes?.length) return undefined;
+  if (declared === undefined || declared === null) {
+    if (bytes?.length) throw new Error("Candidate artifact has no declared submission digest");
+    return;
+  }
+  if (typeof declared !== "string" || !bytes?.length || sha256(bytes) !== declared) throw new Error("Candidate submission digest does not match its artifact");
   const path = join(attemptDirectory, filename);
   await immutableWrite(path, bytes);
-  return { path, sha256: sha256(bytes) };
+  return { path, sha256: declared };
 }
 
 function summarize(attempts: readonly Attempt[], conditionIds: readonly string[]) {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compactObservations, contextArtifact, retrieveContext, selectContext } from "../src/context.ts";
+import { activeContextQuery, compactObservations, contextArtifact, retrieveContext, selectContext } from "../src/context.ts";
 import type { ContextPolicy, ContextRanker } from "../src/context.ts";
 
 const policy: ContextPolicy = { selection: "full", maxChars: 4000, compaction: "off", observationChars: 200,
@@ -129,7 +129,7 @@ test("decision compaction retains relevant observations and masks low-score resu
   assert.equal(result.messages[4], recent);
   assert.deepEqual(result.compacted, [b.id]);
   const fallback = await compactObservations(messages, "comparator", config, signal);
-  assert.deepEqual(fallback.compacted, [b.id]);
+  assert.deepEqual(fallback, await compactObservations(messages, "comparator", {...config, compaction: "mask"}, signal));
   const off = await compactObservations(messages, "comparator", policy, signal);
   assert.deepEqual(off.messages, messages);
   assert.deepEqual(off.artifacts, []);
@@ -140,4 +140,30 @@ test("cancellation is respected in projection and compaction", async () => {
   abort.abort();
   await assert.rejects(selectContext(required, "query", [], [], policy, abort.signal), { name: "AbortError" });
   await assert.rejects(compactObservations([], "query", policy, abort.signal), { name: "AbortError" });
+});
+
+test("shared revision metadata does not turn irrelevant handoffs into semantic matches", async () => {
+  const digest = "a".repeat(64);
+  const items = ["rainbow", "mountain", "piano"].map((notes) => contextArtifact(JSON.stringify({ role: "worker", revision: digest, notes }), notes));
+  const projected = await selectContext("required", `calculate perimeter\nCandidate revision: ${digest}`, items, [],
+    { ...policy, selection: "heuristic" }, signal);
+  assert.deepEqual(projected.included, []);
+  assert.deepEqual(retrieveContext(items[0]!.id, items, 1), [items[0]]);
+  const derived = contextArtifact("Repeated recalled parser evidence", "");
+  assert.deepEqual(retrieveContext("parser", [derived], 1), []);
+  assert.deepEqual(retrieveContext(derived.id, [derived], 1), [derived]);
+});
+
+test("request-local active tool action survives a long opening task when scoring", async () => {
+  const longTask = "original task ".repeat(600);
+  const messages = [{ role: "assistant", content: [{ type: "text", text: "long narrative ".repeat(500) },
+    { type: "toolCall", id: "internal-id", name: "repo_read", arguments: { path: "src/parser.ts" } }] }];
+  const query = activeContextQuery(messages, longTask);
+  assert.match(query.slice(0, 4000), /src\/parser\.ts/);
+  assert.doesNotMatch(query.slice(0, 4000), /internal-id/);
+  const artifact = contextArtifact("parser implementation");
+  await selectContext("required", query, [artifact], [], { ...policy, selection: "decision" }, signal, async (_purpose, boundedQuery) => {
+    assert.match(boundedQuery, /src\/parser\.ts/);
+    return { [artifact.id]: 1 };
+  });
 });

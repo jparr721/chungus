@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { parseConfig } from "../src/config.ts";
-import { startRun } from "../src/run.ts";
+import { BudgetExhausted, startRun } from "../src/run.ts";
 import { sha256 } from "../src/storage/runs.ts";
 
 test("ledger snapshots preserve replaced contents without duplicating identical artifacts", async (t) => {
@@ -87,4 +87,16 @@ test("a malformed receipt remains an ambiguous paid attempt rather than known ze
   assert.equal(usage.calls, 1);
   const events = (await readFile(join(handle.directory, "events.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   assert.equal(events.filter(({ type }) => type === "inference_end").length, 1);
+});
+
+test("a budget stop can declare a frozen candidate without claiming public verification", async (t) => {
+  const output = await mkdtemp(join(tmpdir(), "chungus-budget-submission-"));
+  t.after(() => rm(output, { recursive: true, force: true }));
+  const handle = await startRun("pi-standard", parseConfig({ output }), {}, async () => {
+    throw new BudgetExhausted("cap", { candidateSha256: sha256("patch"), changedFiles: ["src/a"], verification: "unverified" });
+  });
+  const result = await handle.result;
+  assert.equal(result.state, "budget_exhausted");
+  assert.deepEqual(result.summary, { state: "budget_exhausted", reason: "cap", candidateSha256: sha256("patch"),
+    changedFiles: ["src/a"], verification: "unverified" });
 });

@@ -76,6 +76,8 @@ export interface Config {
   // Settled-usage limits stop subsequent dispatches; maxCalls is the hard dispatch cap.
   readonly maxCostUsd?: number;
   readonly maxTokens?: number;
+  readonly singleReview?: boolean;
+  readonly publicSamplePolicy?: "reference" | "strict";
 }
 
 export function record(value: unknown, label: string): Record<string, unknown> {
@@ -230,7 +232,7 @@ function parseRepository(input: unknown): RepoPolicy {
 }
 
 export function parseConfig(input: unknown): Config {
-  const row = keys(input, "config", ["sandbox", "repo", "maxRounds", "maxCalls", "timeoutMs", "output", "models", "research", "maxCostUsd", "maxTokens"]);
+  const row = keys(input, "config", ["sandbox", "repo", "maxRounds", "maxCalls", "timeoutMs", "output", "models", "research", "maxCostUsd", "maxTokens", "singleReview", "publicSamplePolicy"]);
   return {
     sandbox: row.sandbox === undefined ? undefined : parseSandbox(row.sandbox),
     repo: row.repo === undefined ? undefined : parseRepository(row.repo),
@@ -242,6 +244,8 @@ export function parseConfig(input: unknown): Config {
     ...(row.research === undefined ? {} : { research: parseResearch(row.research) }),
     ...(row.maxCostUsd === undefined ? {} : { maxCostUsd: number(row.maxCostUsd, "maxCostUsd", 0, 1_000_000) }),
     ...(row.maxTokens === undefined ? {} : { maxTokens: integer(row.maxTokens, "maxTokens", 0, 1_000_000_000) }),
+    ...(row.singleReview === undefined ? {} : { singleReview: boolean(row.singleReview, "singleReview") }),
+    ...(row.publicSamplePolicy === undefined ? {} : { publicSamplePolicy: choice(row.publicSamplePolicy, "publicSamplePolicy", ["reference", "strict"] as const) }),
   };
 }
 

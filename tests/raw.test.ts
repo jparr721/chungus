@@ -60,15 +60,38 @@ test("single-budgeted starts from exactly the paper single request and repairs o
     { digest: sha256(good), parent: sha256(bad), role: "single_repair" }]);
 });
 
-test("single-budgeted stops after first public pass or when no public samples can run", async () => {
-  const passed = fixture("single-budgeted", [answer(good)]);
+test("repair-only control can stop after public pass or when no public samples can run", async () => {
+  const passed = fixture("single-budgeted", [answer(good)], { singleReview: false });
   assert.equal((await passed.run()).calls, 1);
-  const noTests = fixture("single-budgeted", [answer(bad)], { publicSamples: [] });
+  const noTests = fixture("single-budgeted", [answer(bad)], { publicSamples: [], singleReview: false });
   const result = await noTests.run();
   assert.equal(result.calls, 1);
   assert.equal(result.status, "not_graded");
   assert.deepEqual(result.candidate.verification, { ran: false });
   assert.deepEqual(noTests.checks, []);
+});
+
+test("same-budget single role can review after public pass or without public checks", async () => {
+  const passed = fixture("single-budgeted", [answer(good), answer(good)]);
+  assert.equal((await passed.run()).termination, "reviewed");
+  assert.equal(passed.requests.length, 2);
+  assert.match(passed.requests[1]!.messages[1]!.content, /Independently review/);
+  const noTests = fixture("single-budgeted", [answer(bad), answer(good)], { publicSamples: [] });
+  const result = await noTests.run();
+  assert.equal(result.candidate.code, good);
+  assert.equal(result.calls, 2);
+  assert.deepEqual(noTests.checks, []);
+});
+
+test("same-budget single role retries a missing candidate and can restore a regression", async () => {
+  const absent = fixture("single-budgeted", ["unfenced answer", answer(good)]);
+  assert.equal((await absent.run()).candidate.code, good);
+  assert.equal(absent.requests.length, 2);
+  const regression = fixture("single-budgeted", [answer(good), answer(bad)], { maxRounds: 1 });
+  const result = await regression.run();
+  assert.equal(result.termination, "rolled_back");
+  assert.equal(result.candidate.code, good);
+  assert.deepEqual(regression.checks, [good, bad, good]);
 });
 
 test("single-budgeted respects call and round budgets and preserves prior code on malformed repair", async () => {
@@ -135,7 +158,7 @@ test("budget stop after raw regression exports the rechecked historical candidat
   await assert.rejects(f.run(), (error: unknown) => {
     assert.ok(error instanceof Error);
     assert.match(error.message, /historical checkpoint \(incomplete\)/);
-    assert.deepEqual((error as Error & { verifiedCandidate?: unknown }).verifiedCandidate,
+    assert.deepEqual((error as Error & { submission?: unknown }).submission,
       { candidateSha256: sha256(good), changedFiles: ["solution.py"], verification: "pass" });
     return true;
   });
@@ -148,7 +171,7 @@ test("budget stop after raw regression exports the rechecked historical candidat
 
 test("task-driven raw can route to the single-worker comparator via eligible decision IDs", async () => {
   const research = parseConfig({ research: { scheduler: { entryRouting: true }, decision: { mode: "heuristic" } } }).research;
-  const f = fixture("task-driven-raw", [answer(good)], { research });
+  const f = fixture("task-driven-raw", [answer(good)], { research, singleReview: false });
   const result = await runRawResearch(f.input, { ...f.ports, async rank(purpose) {
     assert.equal(purpose, "entry_route");
     return { "single-budgeted": 1, "task-driven-raw": 0 };
