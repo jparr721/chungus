@@ -4,7 +4,7 @@ Chungus investigates whether a new inference-time orchestration architecture ins
 
 These questions define the research direction independently of implementation choices. Whether Chungus becomes a Pi extension, a fork, or a separate harness remains open.
 
-Initial key-free Luna/Terra experiments and the current evidence ledger are recorded in [research/KEYFREE_RESEARCH.md](research/KEYFREE_RESEARCH.md).
+Track answers, confidence and remaining experiments in [research/STATUS.md](research/STATUS.md). The initial key-free Luna/Terra experiments are recorded in [research/KEYFREE_RESEARCH.md](research/KEYFREE_RESEARCH.md).
 
 ## RQ1 — Capability improvement
 
