@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { evaluate, evaluateCapabilityFrontier, verifyFrozenIndex, verifyFrozenManifest } from "./evidence.mjs";
 
+const dispatches = () => ({ started: 2, settled: 2, failed: 0, unresolved: 0,
+  byRole: { worker: { started: 2, settled: 2, failed: 0 } } });
+
 const make = (n = 12) => {
   const tasks = Array.from({ length: n }, (_, i) => ({ id: `task-${i}` }));
   const conditions = [{ id: "full" }, { id: "treatment" }];
@@ -11,7 +14,7 @@ const make = (n = 12) => {
     studies: [{ id: "context", primary: "efficiency", conditions, thresholds: t }] };
   const attempts = tasks.flatMap(task => [1, 2, 3].flatMap(repetition => conditions.map(condition => ({
     taskId: task.id, conditionId: condition.id, repetition, grade: "pass", usage: { totalCostUsd: condition.id === "full" ? 1 : 0.7,
-      calls: 2, billedCalls: 2, estimatedCalls: 0, tokens: { totalTokens: 50 } } }))));
+      calls: 2, billedCalls: 2, estimatedCalls: 0, dispatches: dispatches(), tokens: { totalTokens: 50 } } }))));
   return { plan, report: { conditions, attempts } };
 };
 
@@ -58,7 +61,7 @@ test("capability evidence compares task-driven directly with every control and a
   const report = { conditions, attempts: plan.tasks.flatMap(task => [1, 2, 3].flatMap(repetition => conditions.map(condition => ({
     taskId: task.id, conditionId: condition.id, repetition, grade: condition.id === "task-driven-raw" ? "pass" : "fail",
     ...(condition.id === "gvs5h-v2" ? { termination: "protocol_error" } : {}),
-    usage: { totalCostUsd: prices[condition.id], calls: 2, billedCalls: 2, estimatedCalls: 0, billedSubtotalUsd: prices[condition.id],
+    usage: { totalCostUsd: prices[condition.id], calls: 2, billedCalls: 2, estimatedCalls: 0, dispatches: dispatches(), billedSubtotalUsd: prices[condition.id],
       estimatedSubtotalUsd: 0, tokens: { inputTokens: 45, outputTokens: 5, totalTokens: 50 } } })))) };
   const results = evaluate(plan, "capability", report);
   assert.equal(results.length, 10);
@@ -135,4 +138,22 @@ test("analysis refuses confirmatory LCB without matching primary provenance and 
   assert.throws(() => verifyFrozenManifest(plan, "context", manifest), /model differs/);
   manifest.runnerIdentity = JSON.stringify({ indexSha256: plan.gradingIndexSha256, effectiveModels: [{ provider: "openai", model: "gpt-6-luna" }] });
   verifyFrozenManifest(plan, "context", manifest);
+});
+
+test("transport failures, unresolved requests and incomplete dispatch identities cannot establish research evidence", () => {
+  const { plan, report } = make();
+  const u = report.attempts[0].usage;
+  u.dispatches.failed = u.dispatches.byRole.worker.failed = 1;
+  let result = evaluate(plan, "context", report)[0];
+  assert.equal(result.failedDispatches, 1);
+  assert.equal(result.observedSpend.baseline.failedDispatches, 1);
+  assert.equal(result.verdict, "inconclusive");
+  u.dispatches = { started: 2, settled: 1, failed: 0, unresolved: 1, byRole: { worker: { started: 2, settled: 1, failed: 0 } } };
+  result = evaluate(plan, "context", report)[0];
+  assert.equal(result.unresolvedDispatches, 1);
+  assert.equal(result.verdict, "inconclusive");
+  delete u.dispatches;
+  result = evaluate(plan, "context", report)[0];
+  assert.equal(result.missingDispatchReceipts, 1);
+  assert.equal(result.verdict, "inconclusive");
 });

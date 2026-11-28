@@ -60,6 +60,22 @@ const totalMetric = (rows, get) => {
   return values.every(metricValue) ? values.reduce((sum, value) => sum + value, 0) : null;
 };
 
+// Dispatch telemetry must reconcile with the run's terminal call count. A
+// transport-failed or unresolved request is deliberately not a model failure.
+function validDispatches(usage) {
+  const counts = usage?.dispatches;
+  const integer = n => Number.isSafeInteger(n) && n >= 0;
+  if (!counts || ![counts.started, counts.settled, counts.failed, counts.unresolved].every(integer) ||
+      counts.started !== usage.calls || counts.started !== counts.settled + counts.unresolved ||
+      counts.failed > counts.settled || !counts.byRole || typeof counts.byRole !== "object" || Array.isArray(counts.byRole)) return false;
+  const sums = { started: 0, settled: 0, failed: 0 };
+  for (const row of Object.values(counts.byRole)) {
+    if (!row || ![row.started, row.settled, row.failed].every(integer) || row.failed > row.settled || row.settled > row.started) return false;
+    for (const key of Object.keys(sums)) sums[key] += row[key];
+  }
+  return Object.keys(sums).every(key => sums[key] === counts[key]);
+}
+
 function actualSpend(attempts, budgets) {
   const totalCostUsd = totalMetric(attempts, a => a?.usage?.totalCostUsd);
   const calls = totalMetric(attempts, a => a?.usage?.calls);
@@ -69,6 +85,10 @@ function actualSpend(attempts, budgets) {
     .map(key => [key, totalMetric(attempts, a => a?.usage?.tokens?.[key])]));
   return { successes, plannedAttempts: attempts.length,
     modelProtocolFailures: attempts.filter(a => a?.termination === "protocol_error").length,
+    failedDispatches: totalMetric(attempts, a => a?.usage?.dispatches?.failed),
+    unresolvedDispatches: totalMetric(attempts, a => a?.usage?.dispatches?.unresolved),
+    executionMs: totalMetric(attempts, a => a?.executionMs), gradingMs: totalMetric(attempts, a => a?.gradingMs),
+    elapsedMs: totalMetric(attempts, a => a?.elapsedMs),
     successRate: complete ? successes / attempts.length : null,
     totalCostUsd, meanCostPerAttemptUsd: totalCostUsd === null ? null : totalCostUsd / attempts.length,
     fractionOfNominalCostCeiling: totalCostUsd === null ? null : totalCostUsd / (budgets.maxCostUsd * attempts.length),
@@ -113,7 +133,7 @@ export function evaluate(plan, studyId, report) {
   const results = [];
   for (const { baseline, condition: id } of comparisons) {
     const rows = [], baselineAttempts = [], conditionAttempts = [];
-    let incomplete = 0, missingCost = 0, estimated = 0, budgetViolations = 0, missingBudgetReceipts = 0;
+    let incomplete = 0, missingCost = 0, estimated = 0, budgetViolations = 0, missingBudgetReceipts = 0, missingDispatchReceipts = 0, failedDispatches = 0, unresolvedDispatches = 0;
     for (const task of tasks) {
       const summary = { a: 0, b: 0, n: plan.repetitions, ca: 0, cb: 0 };
       for (let rep = 1; rep <= plan.repetitions; rep++) {
@@ -126,6 +146,8 @@ export function evaluate(plan, studyId, report) {
         summary.cb += validCost(b) ? b.usage.totalCostUsd : 0;
         for (const attempt of [a, b]) {
           const u = attempt?.usage;
+          if (!validDispatches(u)) missingDispatchReceipts++;
+          else { failedDispatches += u.dispatches.failed; unresolvedDispatches += u.dispatches.unresolved; }
           if (u?.estimatedCalls > 0 || u?.billedCalls !== u?.calls) estimated++;
           if (!metricValue(u?.totalCostUsd) || !metricValue(u?.tokens?.totalTokens) || !Number.isSafeInteger(u?.calls) || u.calls < 0 ||
               !Number.isSafeInteger(u.billedCalls) || u.billedCalls < 0 || !Number.isSafeInteger(u.estimatedCalls) || u.estimatedCalls < 0 ||
@@ -143,7 +165,7 @@ export function evaluate(plan, studyId, report) {
     const costMargin = t.costEquivalenceMargin ?? 0.05;
     if (!Number.isFinite(costMargin) || costMargin < 0 || costMargin > 1) throw new Error("Invalid frozen cost equivalence margin");
     const observedSpend = { baseline: actualSpend(baselineAttempts, budgets), condition: actualSpend(conditionAttempts, budgets) };
-    const validInference = !incomplete && !missingCost && !missingBudgetReceipts && !budgetViolations && !!ci?.successDifference && !!ci.costSaving &&
+    const validInference = !incomplete && !missingCost && !missingBudgetReceipts && !missingDispatchReceipts && !failedDispatches && !unresolvedDispatches && !budgetViolations && !!ci?.successDifference && !!ci.costSaving &&
       tasks.size >= t.minDistinctTasks && plan.repetitions >= t.minRepetitions;
     const spend = { equivalenceMargin: costMargin, equivalentWithinMarginEstablished: validInference && ci.costSaving[0] >= -costMargin && ci.costSaving[1] <= costMargin,
       noExtraSpendEstablished: validInference && ci.costSaving[0] >= 0,
@@ -153,8 +175,8 @@ export function evaluate(plan, studyId, report) {
     let verdict = "inconclusive", reason = "The uncertainty interval does not establish the predeclared target.";
     if (tasks.size < t.minDistinctTasks || plan.repetitions < t.minRepetitions) {
       reason = "The predeclared minimum task count or repetition count was not reached.";
-    } else if (incomplete || missingCost || missingBudgetReceipts || budgetViolations || !ci?.successDifference || !ci.costSaving) {
-      reason = "Incomplete grades, missing usage, overshot ceilings, or insufficient distinct tasks; do not assign a research verdict.";
+    } else if (incomplete || missingCost || missingBudgetReceipts || missingDispatchReceipts || failedDispatches || unresolvedDispatches || budgetViolations || !ci?.successDifference || !ci.costSaving) {
+      reason = "Incomplete grades or dispatch receipts, transport failures, unresolved calls, missing usage, overshot ceilings, or insufficient distinct tasks; do not assign a research verdict.";
     } else if (group.primary === "retrieval") {
       verdict = "mechanism-only";
       reason = "Retrieval is an enabling comparison. Judge net efficiency against full context in the context study.";
@@ -183,6 +205,7 @@ export function evaluate(plan, studyId, report) {
     if (plan.phase !== "confirmatory" && costQualityVerdict !== "inconclusive") costQualityVerdict = `screening-${costQualityVerdict}`;
     results.push({ baseline, condition: id, phase: plan.phase, distinctTasks: tasks.size, plannedPairs: tasks.size * plan.repetitions,
       incompletePairs: incomplete, missingCostPairs: missingCost, budgetViolations, missingBudgetReceipts,
+      missingDispatchReceipts, failedDispatches, unresolvedDispatches,
       declaredCeilings: budgets, observedSpend, spend,
       ...(plan.benchmarkKind === "lcb" ? { datasetEligibility: plan.cohort?.purpose === "primary"
         ? "reviewed-post-cutoff-provenance-not-proof-of-no-contamination" : "historical-or-unverified-dates" } : {}),
