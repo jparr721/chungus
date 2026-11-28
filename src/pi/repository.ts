@@ -17,20 +17,13 @@ export type RepositoryMode = "pi-standard" | "pi-gvs5h";
 type RepositoryChecker = ReturnType<typeof createRepositoryChecker>;
 class SlotToolCeiling extends BudgetExhausted {}
 
-export interface RepositoryOptions {
+interface RepositoryOptions {
   readonly repo: string;
   readonly task: string;
-  readonly live?: boolean;
-  readonly privateRepo?: boolean;
-  readonly pi?: PiSession;
+  readonly pi: PiSession;
 }
 
-export interface RepositoryDependencies {
-  readonly createRunner?: (context: RunContext) => RunRole;
-  readonly checker?: RepositoryChecker;
-}
-
-export async function repositoryOutput(config: Config, repo: string): Promise<string> {
+async function repositoryOutput(config: Config, repo: string): Promise<string> {
   const root = await realpath(repo);
   const output = resolve(config.output === "runs" ? defaultRepositoryOutput() : config.output);
   let current = output;
@@ -75,28 +68,21 @@ function gateStatus(checks: readonly RepoCheckResult[]): "unverified" | "pass" |
   return checks.every(({ status }) => status === "pass") ? "pass" : "fail";
 }
 
-export async function startRepository(mode: RepositoryMode, config: Config, options: RepositoryOptions,
-  dependencies: RepositoryDependencies = {}) {
+export async function startRepository(mode: RepositoryMode, config: Config, options: RepositoryOptions) {
   const policy = config.repo;
   const pi = options.pi;
   if (!policy) throw new Error("Provide a repository tool policy");
-  if (!dependencies.createRunner && !pi) throw new Error("Select a model in Pi before starting Chungus");
-  if (!dependencies.createRunner && (!options.live || !options.privateRepo)) {
-    throw new Error("Repository workload requires --live and --allow-private-repo");
-  }
   if (!options.task.trim()) throw new Error("Provide a repository task");
-  const checker = dependencies.checker ?? (config.sandbox ? createRepositoryChecker(config.sandbox) : undefined);
+  const checker = config.sandbox ? createRepositoryChecker(config.sandbox) : undefined;
   if (policy.checks.length && !checker) throw new UnsupportedRun("Repository checks require a configured OCI sandbox");
   const source = await resolveRepository(options.repo);
   const output = await repositoryOutput(config, source.root);
   return startRun(mode, { ...config, output }, {
-    baseCommit: source.base, taskSha256: sha256(options.task), offline: Boolean(dependencies.createRunner),
-    ...(pi ? { provider: pi.model.provider, model: pi.model.id, thinkingLevel: pi.thinkingLevel } : {}),
+    baseCommit: source.base, taskSha256: sha256(options.task),
+    provider: pi.model.provider, model: pi.model.id, thinkingLevel: pi.thinkingLevel,
   }, async (context) => {
     try {
-      const runner = dependencies.createRunner?.(context) ?? (pi && createPiRoleRunner(pi, context));
-      if (!runner) throw new Error("Missing repository role runner");
-      return await runRepository(mode, context, source, config, policy, options.task, checker, runner);
+      return await runRepository(mode, context, source, config, policy, options.task, checker, createPiRoleRunner(pi, context));
     } finally {
       await rm(join(context.store.attempt, "workspace"), { recursive: true, force: true });
     }

@@ -2,7 +2,7 @@ import { crop } from "./parse.ts";
 import type { Task } from "./parse.ts";
 import type { ReferenceInput, ReferenceRequest, ReferenceRole } from "./types.ts";
 
-// Prompt strings ported from GVS5H (MIT). See reference/manifest.json for the source pin.
+// Prompt strings ported from GVS5H (MIT). See THIRD_PARTY_NOTICES.md for the source pin.
 const SOLVER_SYSTEM =
   "You are an elite competitive programmer. Solve the given problem in Python. " +
   "Think carefully about algorithmic complexity and edge cases. " +

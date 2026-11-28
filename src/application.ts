@@ -16,7 +16,7 @@ export async function launch(args: readonly string[], environment: {
 }) {
   const { values } = parseArgs({ args: [...args], options: {
     mode: { type: "string" }, config: { type: "string" }, output: { type: "string" }, repo: { type: "string" },
-    "task-file": { type: "string" }, replay: { type: "string" }, case: { type: "string" }, live: { type: "boolean" },
+    "task-file": { type: "string" }, live: { type: "boolean" },
     "allow-private-repo": { type: "boolean" },
   }, strict: true });
   const mode = parseMode(values.mode ?? environment.defaultMode);
@@ -26,19 +26,17 @@ export async function launch(args: readonly string[], environment: {
   const output = fromCwd(values.output ?? (loaded.output !== "runs" ? loaded.output : undefined));
   const config = { ...loaded, output: output ?? (mode === "pi-standard" || mode === "pi-gvs5h" ? "runs" : resolve(environment.cwd, "runs")) };
   if (mode === "single" || mode === "gvs5h-v2") {
-    if (values.repo || values["allow-private-repo"] || environment.task) throw new Error("Reference modes use --task-file or --replay");
-    return startReference(mode, config, { taskFile: fromCwd(values["task-file"]), replayFile: fromCwd(values.replay),
-      caseId: values.case, live: values.live, pi: environment.pi });
+    if (values.repo || values["allow-private-repo"] || environment.task) throw new Error("Reference modes use --task-file");
+    return startReference(mode, config, { taskFile: fromCwd(values["task-file"]), live: values.live, pi: environment.pi });
   }
-  if (values.replay || values.case) throw new Error("Repository modes use a task file or inline task");
   if (!values.live || !values["allow-private-repo"]) throw new Error("Repository workloads require --live and --allow-private-repo");
   const taskPath = fromCwd(values["task-file"]);
   if (taskPath && environment.task) throw new Error("Choose an inline task or a task file");
   const task = taskPath ? await readFile(taskPath, "utf8") : environment.task;
   if (!task) throw new Error("Provide --task-file or an inline task");
+  if (!environment.pi) throw new Error("Select a model in Pi before starting Chungus");
   const { startRepository } = await import("./pi/repository.ts");
-  return startRepository(mode, config, { repo: fromCwd(values.repo) ?? environment.cwd, task, live: true,
-    privateRepo: true, pi: environment.pi });
+  return startRepository(mode, config, { repo: fromCwd(values.repo) ?? environment.cwd, task, pi: environment.pi });
 }
 
 export async function locateRun(cwd: string, id: string, override?: string): Promise<string> {

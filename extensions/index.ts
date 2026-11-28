@@ -3,7 +3,6 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { launch, locateRun } from "../src/application.ts";
-import { restartReplay } from "../src/run-reference.ts";
 import type { RunHandle } from "../src/run.ts";
 import { cancelRun, inspectRun, readStatus } from "../src/storage/runs.ts";
 
@@ -71,7 +70,11 @@ export default function chungus(pi: ExtensionAPI): void {
     description: "Start a Chungus repository or reference run",
     async handler(raw, ctx) {
       if (active || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
-      if (!raw.trim()) { ctx.ui.notify("Use /chungus --config FILE --live --allow-private-repo -- TASK, or add --mode single --replay FILE", "info"); return; }
+      if (!raw.trim()) {
+        ctx.ui.notify("For a repository task, run /chungus --config FILE --live --allow-private-repo -- TASK.\n" +
+          "For a reference task, run /chungus --mode gvs5h-v2 --live --task-file FILE.", "info");
+        return;
+      }
       const projectConfig = join(ctx.cwd, ".chungus.json");
       starting = true;
       try {
@@ -99,20 +102,6 @@ export default function chungus(pi: ExtensionAPI): void {
     if (active?.id === id && active.output === output) active.cancel();
     return cancelRun(output, id);
   }) });
-  pi.registerCommand("chungus-resume", {
-    description: "Restart an interrupted offline replay from its pinned fixture",
-    async handler(raw, ctx) {
-      if (active || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
-      starting = true;
-      try {
-        const { id, output } = await resolveRun(raw, ctx);
-        const handle = await restartReplay(output, id);
-        if (shutdown) handle.cancel();
-        else attach(handle, ctx);
-      } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : "Chungus could not resume", "error"); }
-      finally { starting = false; }
-    },
-  });
   pi.on("session_shutdown", async () => {
     shutdown = true;
     const handle = active;
