@@ -1,0 +1,125 @@
+# Live benchmark preparation
+
+This directory adapts the existing Chungus benchmark runner; it does not
+change implementation code or make model requests on its own.
+
+**Current state:** 6 offline preparation/preflight and grader-interface tests pass. The actual
+LiveCodeBench and SWE-bench graders, provider requests, and budget accounting
+on live receipts have not been tested in this environment. The local dependency
+install failed with npm DNS resolution, and Docker access was denied.
+
+## 1. Freeze the datasets
+
+- **Raw coding:** use [LiveCodeBench release v6](https://github.com/LiveCodeBench/LiveCodeBench)
+  and the 100 most recent hard tasks used by the [GVS5H paper](https://arxiv.org/html/2608.26480v2)
+  as a comparability set, plus a separate unseen-by-this-study set where available.
+  Retain the pinned dataset revision, reviewed task IDs, and the paper's
+  evaluator corrections; do not infer exact paper parity from a similar score.
+- **Repository coding:** select 50 ordinary non-security software maintenance
+  tasks from [SWE-bench Verified](https://www.swebench.com/SWE-bench/faq/).
+  Freeze the task IDs, clean base commit per case, official grader revision,
+  and the repository paths/checks. Group tasks by a common reviewed tool and
+  check policy; the current benchmark runner uses one config per condition,
+  not per task. Record exclusions before model runs.
+
+Export an explicitly reviewed local JSON array from the pinned dataset.
+Only ordinary benign tasks should be included. Do not copy private tests,
+solutions or evaluator data into public task files or this repository. The
+adapter accepts local JSON (not executable/pickle datasets). Handle upstream
+dataset loading and official evaluation in a separately prepared trusted
+environment; the LiveCodeBench loader uses code-enabled and serialized
+dataset handling, so pin and verify its source before loading anything.
+
+## 2. Prepare a manifest
+
+Create a local specification:
+
+```json
+{
+  "kind": "lcb",
+  "dataset": "livecodebench/code_generation_lite:release_v6",
+  "datasetRevision": "<exact pinned dataset revision>",
+  "graderId": "<exact pinned independent grader identity>",
+  "recordsFile": "reviewed-records.json",
+  "selectedIds": ["<reviewed question ID>"],
+  "configFile": "capability-control.json",
+  "repetitions": 5
+}
+```
+
+LCB uses `question_id`, `question_content`, `starter_code`,
+`public_test_cases`. SWE uses `instance_id`, `problem_statement`,
+`base_commit`; set `kind: "swe"` and supply `repoLocations` mapping
+each reviewed ID to its exact clean local checkout. Include a reviewed
+repository policy in the SWE config. The tool strips all unrelated fields,
+including gold patches and hidden tests. Public functional samples are
+retained, but Chungus's current public verifier executes stdin samples only.
+
+Use explicit `maxCalls`, `maxTokens`, `maxCostUsd` and a preloaded
+pinned sandbox image in the control config. Same-model baselines must
+not use per-role model overrides. Prepare the manifest:
+
+```sh
+node --experimental-strip-types research/round2/benchmark/prepare.ts +  /path/to/spec.json /path/to/new-prepared-directory
+```
+
+The four conditions use the same model, explicit budgets, strict public
+sample semantics and no context/decision optimization. This measures a
+verifier-matched GVS5H control; a separate paper-parity condition must
+preserve the reference verifier and the paper's other serving settings.
+The current provider budget gate uses settled usage, not guaranteed hard
+per-request/token caps. Check receipts and cap overshoots before describing
+a run as equal-budget.
+
+## 3. Attach the independent grader
+
+The existing built-in CLI compares exact candidate hashes, which is not a
+valid general coding benchmark. The research driver instead calls a trusted
+local grader module implementing:
+
+```ts
+export const graderId = "<same pinned identity as manifest>";
+export async function grade(request, signal) {
+  // request: kind, dataset, datasetRevision, vendorId, frozen candidate
+  // Evaluate through the independently prepared isolated official grader.
+  // Return "pass" or "fail"; throw for infrastructure or missing truth.
+}
+```
+
+For LCB, use the pinned corrected evaluator's hidden test outcomes for the
+specific question ID. The upstream evaluator accepts question IDs and a
+list of submitted code; its standard custom-evaluator command expects the
+complete selected benchmark, so a one-candidate grading module must either
+select that exact instance through the evaluator API or consume the official
+grader's per-instance results. For SWE, use its official isolated evaluator
+and match the `instance_id` to the frozen patch. Neither evaluator module
+has been live-smoke-tested here. Do not substitute model judgment, expected
+artifact hashes, or public-test success for independent grading.
+
+## 4. Run only after a live smoke test
+
+Install pinned Pi dependencies on an authorized machine, authenticate
+through Pi normally, validate the isolated official grader on known-good
+and known-bad harmless fixtures, then execute a small budgeted manifest.
+Inspect task outcomes, usage receipts, frozen patches/solutions and grade
+errors. Only proceed to the larger manifests once these checks pass.
+
+```sh
+node --experimental-strip-types research/round2/benchmark/run.ts --help
+```
+
+The driver requires an explicit provider/model, trusted grader module,
+attempt count and approved nominal spend before dispatch. It isolates the
+grading index from model inputs and freezes model/implementation/evaluator
+identity with the existing benchmark runner. The nominal cost ceiling
+is an estimate based on settled per-attempt limits, not a hard spend cap.
+
+## Offline verification
+
+```sh
+node --experimental-strip-types --test research/round2/benchmark/prepare.test.ts
+```
+
+The tests validate public field projection, private label exclusion,
+same-model controls, explicit budgets, frozen manifests and exact Git
+base commits. They consume no provider credentials or untrusted code.
