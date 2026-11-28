@@ -1,26 +1,33 @@
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { mkdir, realpath, rm } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm } from "node:fs/promises";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { record } from "../config.ts";
-import type { Config, RepoPolicy } from "../config.ts";
-import { BudgetExhausted, startRun, UnsupportedRun } from "../run.ts";
+import type { Config, Mode, RepoPolicy } from "../config.ts";
+import { activeContextQuery, compactObservations, contextArtifact, retrieveContext } from "../context.ts";
+import type { ContextArtifact } from "../context.ts";
+import { createDecisionRanker } from "../decision.ts";
+import type { DecisionRanker } from "../decision.ts";
+import { BudgetExhausted, isBudgetStop, startRun, UnsupportedRun } from "../run.ts";
 import type { RunContext } from "../run.ts";
 import { atomicWrite, defaultRepositoryOutput, sha256 } from "../storage/runs.ts";
 import { createRepositoryChecker } from "../verification/repository.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
-import { createPiRoleRunner } from "./session.ts";
-import type { PiSession, RunRole } from "./session.ts";
+import { createPiRoleRunner, sessionForRole } from "./session.ts";
+import type { PiSession, RoleSessionInput, RunRole } from "./session.ts";
 import { bounded, repositoryTools } from "./tools.ts";
+import { runTaskDriven } from "./task-driven.ts";
 import { openRepository, resolveRepository } from "./workspace.ts";
 import type { RepositorySource } from "./workspace.ts";
 
-export type RepositoryMode = "pi-standard" | "pi-gvs5h";
+export type RepositoryMode = Extract<Mode, `pi-${string}`>;
 type RepositoryChecker = ReturnType<typeof createRepositoryChecker>;
-class SlotToolCeiling extends BudgetExhausted {}
 
 interface RepositoryOptions {
   readonly repo: string;
   readonly task: string;
   readonly pi: PiSession;
+  readonly expectedBaseCommit?: string;
 }
 
 async function repositoryOutput(config: Config, repo: string): Promise<string> {
@@ -76,13 +83,16 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
   const checker = config.sandbox ? createRepositoryChecker(config.sandbox) : undefined;
   if (policy.checks.length && !checker) throw new UnsupportedRun("Repository checks require a configured OCI sandbox");
   const source = await resolveRepository(options.repo);
+  if (options.expectedBaseCommit !== undefined && source.base !== options.expectedBaseCommit) throw new Error("Repository base does not match frozen task");
   const output = await repositoryOutput(config, source.root);
   return startRun(mode, { ...config, output }, {
     baseCommit: source.base, taskSha256: sha256(options.task),
     provider: pi.model.provider, model: pi.model.id, thinkingLevel: pi.thinkingLevel,
   }, async (context) => {
     try {
-      return await runRepository(mode, context, source, config, policy, options.task, checker, createPiRoleRunner(pi, context));
+      const rank = mode === "pi-task-driven" && config.research ? createDecisionRanker(pi, context, config.research.decision) : undefined;
+      return await runRepository(mode, context, source, config, policy, options.task, checker, pi,
+        createPiRoleRunner(pi, context, config.models, true), rank);
     } finally {
       await rm(join(context.store.attempt, "workspace"), { recursive: true, force: true });
     }
@@ -90,8 +100,12 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
 }
 
 async function runRepository(mode: RepositoryMode, context: RunContext, source: RepositorySource, config: Config,
-  policy: RepoPolicy, task: string, checker: RepositoryChecker | undefined, runRole: RunRole) {
+  policy: RepoPolicy, task: string, checker: RepositoryChecker | undefined, pi: PiSession, runRole: RunRole, rank?: DecisionRanker) {
   const workspace = await openRepository(source, join(context.store.attempt, "workspace"), policy);
+  const rollbackEnabled = (mode === "pi-task-driven" || mode === "pi-single-budgeted") && config.research?.rollback !== false;
+  const research = mode === "pi-task-driven" ? config.research : undefined;
+  const contextPolicy = research?.context;
+  const artifacts = new Map<string, ContextArtifact>();
   const instructions = await Promise.all(policy.instructions.map((path) => workspace.read(path)));
   const candidateDirectory = join(context.store.attempt, "candidate");
   const receiptsDirectory = join(context.store.attempt, "verification");
@@ -106,7 +120,15 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   let baselineDigest: string | undefined;
   let evidence: readonly RepoCheckResult[] = [];
   let checkedDigest: string | undefined;
+  let lastPublicValidDigest: string | undefined;
   let slotToolCalls = 0;
+
+  async function retain(artifact: ContextArtifact, role: string, origin?: Record<string, unknown>) {
+    if (artifacts.has(artifact.id)) return;
+    if (await context.artifact(artifact.text) !== artifact.id) throw new Error("Context artifact hash mismatch");
+    artifacts.set(artifact.id, artifact);
+    context.store.event("context_artifact", { role, id: artifact.id, lastCheckedCandidate: checkedDigest ?? null, ...origin });
+  }
 
   async function ledger(phase: string) {
     await context.ledger({ "task.md": task, "plan.md": plan, "notes.md": notes,
@@ -132,9 +154,12 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     return results;
   }
 
-  async function checkCandidate(role: string): Promise<void> {
+  async function checkCandidate(role: string, restoreDigest?: string): Promise<void> {
     const candidate = await workspace.patch();
     context.signal.throwIfAborted();
+    if (restoreDigest !== undefined && restoreDigest !== candidate.digest) {
+      throw new Error("Restored candidate does not match its checkpoint");
+    }
     if (committed?.digest !== candidate.digest) {
       if (!recordedRevisions.has(candidate.digest)) {
         const revisions = join(candidateDirectory, "revisions");
@@ -142,31 +167,50 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
         await atomicWrite(join(revisions, candidate.digest + ".patch"), candidate.text);
         recordedRevisions.add(candidate.digest);
       }
-      const checkpoint = { role, candidateSha256: candidate.digest, changedFiles: candidate.files };
+      const parent = committed?.digest ?? baselineDigest;
+      const checkpoint = { role, candidateSha256: candidate.digest, parentCandidateSha256: parent === candidate.digest ? null : parent,
+        changedFiles: candidate.files };
       await atomicWrite(join(candidateDirectory, "committed.json"), JSON.stringify(checkpoint, null, 2) + "\n");
       committed = candidate;
       context.store.event("repository_candidate", checkpoint);
     }
-    if (checkedDigest !== candidate.digest) {
-      evidence = candidate.digest === baselineDigest ? baseline : await runChecks("candidate", candidate.digest);
+    if (restoreDigest !== undefined || checkedDigest !== candidate.digest) {
+      evidence = restoreDigest === undefined && candidate.digest === baselineDigest
+        ? baseline : await runChecks("candidate", candidate.digest);
       checkedDigest = candidate.digest;
+    }
+    if (candidate.files.length && gateStatus(evidence) === "pass" && lastPublicValidDigest !== candidate.digest) {
+      if (rollbackEnabled) await workspace.checkpoint();
+      await atomicWrite(join(candidateDirectory, "last-public-valid.json"), JSON.stringify({
+        candidateSha256: candidate.digest, changedFiles: candidate.files,
+      }, null, 2) + "\n");
+      lastPublicValidDigest = candidate.digest;
+      context.store.event("repository_candidate_promoted", { candidateSha256: candidate.digest });
     }
   }
 
-  async function call(role: string, prompt: string, writable: boolean, systemPrompt?: string) {
+  async function restorePublicValid(): Promise<boolean> {
+    const from = committed?.digest, target = lastPublicValidDigest;
+    if (!rollbackEnabled || !from || !target || from === target || checkedDigest !== from || gateStatus(evidence) !== "fail") return false;
+    context.signal.throwIfAborted();
+    await workspace.restoreCheckpoint();
+    await checkCandidate("rollback", target);
+    context.store.event("repository_candidate_restored", { fromCandidateSha256: from, candidateSha256: target, verification: gateStatus(evidence) });
+    return true;
+  }
+
+  async function call(role: string, prompt: string, writable: boolean, systemPrompt?: string, focus?: string) {
     await context.phase(role);
     const limit = new AbortController();
     const shared = policy.maxToolCallsPerSlot;
-    const signal = AbortSignal.any(shared === undefined
-      ? [context.signal, limit.signal, AbortSignal.timeout(policy.roleTimeoutMs)]
-      : [context.signal, limit.signal]);
+    const signal = AbortSignal.any([context.signal, limit.signal, AbortSignal.timeout(policy.roleTimeoutMs)]);
     let roleToolCalls = 0;
+    const useContext = role !== "standard" && contextPolicy !== undefined;
     const tools = repositoryTools(workspace, writable, () => {
       signal.throwIfAborted();
       const remaining = shared === undefined ? policy.maxToolCallsPerRole - roleToolCalls++ : shared - slotToolCalls++;
       if (remaining <= 0) {
-        const exhausted = shared === undefined ? new BudgetExhausted(`Tool call ceiling reached for ${role}`)
-          : new SlotToolCeiling("Tool call ceiling reached for slot");
+        const exhausted = new BudgetExhausted(shared === undefined ? `Tool call ceiling reached for ${role}` : "Tool call ceiling reached for slot");
         limit.abort(exhausted);
         throw exhausted;
       }
@@ -176,9 +220,39 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
       const verdict = await checker(await workspace.archive(), selection,
         cancellation ? AbortSignal.any([signal, cancellation]) : signal);
       return { id: verdict.id, status: verdict.status, exitCode: verdict.exitCode };
-    });
+    }, useContext && contextPolicy?.retrieve ? {
+      get: (id) => artifacts.get(id)?.text,
+      search: (query) => retrieveContext(query, [...artifacts.values()], contextPolicy.retrievalLimit),
+    } : undefined);
     try {
-      const reply = await runRole({ role, cwd: workspace.directory, prompt, instructions, tools, signal, systemPrompt });
+      let thinkingLevel: ThinkingLevel | undefined;
+      if (research?.scheduler.effort === "decision" && rank && role !== "standard") {
+        const selected = sessionForRole(pi, config.models, role);
+        const eligible = research.scheduler.effortLevels.filter((level) => getSupportedThinkingLevels(selected.model).includes(level));
+        if (!eligible.length) throw new Error(`No configured effort level is supported by role ${role}`);
+        const scores = await rank("reasoning_effort", `${task}\nRole: ${role}\n${prompt}`,
+          eligible.map((level) => ({ id: level, text: `${level} reasoning effort` })), signal);
+        const ordered = [...eligible].sort((a, b) => (scores[b] ?? -1) - (scores[a] ?? -1));
+        const best = ordered[0]!;
+        const confident = (scores[best] ?? -1) > 0 && (scores[best] ?? -1) >= research.decision.threshold &&
+          (ordered.length === 1 || (scores[best] ?? -1) > (scores[ordered[1]!] ?? -1));
+        thinkingLevel = confident ? best : undefined;
+        context.store.event("reasoning_effort", { role, thinkingLevel: thinkingLevel ?? selected.thinkingLevel, fallback: !confident });
+      }
+      const projectContext: RoleSessionInput["projectContext"] | undefined = useContext && contextPolicy ? async (request, requestSignal) => {
+        for (const message of request.messages) if (message.role === "toolResult") {
+          // Recall results are derived copies, not new evidence for lexical retrieval.
+          const text = message.toolName === "context_retrieve" ? "" : message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
+          await retain(contextArtifact(JSON.stringify(message.content), text), role, { toolName: message.toolName, toolCallId: message.toolCallId });
+        }
+        const projection = await compactObservations(request.messages, activeContextQuery(request.messages, focus ? `${focus}\n${task}` : task), contextPolicy, requestSignal,
+          rank, `${role}:${checkedDigest ?? "base"}:${request.messages.length}`);
+        for (const artifact of projection.artifacts) await retain(artifact, role);
+        context.store.event("context_compaction", { role, lastCheckedCandidate: checkedDigest ?? null, compacted: projection.compacted,
+          originalChars: projection.originalChars, projectedChars: projection.projectedChars });
+        return { ...request, messages: projection.messages };
+      } : undefined;
+      const reply = await runRole({ role, cwd: workspace.directory, prompt, instructions, tools, signal, systemPrompt, projectContext, thinkingLevel });
       signal.throwIfAborted();
       return reply;
     } catch (error) {
@@ -243,27 +317,94 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     evidence = baseline;
     checkedDigest = base.digest;
     let termination = "standard_session";
-    if (mode === "pi-standard") {
-      await call("standard", task, true);
+    if (mode === "pi-standard" || mode === "pi-single-budgeted") {
+      let reply = await call("standard", task, true);
       await checkCandidate("standard");
+      if (mode === "pi-single-budgeted") {
+        rounds = 1;
+        while (rounds < config.maxRounds && (gateStatus(evidence) === "fail" || !committed?.files.length || (rounds === 1 && config.singleReview !== false))) {
+          const repairing = gateStatus(evidence) === "fail" || !committed?.files.length;
+          const previous = committed?.digest;
+          const role = `standard:${repairing ? "repair" : "review"}-${++rounds}`;
+          const instruction = repairing ? "Continue repairing your previous candidate." : "Review your previous candidate for correctness and edge cases; improve it only if needed.";
+          reply = await call(role, `${task}\n${instruction} ${JSON.stringify({
+            previousReply: bounded(reply, 8000), checks: evidence.map(({ id, status, exitCode, output }) => ({ id, status, exitCode, output: bounded(output, 2000) })),
+          })}`, true);
+          await checkCandidate(role);
+          if (committed?.digest === previous) break;
+        }
+        termination = await restorePublicValid() ? "single_budgeted_rolled_back" :
+          gateStatus(evidence) === "fail" || !committed?.files.length ? "single_budgeted_incomplete" : "single_budgeted";
+      }
+    } else if (mode === "pi-task-driven") {
+      if (research?.scheduler.entryRouting && rank) {
+        const scores = await rank("entry_route", task, [
+          { id: "standard", text: "A simple, localized coding task suitable for one agent" },
+          { id: "task-driven", text: "A complex multi-step task requiring decomposition and coordinated workers" },
+        ], context.signal);
+        if ((scores.standard ?? -1) >= research.decision.threshold && (scores.standard ?? -1) > (scores["task-driven"] ?? -1)) {
+          context.store.event("entry_route", { strategy: "pi-standard" });
+          await call("standard", task, true);
+          await checkCandidate("standard");
+          termination = "routed_standard";
+        } else context.store.event("entry_route", { strategy: "pi-task-driven" });
+      }
+      const candidate = () => ({ digest: checkedDigest ?? base.digest, changed: Boolean(committed?.files.length),
+        checks: evidence.map(({ id, status, exitCode, output }) => ({ id, status, exitCode,
+          ...(status === "pass" ? {} : { output: bounded(output, 2000) }) })) });
+      if (termination !== "routed_standard") {
+        const result = await runTaskDriven(task, config.maxRounds, candidate(), context.signal, {
+          async call(role, prompt, writable, focus) { return parseReply(await call(role, prompt, writable, host, focus), role); },
+          async check(role) { await checkCandidate(role); return candidate(); },
+          rank,
+          async artifact(artifact) { await retain(artifact, "handoff"); },
+          archive() { return [...artifacts.values()]; },
+          projection(role, projection) { context.store.event("context_selection", { role, candidate: checkedDigest ?? null,
+            included: projection.included, excluded: projection.excluded, retrieved: projection.retrieved,
+            originalChars: projection.originalChars, projectedChars: projection.projectedChars }); },
+          ...(rollbackEnabled ? { async restore() { if (await restorePublicValid()) return candidate(); } } : {}),
+          async checkpoint(phase, state) {
+            rounds = state.rounds;
+            await context.ledger({ "task.md": task, "plan.md": state.plan, "notes.md": state.notes,
+              "tasks.json": JSON.stringify(state.tasks, null, 2) }, { phase, rounds });
+          },
+        }, research);
+        termination = result.termination;
+      }
     } else termination = await scaffold();
     const candidate = committed ?? base;
     await atomicWrite(join(candidateDirectory, "change.patch"), candidate.text);
     const verification = gateStatus(evidence);
-    const complete = mode === "pi-standard" || termination.startsWith("manager_done");
-    return { baseCommit: source.base, candidateSha256: candidate.digest, changedFiles: candidate.files, rounds,
+    const complete = mode === "pi-standard" || termination === "single_budgeted" || termination === "routed_standard" ||
+      termination.startsWith("manager_done") || termination.startsWith("tasks_done");
+    return { baseCommit: source.base, candidateSha256: candidate.files.length ? candidate.digest : null, changedFiles: candidate.files, rounds,
       termination, verification, status: !candidate.files.length ? "no_candidate" : verification === "fail" || !complete ? "incomplete" : "not_graded",
       baseline: baseline.map(({ id, status }) => ({ id, status })) };
   } catch (error) {
     const partial = await workspace.patch().catch(() => undefined);
-    if (error instanceof SlotToolCeiling && !context.signal.aborted && committed?.files.length &&
-        partial?.digest === committed.digest && checkedDigest === committed.digest && gateStatus(evidence) === "pass") {
-      await atomicWrite(join(candidateDirectory, "change.patch"), committed.text);
-      throw new SlotToolCeiling(error.message, { candidateSha256: committed.digest,
-        changedFiles: committed.files, verification: "pass" });
-    }
     if (partial && partial.digest !== committed?.digest && (partial.text || committed)) {
       await atomicWrite(join(candidateDirectory, "partial.patch"), partial.text);
+    }
+    if (!isBudgetStop(error, context.signal)) throw error;
+    const message = error instanceof Error ? error.message : "Budget exhausted";
+    // All arms submit their last settled candidate. The optional rollback policy may select an earlier public-valid revision.
+    if (rollbackEnabled && lastPublicValidDigest && lastPublicValidDigest !== (partial ?? committed)?.digest) {
+      const patch = await readFile(join(candidateDirectory, "revisions", lastPublicValidDigest + ".patch"), "utf8");
+      if (sha256(patch) !== lastPublicValidDigest) throw new Error("Public-valid checkpoint hash mismatch");
+      const last = JSON.parse(await readFile(join(candidateDirectory, "last-public-valid.json"), "utf8")) as {
+        candidateSha256: string; changedFiles: string[];
+      };
+      if (last.candidateSha256 !== lastPublicValidDigest) throw new Error("Public-valid checkpoint identity mismatch");
+      await atomicWrite(join(candidateDirectory, "change.patch"), patch);
+      context.store.event("repository_checkpoint_exported", { candidateSha256: lastPublicValidDigest, reason: "budget_exhausted", historical: true });
+      throw new BudgetExhausted(message, { candidateSha256: lastPublicValidDigest, changedFiles: last.changedFiles, verification: "pass" });
+    }
+    const candidate = partial ?? committed;
+    if (candidate?.files.length) {
+      const verification = candidate.digest === checkedDigest ? gateStatus(evidence) : "unverified";
+      await atomicWrite(join(candidateDirectory, "change.patch"), candidate.text);
+      context.store.event("repository_checkpoint_exported", { candidateSha256: candidate.digest, reason: "budget_exhausted", verification });
+      throw new BudgetExhausted(message, { candidateSha256: candidate.digest, changedFiles: candidate.files, verification });
     }
     throw error;
   }

@@ -4,6 +4,7 @@ import { parseArgs } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { launch, locateRun } from "../src/application.ts";
 import type { RunHandle } from "../src/run.ts";
+import { createPiSession } from "../src/pi/session.ts";
 import { cancelRun, inspectRun, readStatus } from "../src/storage/runs.ts";
 
 function wordsOf(input: string): string[] {
@@ -36,10 +37,10 @@ export default function chungus(pi: ExtensionAPI): void {
     void handle.result.then((result) => {
       if (shutdown) return;
       pi.appendEntry("chungus-result", { id: result.id, mode: result.mode, state: result.state, artifacts: result.directory });
-      const checkpoint = result.state === "budget_exhausted" && result.summary && typeof result.summary === "object" &&
-        "verifiedCandidate" in result.summary;
-      const message = checkpoint ? `Chungus reached its tool limit. Patch with passing public checks at ${
-        join(result.directory, "attempts", "initial", "candidate", "change.patch")}`
+      const summary = result.summary && typeof result.summary === "object" ? result.summary as Record<string, unknown> : {};
+      const checkpoint = result.state === "budget_exhausted" && typeof summary.candidateSha256 === "string";
+      const message = checkpoint ? `Chungus exhausted its budget. Frozen candidate at ${
+        join(result.directory, "attempts", "initial", "candidate", result.mode.startsWith("pi-") ? "change.patch" : "solution.py")}`
         : `Chungus ${result.state}. Artifacts at ${result.directory}`;
       ctx.ui.notify(message, result.state === "completed" ? "info" : "warning");
     }, (error: unknown) => {
@@ -81,8 +82,7 @@ export default function chungus(pi: ExtensionAPI): void {
         const { args, task } = argumentsOf(raw);
         const handle = await launch(args, { cwd: ctx.cwd, task, defaultMode: "pi-gvs5h",
           defaultConfig: process.env.CHUNGUS_CONFIG ?? (existsSync(projectConfig) ? projectConfig : undefined),
-          pi: ctx.model ? { model: ctx.model, thinkingLevel: ctx.thinkingLevel ?? pi.getThinkingLevel(),
-            stream: ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry) } : undefined });
+          pi: ctx.model ? createPiSession(ctx.modelRegistry, ctx.model, ctx.thinkingLevel ?? pi.getThinkingLevel()) : undefined });
         if (shutdown) handle.cancel();
         else attach(handle, ctx);
       } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : "Chungus failed to start", "error"); }

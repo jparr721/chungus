@@ -69,6 +69,7 @@ export class RunStore {
     await mkdir(directory, { mode: 0o700 });
     const store = new RunStore(directory, id, mode);
     await mkdir(join(store.attempt, "ledger"), { recursive: true, mode: 0o700 });
+    await mkdir(join(store.attempt, "artifacts", "ledger"), { recursive: true, mode: 0o700 });
     await mkdir(join(store.attempt, "candidate"), { recursive: true, mode: 0o700 });
     await mkdir(join(store.attempt, "snapshots"), { recursive: true, mode: 0o700 });
     const config = json(effectiveConfig);

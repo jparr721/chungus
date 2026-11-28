@@ -1,24 +1,29 @@
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Mode, Config } from "./config.ts";
 import { atomicWrite, RunStore, sha256 } from "./storage/runs.ts";
 import type { RunState } from "./storage/runs.ts";
 
-interface VerifiedCandidate {
+export interface CandidateSubmission {
   readonly candidateSha256: string;
   readonly changedFiles: readonly string[];
-  readonly verification: "pass";
+  readonly verification: "pass" | "fail" | "unverified";
 }
 
 export class BudgetExhausted extends Error {
-  readonly verifiedCandidate: VerifiedCandidate | undefined;
+  readonly submission: CandidateSubmission | undefined;
 
-  constructor(message: string, verifiedCandidate?: VerifiedCandidate) {
+  constructor(message: string, submission?: CandidateSubmission) {
     super(message);
-    this.verifiedCandidate = verifiedCandidate;
+    this.submission = submission;
   }
 }
 export class UnsupportedRun extends Error {}
+
+export function isBudgetStop(error: unknown, signal: AbortSignal): boolean {
+  return signal.aborted ? signal.reason instanceof DOMException && signal.reason.name === "TimeoutError" : error instanceof BudgetExhausted;
+}
 
 export interface RunOutcome {
   readonly state: Exclude<RunState, "running">;
@@ -41,7 +46,12 @@ export interface RunContext {
   readonly store: RunStore;
   phase(role: string): Promise<void>;
   dispatch<T>(role: string, invoke: () => Promise<T>, receipt: (reply: T) => Record<string, unknown>): Promise<T>;
+  artifact(text: string): Promise<string>;
   ledger(files: Readonly<Record<string, string>>, metadata: Record<string, unknown>): Promise<void>;
+}
+
+function measured(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 export async function startRun(
@@ -56,6 +66,28 @@ export async function startRun(
   const stopped = () => controller.abort(new DOMException("Run was cancelled", "AbortError"));
   const cancelCheck = setInterval(() => { if (store.cancelRequested) stopped(); }, 100).unref();
   let checkpoint = 0;
+  let tokens = 0, billedUsd = 0, estimatedUsd = 0, unknownTokens = 0, unknownCost = 0;
+
+  function settleUsage(receipt: Record<string, unknown>) {
+    const usage = receipt.usage && typeof receipt.usage === "object" ? receipt.usage as Record<string, unknown> : {};
+    const parts = [usage.inputTokens, usage.outputTokens, usage.cacheReadTokens, usage.cacheWriteTokens].map(measured);
+    const total = measured(usage.totalTokens) ?? (parts.every((part) => part !== null) ? parts.reduce<number>((sum, part) => sum + (part ?? 0), 0) : null);
+    const billed = measured(usage.billedUsd), estimated = measured(usage.estimatedUsd);
+    if (total === null) unknownTokens++; else tokens += total;
+    if (billed !== null) billedUsd += billed;
+    else if (estimated !== null) estimatedUsd += estimated;
+    else unknownCost++;
+  }
+
+  function enforceUsage(before: boolean) {
+    const reaches = (value: number, limit: number) => before ? value >= limit : value > limit;
+    if (config.maxTokens !== undefined && (unknownTokens || reaches(tokens, config.maxTokens))) {
+      throw new BudgetExhausted(unknownTokens ? "Token usage is unknown; cannot enforce token limit" : "Settled token limit reached");
+    }
+    if (config.maxCostUsd !== undefined && (unknownCost || reaches(billedUsd + estimatedUsd, config.maxCostUsd))) {
+      throw new BudgetExhausted(unknownCost ? "Inference cost is unknown; cannot enforce cost limit" : "Settled cost limit reached");
+    }
+  }
 
   const context: RunContext = {
     signal, store,
@@ -68,20 +100,38 @@ export async function startRun(
       if (store.cancelRequested) stopped();
       signal.throwIfAborted();
       if (store.status.calls >= config.maxCalls) throw new BudgetExhausted("Model call ceiling reached");
+      enforceUsage(true);
       await store.update({ role, calls: store.status.calls + 1 });
-      if (store.cancelRequested) stopped();
-      signal.throwIfAborted();
-      const id = store.beginDispatch(role);
+      let id: string;
+      try {
+        if (store.cancelRequested) stopped();
+        signal.throwIfAborted();
+        id = store.beginDispatch(role);
+      } catch (error) {
+        await store.update({ calls: store.status.calls - 1 });
+        throw error;
+      }
       let reply;
+      let result;
       try {
         reply = await invoke();
+        result = receipt(reply);
+        settleUsage(result);
       } catch (error) {
+        settleUsage({});
         store.endDispatch(id, { error: error instanceof Error ? error.name : "unknown" }, false);
         throw error;
       }
-      store.endDispatch(id, receipt(reply), true);
+      store.endDispatch(id, result, true);
       signal.throwIfAborted();
+      enforceUsage(false);
       return reply;
+    },
+    async artifact(data) {
+      const hash = sha256(data);
+      const artifact = join(store.attempt, "artifacts", "ledger", hash);
+      if (!existsSync(artifact)) await atomicWrite(artifact, data);
+      return hash;
     },
     async ledger(files, metadata) {
       const hashes: Record<string, string> = {};
@@ -89,7 +139,8 @@ export async function startRun(
         if (!["task.md", "plan.md", "notes.md", "tasks.json", "solution.py", "answer.md"].includes(name)) {
           throw new Error("Unexpected ledger filename");
         }
-        hashes[name] = sha256(data);
+        // Snapshots refer to immutable content, even after the live ledger is replaced.
+        hashes[name] = await context.artifact(data);
         const target = join(store.attempt, "ledger", name);
         const previous = await readFile(target, "utf8").catch((error: NodeJS.ErrnoException) => {
           if (error.code === "ENOENT") return undefined;
@@ -116,11 +167,18 @@ export async function startRun(
         : error instanceof UnsupportedRun ? "unsupported"
         : "infra_error";
       message = error instanceof Error ? error.message : "Unexpected run error";
-      const verifiedCandidate = state === "budget_exhausted" && error instanceof BudgetExhausted ? error.verifiedCandidate : undefined;
-      summary = { state, reason: message, ...(verifiedCandidate ? { verifiedCandidate } : {}) };
+      const submission = state === "budget_exhausted" && error instanceof BudgetExhausted ? error.submission : undefined;
+      // The deadline may fire just after execute returns its already-frozen submission.
+      const finished = state === "budget_exhausted" && summary && typeof summary === "object" ? summary : {};
+      summary = { ...finished, state, reason: message, ...(submission ?? {}) };
     } finally {
       clearInterval(cancelCheck);
     }
+    await atomicWrite(join(store.directory, "usage.json"), JSON.stringify({
+      calls: store.status.calls, totalTokens: unknownTokens ? null : tokens, knownTokens: tokens,
+      billedUsd, estimatedUsd, totalCostUsd: unknownCost ? null : billedUsd + estimatedUsd,
+      unknownTokens, unknownCost,
+    }, null, 2) + "\n");
     await store.finish(state, summary, message);
     return { state, summary, id: store.status.id, mode, directory: store.directory };
   })();
