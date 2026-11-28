@@ -1,0 +1,39 @@
+{
+  "repo": {
+    "allowedPaths": ["src"],
+    "protectedPaths": ["tests"],
+    "checks": [],
+    "maxToolCallsPerSlot": 80,
+    "roleTimeoutMs": 120000
+  },
+  "maxRounds": 10,
+  "maxCalls": 50,
+  "timeoutMs": 1200000,
+  "research": {
+    "rollback": true,
+    "scheduler": {
+      "order": "unblock",
+      "manager": "blocked",
+      "managerRetries": 1,
+      "finalizer": true,
+      "earlyStop": false,
+      "entryRouting": false,
+      "effort": "fixed"
+    },
+    "context": {
+      "selection": "heuristic",
+      "maxChars": 32000,
+      "compaction": "mask",
+      "observationChars": 1000,
+      "recentObservations": 2,
+      "retrieve": true,
+      "retrievalLimit": 3,
+      "minScore": 0.5
+    },
+    "decision": {
+      "mode": "disabled",
+      "maxCalls": 12,
+      "threshold": 0.5
+    }
+  }
+}

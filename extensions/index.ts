@@ -4,6 +4,7 @@ import { parseArgs } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { launch, locateRun } from "../src/application.ts";
 import type { RunHandle } from "../src/run.ts";
+import { createPiSession } from "../src/pi/session.ts";
 import { cancelRun, inspectRun, readStatus } from "../src/storage/runs.ts";
 
 function wordsOf(input: string): string[] {
@@ -81,8 +82,7 @@ export default function chungus(pi: ExtensionAPI): void {
         const { args, task } = argumentsOf(raw);
         const handle = await launch(args, { cwd: ctx.cwd, task, defaultMode: "pi-gvs5h",
           defaultConfig: process.env.CHUNGUS_CONFIG ?? (existsSync(projectConfig) ? projectConfig : undefined),
-          pi: ctx.model ? { model: ctx.model, thinkingLevel: ctx.thinkingLevel ?? pi.getThinkingLevel(),
-            stream: ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry) } : undefined });
+          pi: ctx.model ? createPiSession(ctx.modelRegistry, ctx.model, ctx.thinkingLevel ?? pi.getThinkingLevel()) : undefined });
         if (shutdown) handle.cancel();
         else attach(handle, ctx);
       } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : "Chungus failed to start", "error"); }

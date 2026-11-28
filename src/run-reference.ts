@@ -2,11 +2,13 @@ import { readFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { record, requiredText } from "./config.ts";
 import type { Config } from "./config.ts";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { PiSession } from "./pi/session.ts";
-import { describePiReply } from "./pi/session.ts";
+import { describePiReply, resolvePiSession, sessionForRole } from "./pi/session.ts";
 import { runReference } from "./reference/index.ts";
-import type { ReferenceInput, ReferenceMode, ReferencePorts } from "./reference/index.ts";
+import type { ReferenceInput, ReferenceMode, ReferencePorts, ReferenceReply, ReferenceRequest } from "./reference/index.ts";
 import { startRun, UnsupportedRun } from "./run.ts";
+import type { RunContext } from "./run.ts";
 import { atomicWrite, sha256 } from "./storage/runs.ts";
 import { createPublicSampleVerifier } from "./verification/public-samples.ts";
 
@@ -16,7 +18,7 @@ export interface ReferenceOptions {
   readonly pi?: PiSession;
 }
 
-function parseTask(mode: ReferenceMode, path: string, raw: string): ReferenceInput {
+export function parseTask(mode: ReferenceMode, path: string, raw: string): ReferenceInput {
   if (extname(path) !== ".json") return { mode, problem: requiredText(raw, "task") };
   const value = record(JSON.parse(raw) as unknown, "task");
   const questionContent = requiredText(value.questionContent, "task.questionContent");
@@ -30,6 +32,26 @@ function parseTask(mode: ReferenceMode, path: string, raw: string): ReferenceInp
     return { testtype: requiredText(row.testtype, "sample.testtype"), input: row.input, output: row.output };
   });
   return { mode, questionContent, starterCode, publicSamples };
+}
+
+export type RawGenerationRequest = Omit<ReferenceRequest, "role"> & { readonly role: string };
+
+/** Shared direct Pi dispatch, preserving the original reference request bytes and role model. */
+export async function generateReferenceReply(pi: PiSession, config: Config, context: RunContext,
+  request: RawGenerationRequest, signal: AbortSignal, thinkingLevel?: ThinkingLevel): Promise<ReferenceReply> {
+  const roleSession = sessionForRole(pi, config.models, request.role);
+  const selected = thinkingLevel === undefined ? roleSession : resolvePiSession(roleSession,
+    { provider: roleSession.model.provider, id: roleSession.model.id, thinkingLevel });
+  const message = await context.dispatch(request.role, async () => {
+    signal.throwIfAborted();
+    const timestamp = Date.now();
+    return selected.stream(selected.model, { messages: request.messages.map((part) => ({ ...part, timestamp })) },
+      { signal, temperature: request.temperature, reasoning: selected.thinkingLevel === "off" ? undefined : selected.thinkingLevel,
+        maxRetries: 0 }).result();
+  }, (message) => ({ ...describePiReply(message, selected.model.cost), requestedThinkingLevel: selected.thinkingLevel }));
+  signal.throwIfAborted();
+  if (message.stopReason !== "stop" && message.stopReason !== "length") throw new Error("Pi returned no settled reference response");
+  return { text: message.content.filter((part) => part.type === "text").map(({ text }) => text).join(""), finishReason: message.stopReason };
 }
 
 export async function startReference(mode: ReferenceMode, config: Config, options: ReferenceOptions) {
@@ -46,24 +68,7 @@ export async function startReference(mode: ReferenceMode, config: Config, option
   const verify: ReferencePorts["verify"] = config.sandbox ? createPublicSampleVerifier(config.sandbox) : async () => ({ ran: false });
   return startRun(mode, config, identity, async (context) => {
     const result = await runReference({ ...input, signal: context.signal }, {
-      async generate(request, signal) {
-        const message = await context.dispatch(request.role, async () => {
-          signal.throwIfAborted();
-          const timestamp = Date.now();
-          const response = await pi.stream(pi.model, { messages: request.messages.map((part) => ({ ...part, timestamp })) },
-            { signal, temperature: request.temperature, reasoning: pi.thinkingLevel === "off" ? undefined : pi.thinkingLevel,
-              maxRetries: 0 }).result();
-          signal.throwIfAborted();
-          if (response.stopReason !== "stop" && response.stopReason !== "length") {
-            throw new Error("Pi returned no settled reference response");
-          }
-          return response;
-        }, describePiReply);
-        return {
-          text: message.content.filter((part) => part.type === "text").map(({ text }) => text).join(""),
-          finishReason: message.stopReason,
-        };
-      },
+      generate: (request, signal) => generateReferenceReply(pi, config, context, request, signal),
       verify,
       async checkpoint(checkpoint) {
         await context.ledger({ ...checkpoint.ledger }, { phase: checkpoint.phase, rounds: checkpoint.rounds,

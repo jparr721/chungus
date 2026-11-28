@@ -9,7 +9,6 @@
   },
   "files": [
     "dist/src",
-    "!dist/src/cli.*",
     "dist/extensions",
     "configs",
     "README.md",
@@ -25,6 +24,7 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "chungus": "node dist/src/cli.js",
     "prepack": "npm run build"
   },
   "peerDependencies": {

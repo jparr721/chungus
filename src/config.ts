@@ -1,7 +1,10 @@
 import { readFile } from "node:fs/promises";
+import type { ContextPolicy } from "./context.ts";
 
-export const modes = ["single", "gvs5h-v2", "pi-standard", "pi-gvs5h", "pi-task-driven"] as const;
+export const modes = ["single", "gvs5h-v2", "single-budgeted", "task-driven-raw", "pi-standard", "pi-gvs5h", "pi-task-driven", "pi-single-budgeted"] as const;
 export type Mode = typeof modes[number];
+const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+type ThinkingLevel = typeof thinkingLevels[number];
 
 export interface CheckSpec {
   readonly id: string;
@@ -19,6 +22,48 @@ export interface RepoPolicy {
   readonly instructions: readonly string[];
 }
 
+export interface ModelSpec {
+  readonly provider: string;
+  readonly id: string;
+  readonly thinkingLevel?: ThinkingLevel;
+}
+
+export interface ModelPolicy {
+  readonly default?: ModelSpec;
+  readonly roles?: Readonly<Record<string, ModelSpec>>;
+}
+
+export interface DecisionPolicy {
+  readonly mode: "disabled" | "heuristic" | "native-classifier" | "chat-json";
+  readonly model?: ModelSpec;
+  readonly maxCalls: number;
+  readonly threshold: number;
+}
+
+export interface SchedulerPolicy {
+  readonly order: "ordered" | "unblock" | "decision";
+  readonly manager: "blocked" | "never";
+  readonly managerRetries: number;
+  readonly finalizer: boolean;
+  readonly earlyStop: boolean;
+  readonly entryRouting: boolean;
+  readonly effort: "fixed" | "decision";
+  readonly effortLevels: readonly ThinkingLevel[];
+}
+
+export interface ResearchPolicy {
+  readonly rollback: boolean;
+  readonly scheduler: SchedulerPolicy;
+  readonly context?: ContextPolicy;
+  readonly decision: DecisionPolicy;
+  readonly roleGuidance?: Readonly<Partial<Record<"planner" | "worker" | "manager" | "finalizer", string>>>;
+}
+
+export const defaultScheduler: SchedulerPolicy = {
+  order: "ordered", manager: "blocked", managerRetries: 1, finalizer: true, earlyStop: false, entryRouting: false,
+  effort: "fixed", effortLevels: ["low", "medium", "high"],
+};
+
 export interface Config {
   readonly sandbox: { readonly image: string; readonly runtime?: string } | undefined;
   readonly repo: RepoPolicy | undefined;
@@ -26,6 +71,11 @@ export interface Config {
   readonly maxCalls: number;
   readonly timeoutMs: number;
   readonly output: string;
+  readonly models?: ModelPolicy;
+  readonly research?: ResearchPolicy;
+  // Settled-usage limits stop subsequent dispatches; maxCalls is the hard dispatch cap.
+  readonly maxCostUsd?: number;
+  readonly maxTokens?: number;
 }
 
 export function record(value: unknown, label: string): Record<string, unknown> {
@@ -54,6 +104,89 @@ function integer(value: unknown, label: string, min: number, max: number): numbe
 function strings(value: unknown, label: string): string[] {
   if (!Array.isArray(value)) throw new Error(`${label} must be an array`);
   return value.map((item) => requiredText(item, label));
+}
+
+function choice<T extends string>(value: unknown, label: string, options: readonly T[]): T {
+  const selected = options.find((item) => item === value);
+  if (selected === undefined) throw new Error(`${label} must be one of ${options.join(", ")}`);
+  return selected;
+}
+
+function boolean(value: unknown, label: string): boolean {
+  if (typeof value !== "boolean") throw new Error(`${label} must be a boolean`);
+  return value;
+}
+
+function number(value: unknown, label: string, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max) {
+    throw new Error(`${label} must be a finite number from ${min} through ${max}`);
+  }
+  return value;
+}
+
+function parseModel(input: unknown, label: string): ModelSpec {
+  const row = keys(input, label, ["provider", "id", "thinkingLevel"]);
+  return { provider: requiredText(row.provider, `${label}.provider`), id: requiredText(row.id, `${label}.id`),
+    ...(row.thinkingLevel === undefined ? {} : { thinkingLevel: choice(row.thinkingLevel, `${label}.thinkingLevel`, thinkingLevels) }) };
+}
+
+function parseModels(input: unknown): ModelPolicy {
+  const row = keys(input, "models", ["default", "roles"]);
+  const roles = row.roles === undefined ? undefined : Object.fromEntries(Object.entries(record(row.roles, "models.roles"))
+    .map(([role, value]) => {
+      if (!/^[a-z][a-z0-9_-]*(?::[a-z0-9_-]+)?$/.test(role)) throw new Error(`Invalid model role ${role}`);
+      return [role, parseModel(value, `models.roles.${role}`)];
+    }));
+  return { ...(row.default === undefined ? {} : { default: parseModel(row.default, "models.default") }),
+    ...(roles === undefined ? {} : { roles }) };
+}
+
+function parseResearch(input: unknown): ResearchPolicy {
+  const row = keys(input, "research", ["rollback", "scheduler", "context", "decision", "roleGuidance"]);
+  const s = keys(row.scheduler ?? {}, "research.scheduler", ["order", "manager", "managerRetries", "finalizer", "earlyStop", "entryRouting", "effort", "effortLevels"]);
+  const effortLevels = s.effortLevels === undefined ? defaultScheduler.effortLevels :
+    strings(s.effortLevels, "scheduler.effortLevels").map((level) => choice(level, "scheduler.effortLevels", thinkingLevels));
+  if (!effortLevels.length || new Set(effortLevels).size !== effortLevels.length) throw new Error("scheduler.effortLevels must be nonempty and unique");
+  const scheduler: SchedulerPolicy = {
+    order: choice(s.order ?? defaultScheduler.order, "scheduler.order", ["ordered", "unblock", "decision"]),
+    manager: choice(s.manager ?? defaultScheduler.manager, "scheduler.manager", ["blocked", "never"]),
+    managerRetries: integer(s.managerRetries ?? defaultScheduler.managerRetries, "scheduler.managerRetries", 0, 5),
+    finalizer: boolean(s.finalizer ?? defaultScheduler.finalizer, "scheduler.finalizer"),
+    earlyStop: boolean(s.earlyStop ?? defaultScheduler.earlyStop, "scheduler.earlyStop"),
+    entryRouting: boolean(s.entryRouting ?? defaultScheduler.entryRouting, "scheduler.entryRouting"),
+    effort: choice(s.effort ?? defaultScheduler.effort, "scheduler.effort", ["fixed", "decision"]), effortLevels,
+  };
+  const d = keys(row.decision ?? {}, "research.decision", ["mode", "model", "maxCalls", "threshold"]);
+  const mode = choice(d.mode ?? "disabled", "decision.mode", ["disabled", "heuristic", "native-classifier", "chat-json"]);
+  const decision: DecisionPolicy = { mode, maxCalls: integer(d.maxCalls ?? 12, "decision.maxCalls", 0, 1000),
+    threshold: number(d.threshold ?? 0.5, "decision.threshold", 0, 1),
+    ...(d.model === undefined ? {} : { model: parseModel(d.model, "decision.model") }) };
+  if ((mode === "native-classifier" || mode === "chat-json") && !decision.model) throw new Error("Model-backed decisions require decision.model");
+  if (mode === "native-classifier" && decision.model?.thinkingLevel !== undefined) throw new Error("A native classifier does not accept a thinking level");
+  const c = row.context === undefined ? undefined : keys(row.context, "research.context", ["selection", "maxChars", "compaction",
+    "observationChars", "recentObservations", "retrieve", "retrievalLimit", "minScore"]);
+  const context: ContextPolicy | undefined = c === undefined ? undefined : {
+    selection: choice(c.selection ?? "full", "context.selection", ["full", "heuristic", "decision"]),
+    maxChars: integer(c.maxChars ?? 32000, "context.maxChars", 1, 1_000_000),
+    compaction: choice(c.compaction ?? "off", "context.compaction", ["off", "mask", "decision"]),
+    observationChars: integer(c.observationChars ?? 1000, "context.observationChars", 160, 100_000),
+    recentObservations: integer(c.recentObservations ?? 2, "context.recentObservations", 0, 100),
+    retrieve: boolean(c.retrieve ?? false, "context.retrieve"),
+    retrievalLimit: integer(c.retrievalLimit ?? 3, "context.retrievalLimit", 0, 16),
+    minScore: number(c.minScore ?? decision.threshold, "context.minScore", 0, 1),
+  };
+  if (mode === "disabled" && (scheduler.order === "decision" || scheduler.earlyStop || scheduler.entryRouting || scheduler.effort === "decision" ||
+      context?.selection === "decision" || context?.compaction === "decision")) {
+    throw new Error("Decision-backed policies require a non-disabled decision mode");
+  }
+  const guidance = row.roleGuidance === undefined ? undefined : keys(row.roleGuidance, "research.roleGuidance", ["planner", "worker", "manager", "finalizer"]);
+  const roleGuidance = guidance === undefined ? undefined : Object.fromEntries(Object.entries(guidance).map(([role, value]) => {
+    const text = requiredText(value, `roleGuidance.${role}`);
+    if (text.length > 4000) throw new Error(`roleGuidance.${role} exceeds 4000 characters`);
+    return [role, text];
+  }));
+  return { rollback: boolean(row.rollback ?? true, "research.rollback"), scheduler, decision, ...(context === undefined ? {} : { context }),
+    ...(roleGuidance === undefined ? {} : { roleGuidance }) };
 }
 
 function repositoryPaths(value: unknown, label: string): string[] {
@@ -97,7 +230,7 @@ function parseRepository(input: unknown): RepoPolicy {
 }
 
 export function parseConfig(input: unknown): Config {
-  const row = keys(input, "config", ["sandbox", "repo", "maxRounds", "maxCalls", "timeoutMs", "output"]);
+  const row = keys(input, "config", ["sandbox", "repo", "maxRounds", "maxCalls", "timeoutMs", "output", "models", "research", "maxCostUsd", "maxTokens"]);
   return {
     sandbox: row.sandbox === undefined ? undefined : parseSandbox(row.sandbox),
     repo: row.repo === undefined ? undefined : parseRepository(row.repo),
@@ -105,6 +238,10 @@ export function parseConfig(input: unknown): Config {
     maxCalls: integer(row.maxCalls ?? 34, "maxCalls", 1, 1000),
     timeoutMs: integer(row.timeoutMs ?? 600_000, "timeoutMs", 1, 3_600_000),
     output: requiredText(row.output ?? "runs", "output"),
+    ...(row.models === undefined ? {} : { models: parseModels(row.models) }),
+    ...(row.research === undefined ? {} : { research: parseResearch(row.research) }),
+    ...(row.maxCostUsd === undefined ? {} : { maxCostUsd: number(row.maxCostUsd, "maxCostUsd", 0, 1_000_000) }),
+    ...(row.maxTokens === undefined ? {} : { maxTokens: integer(row.maxTokens, "maxTokens", 0, 1_000_000_000) }),
   };
 }
 

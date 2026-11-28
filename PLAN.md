@@ -92,7 +92,7 @@ Track provider-reported versus estimated cost, input/cache read/cache write/outp
 
 Each milestone has independently runnable acceptance checks. Do not claim completion of a gate from a source inspection alone. Existing functionality can satisfy checks once tested; do not implement it again. Begin with the smallest runnable increment and carry unresolved checks explicitly.
 
-**Initial implementation status:** main merged; `pi-task-driven` scheduling and recoverable ledger snapshots implemented. The dependency-free scheduler, run-accounting and actual Git workspace tests pass. Revision parent and last public-valid checkpoint metadata are retained. Actual workspace rollback/task reopening and the Pi integration gates remain open. Dependency installation is currently blocked by npm registry connectivity and an incomplete offline cache; do not claim a full typecheck, build or real Pi smoke until the pinned dependencies can be installed.
+**Implementation status:** Main is merged. Configurable repository and tool-free strategies (including same-budget single-role repair controls), per-role model selection, advisory native classifier/chat-JSON/heuristic providers, protected context projection and recall, selective observation masking, immutable candidate rollback, shared usage receipts and paired headless evaluation structure are implemented. Fixed reference/standard strategies remain available; repository retry and timeout defaults are explicitly matched for accounting. Dependency-free fixtures include actual Git workspace restoration, scripted classifier/context/strategy tests and paired benchmark resume. Real Pi integration is still a required gate: npm registry connectivity and the incomplete offline cache prevent installing the pinned dependencies here. Cost/token limits are settlement gates, not guaranteed pre-reserved spending caps; native/generated persisted compaction summaries and external dataset grading remain research follow-ups. No paid measurements have been performed.
 
 ### M0 — Validate existing baseline and Pi integration
 
@@ -104,35 +104,35 @@ Each milestone has independently runnable acceptance checks. Do not claim comple
 ### M1 — Minimal state and deterministic orchestration
 
 - [x] Add `pi-task-driven` using the existing runner, workspace, config, role calls, ledger and verification. Validate bounded acyclic task graph, deterministic ready-task choice, bounded blocked-task intervention, conditional finalization, correct outcomes, cancellation and finite budgets in scripted tests. Keep old modes unchanged; real Pi integration verification remains M2 work.
-- [ ] Test scripted planner, dependency ordering, success without manager, blocked retry, exhausted rounds, regression and no-candidate paths without provider credentials. Add minimal immutable candidate lineage/promotion/rollback and task reopening; tests prove stale evidence cannot verify later changes. Preserve original patches and notes, and use the existing event store.
+- [x] Test scripted planner, dependency ordering, success without manager, blocked retry, exhausted rounds, regression and no-candidate paths without provider credentials. Immutable candidate lineage/promotion/rollback and task reopening are implemented and tested in scheduler and actual Git workspace fixtures. Preserve original patches and notes, and use the existing event store.
 - [ ] Retain explicit failure/retry behavior, typed output where appropriate, stable IDs, and sufficient artifacts for reproducible tests. No large generic reducer or event bus unless a concrete need appears.
 
 ### M2 — Real Pi-powered orchestration and matched standard control
 
 - [ ] Run `pi-task-driven` and original modes against the same offline fixture with real Pi/faux provider and existing workspace/check adapter. Cover single-file and dependent multi-file changes, impossible checks, cancellation, snapshot/restore, no parent modifications. Verify tool operations settle before candidate checks.
 - [ ] Freeze `pi-standard` as the matched SDK/agent-core comparator (name the condition `pi-standard-matched` if changed). Match model, resources, tools, public checks, prompt/resource policy and settings, except for the intervention. Existing native agent loop is the useful control, not a claim of equivalence to arbitrary user-default Pi configuration.
-- [ ] Make the strict provider dispatch/accounting gate testable and include diagnostic run exports. Use the existing application entry point; headless driver should call the same core with explicit model runtime, not duplicate workflow logic.
+- [x] Shared dispatch and settled usage gates, diagnostic receipts and `usage.json`, tested in dependency-free fixtures. Headless driver calls the same application core and Pi model registry. Actual provider transport and strict pre-dispatch spending reservation are still open.
 
 ### M3 — Context selection and recoverable context
 
-- [ ] Add immutable content-addressed artifacts/provenance to existing storage and implement full/heuristic projections, role-specific handoffs, intra-agent masking, budget constraints, stable source IDs and bounded retrieval. Test preservation of protected context and recovery of a deliberately omitted required fact.
+- [x] Add immutable content-addressed artifacts/provenance to existing storage and implement full/heuristic projections, role-specific handoffs, intra-agent masking, character-budget constraints, stable source IDs and bounded retrieval. Test protected context and recovery of omitted evidence in offline fixtures.
 - [ ] Verify actual next Pi provider inputs and tool result grouping. Keep policies off for fixed baseline arms. Implement allocation separately from ranking where experiments need it.
 
 ### M4 — Native decision service and compaction
 
-- [ ] Native classifier, heuristic, disabled and named chat-JSON comparison/fallback. Validate native decision responses, revision-aware cache, cancellation, caps and all-dispatch costs; test offline native classifier fixture and chat faux independently.
+- [x] Native classifier, heuristic, disabled and named chat-JSON comparison/fallback. Validate decision responses, input/revision-aware cache, cancellation, caps and all-dispatch receipts through scripted native classifier/chat fixtures. Real Pi dispatch smoke remains open.
 - [ ] Integrate ranking and representation decisions into inter/intra selection and selective compaction. Use safe boundaries and source-linked summaries. Verify repeated compactions and delayed recall on task-driven fixtures.
 - [ ] Native/full, selection only, compaction only and combined modes must be separately selectable. Measure prompt tokens, output, summary and decision call costs and provenance. No claim of quality from scripted fixtures alone.
 
 ### M5 — Adaptive orchestration and reasoning experiments
 
-- [ ] Add opt-in entry routing, ready-action ranking, conditional assistance, stop estimates, effort allocation, and cheaper manager comparison. Compare heuristic vs direct eligible-action choice vs model scores + deterministic policy. Keep hard bounds and fixed controls unchanged.
+- [x] Add opt-in repository entry routing, ready-action ranking, conditional manager assistance/retries, stop estimates, per-role model/effort configuration and supported-effort choice. Keep hard bounds and fixed controls intact. Direct-choice versus model-score policy ablation and live comparisons remain research work.
 - [ ] Test invalid/stale model proposals, failed checks, low budget, repeated assignments, cancellation and lack of progress. Demonstrate an avoided unnecessary scripted role call, not an empirical performance claim.
 
 ### M6 — Reproducible evaluation
 
-- [ ] Create the smallest headless runner using the same application core with frozen task/condition manifests, independent paired attempts, configured parallelism, resume without duplicated attempts, frozen candidates, independent grader, results and comparisons.
-- [ ] Include one-shot `single`, reference `gvs5h-v2` (validate parity, reference [source](https://github.com/slee-persis/GVS5H)), matched standard Pi, `pi-gvs5h`, `pi-task-driven` and same-total-budget single-agent continuation/repair. For raw code-generation, adapt the new strategy to tool-free artifacts as a separately named condition. No best-of-N by hidden labels. Keep raw and repository task results separate.
+- [x] Headless runner using the same application core with frozen task/condition manifests, sequential paired attempts, resume without duplicated attempts, frozen candidates, independent grader, usage results and comparisons. Parallelism and external dataset-specific graders can be added once needed.
+- [x] Named modes: one-shot `single`, reference `gvs5h-v2`, matched `pi-standard`, `pi-gvs5h`, `pi-task-driven`, `pi-single-budgeted`, `task-driven-raw`, and `single-budgeted`. New raw modes use tool-free artifacts and public-sample-only repair; benchmark manifests keep raw and repository conditions separate. Validate reference parity and matched actual provider settings before measurements ([reference source](https://github.com/slee-persis/GVS5H)). No best-of-N by hidden labels.
 - [ ] Freeze dataset/grader revision, tasks, execution image, provider/model, prompt versions, policy, budget, checks and effective settings. Use [LiveCodeBench](https://github.com/LiveCodeBench/LiveCodeBench) for paper-domain tasks; evaluate [SWE-bench Pro](https://labs.scale.com/leaderboard/swe_bench_pro_public_v2) or [SWE-bench-Live](https://swe-bench-live.github.io/) for repository work. Use a persistent context benchmark or dependent long-horizon fixtures where compaction actually occurs ([CompactionBench](https://www.microsoft.com/en-us/research/wp-content/uploads/2026/10/CompactionBench_preprint.pdf)).
 - [ ] Offline fixture evaluation first. Before any paid run, obtain explicit consent and budget, verify exact provider/model limits, then a fixed paired 10–20 task development pilot for diagnosis. Select confirmatory sample size based on variance, paired discordance and available budget; never claim a pilot is conclusive. See the matrix below.
 

@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { loadConfig, parseMode } from "./config.ts";
 import type { Mode } from "./config.ts";
+import { resolvePiSession } from "./pi/session.ts";
 import type { PiSession } from "./pi/session.ts";
 import { startReference } from "./run-reference.ts";
 import { defaultRepositoryOutput, readStatus } from "./storage/runs.ts";
@@ -13,6 +14,7 @@ export async function launch(args: readonly string[], environment: {
   readonly task?: string;
   readonly defaultConfig?: string;
   readonly pi?: PiSession;
+  readonly expectedBaseCommit?: string;
 }) {
   const { values } = parseArgs({ args: [...args], options: {
     mode: { type: "string" }, config: { type: "string" }, output: { type: "string" }, repo: { type: "string" },
@@ -25,18 +27,24 @@ export async function launch(args: readonly string[], environment: {
   const loaded = await loadConfig(configuredPath);
   const output = fromCwd(values.output ?? (loaded.output !== "runs" ? loaded.output : undefined));
   const config = { ...loaded, output: output ?? (mode.startsWith("pi-") ? "runs" : resolve(environment.cwd, "runs")) };
-  if (mode === "single" || mode === "gvs5h-v2") {
+  const pi = environment.pi ? resolvePiSession(environment.pi, loaded.models?.default) : undefined;
+  if (pi) for (const spec of Object.values(loaded.models?.roles ?? {})) resolvePiSession(pi, spec);
+  if (mode === "single" || mode === "gvs5h-v2" || mode === "single-budgeted" || mode === "task-driven-raw") {
     if (values.repo || values["allow-private-repo"] || environment.task) throw new Error("Reference modes use --task-file");
-    return startReference(mode, config, { taskFile: fromCwd(values["task-file"]), live: values.live, pi: environment.pi });
+    if (mode === "single-budgeted" || mode === "task-driven-raw") {
+      const { startRawResearch } = await import("./run-raw.ts");
+      return startRawResearch(mode, config, { taskFile: fromCwd(values["task-file"]), live: values.live, pi });
+    }
+    return startReference(mode, config, { taskFile: fromCwd(values["task-file"]), live: values.live, pi });
   }
   if (!values.live || !values["allow-private-repo"]) throw new Error("Repository workloads require --live and --allow-private-repo");
   const taskPath = fromCwd(values["task-file"]);
   if (taskPath && environment.task) throw new Error("Choose an inline task or a task file");
   const task = taskPath ? await readFile(taskPath, "utf8") : environment.task;
   if (!task) throw new Error("Provide --task-file or an inline task");
-  if (!environment.pi) throw new Error("Select a model in Pi before starting Chungus");
+  if (!pi) throw new Error("Select a model in Pi before starting Chungus");
   const { startRepository } = await import("./pi/repository.ts");
-  return startRepository(mode, config, { repo: fromCwd(values.repo) ?? environment.cwd, task, pi: environment.pi });
+  return startRepository(mode, config, { repo: fromCwd(values.repo) ?? environment.cwd, task, pi, expectedBaseCommit: environment.expectedBaseCommit });
 }
 
 export async function locateRun(cwd: string, id: string, override?: string): Promise<string> {

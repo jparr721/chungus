@@ -25,6 +25,8 @@ export interface RepositoryWorkspace {
   list(path?: string): Promise<readonly string[]>;
   write(path: string, text: string): Promise<void>;
   remove(path: string): Promise<void>;
+  checkpoint(): Promise<void>;
+  restoreCheckpoint(): Promise<void>;
   patch(): Promise<{ readonly text: string; readonly digest: string; readonly files: readonly string[] }>;
   archive(): Promise<Buffer>;
 }
@@ -268,14 +270,18 @@ function binary(entry: Entry | undefined): boolean {
   }
 }
 
-async function freezePatch(
-  baseTree: string, before: ReadonlyMap<string, Entry>, after: ReadonlyMap<string, Entry>,
-): ReturnType<RepositoryWorkspace["patch"]> {
-  const files = [...new Set([...before.keys(), ...after.keys()])].sort().filter((name) => {
+function changedPaths(before: ReadonlyMap<string, Entry>, after: ReadonlyMap<string, Entry>): string[] {
+  return [...new Set([...before.keys(), ...after.keys()])].sort().filter((name) => {
     const oldEntry = before.get(name);
     const nextEntry = after.get(name);
     return oldEntry?.mode !== nextEntry?.mode || !oldEntry?.bytes.equals(nextEntry?.bytes ?? EMPTY);
   });
+}
+
+async function freezePatch(
+  baseTree: string, before: ReadonlyMap<string, Entry>, after: ReadonlyMap<string, Entry>,
+): ReturnType<RepositoryWorkspace["patch"]> {
+  const files = changedPaths(before, after);
   if (!files.length) return { text: "", digest: createHash("sha256").digest("hex"), files };
   // Import exact bytes into a Git database with no checkout, source configuration, or hooks.
   const privateGit = await mkdtemp(join(tmpdir(), "chungus-patch-"));
@@ -375,6 +381,7 @@ export async function openRepository(
   }
 
   let pending: Promise<void> = Promise.resolve();
+  let checkpoint: ReadonlyMap<string, Entry> | undefined;
   function mutate(action: () => Promise<void>): Promise<void> {
     const next = pending.then(action);
     pending = next.catch(() => undefined);
@@ -390,6 +397,21 @@ export async function openRepository(
     }
     if (!allowed.some((entry) => containsPath(entry, name))) throw new Error("The repository path is outside the write policy");
     return name;
+  }
+
+  async function removeFile(name: string): Promise<void> {
+    if (!files.has(name)) throw new Error("Repository file does not exist");
+    await checkParents(directory, name, false);
+    const target = join(directory, name);
+    await rm(target);
+    files.delete(name);
+    for (let parent = dirname(target); parent !== directory; parent = dirname(parent)) {
+      try {
+        await rmdir(parent);
+      } catch {
+        break;
+      }
+    }
   }
 
   return {
@@ -428,18 +450,28 @@ export async function openRepository(
     },
     async remove(path) {
       const name = writePath(path);
+      await mutate(() => removeFile(name));
+    },
+    async checkpoint() {
       await mutate(async () => {
-        if (!files.has(name)) throw new Error("Repository file does not exist");
-        await checkParents(directory, name, false);
-        const target = join(directory, name);
-        await rm(target);
-        files.delete(name);
-        for (let parent = dirname(target); parent !== directory; parent = dirname(parent)) {
-          try {
-            await rmdir(parent);
-          } catch {
-            break;
-          }
+        // Entries are replaced rather than mutated; the private map retains exact bytes and modes.
+        checkpoint = new Map(files);
+      });
+    },
+    async restoreCheckpoint() {
+      await mutate(async () => {
+        if (!checkpoint) throw new Error("No repository checkpoint to restore");
+        const changed = changedPaths(files, checkpoint);
+        for (const name of changed) writePath(name);
+        // Remove obsolete paths first so file/directory replacements restore correctly.
+        for (const name of changed) {
+          if (!checkpoint.has(name)) await removeFile(name);
+        }
+        for (const name of changed) {
+          const entry = checkpoint.get(name);
+          if (!entry) continue;
+          await publishFile(directory, name, entry);
+          files.set(name, entry);
         }
       });
     },
