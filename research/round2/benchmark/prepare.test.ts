@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { conditionConfig, prepare, projectLcb, projectSwe } from "./prepare.ts";
+import { conditionConfig, prepare, projectLcb, projectSwe, validatePrimaryLcbCohort } from "./prepare.ts";
 import { loadBenchmarkManifest, runBenchmark } from "../../../src/benchmark.ts";
 import { sha256 } from "../../../src/storage/runs.ts";
 import { preflight } from "./run.ts";
@@ -66,6 +66,27 @@ test("matched controls require explicit budgets, sandbox, same model and appropr
   assert.throws(() => conditionConfig({}, "lcb"), /maxCalls/);
   assert.throws(() => conditionConfig({ ...base, models: { roles: { worker: { provider: "x", id: "y" } } } }, "lcb"), /same model/);
   assert.throws(() => conditionConfig(base, "swe"), /repository policy/);
+});
+
+test("primary cohort rejects pre-cutoff tasks, incomplete private suites and weak difficulty coverage", () => {
+  const privateCases = [{ input: "42", output: "42", testtype: "stdin" }, { input: "99", output: "99", testtype: "stdin" }];
+  const rows = ["fixture-1", "fixture-2"].map(question_id => ({ question_id, contest_date: "2026-08-01",
+    question_content: "Echo an integer.", starter_code: "", difficulty: "medium",
+    public_test_cases: [{ input: "1", output: "1", testtype: "stdin" }], private_test_cases: privateCases }));
+  const source = { datasetRevision: "fixture-pinned", sourceSha256: "a".repeat(64), graderId: "fixture-judge" };
+  const cohort = { purpose: "primary", modelProvider: "openai", modelId: "gpt-6-luna", modelCutoff: "2026-05-18",
+    datasetAsOf: "2026-09-01", minimumTasks: 2, minimumMediumOrHardFraction: 0.5,
+    selectionRule: "all eligible fixtures", sourceUrl: "https://example.invalid/fixtures" };
+  const tasks = rows.map(row => ({ vendorId: row.question_id, officialPrivateCases: 2, gradedPrivateCases: 2,
+    privateCasesSha256: sha256(JSON.stringify(privateCases)), gradedPrivateCasesSha256: sha256(JSON.stringify(privateCases)),
+    referencePass: true, wrongFails: true, publicVerifierReferencePass: true, publicVerifierRejectsWrong: true, publicPassingWrongFailsHidden: true }));
+  const audit = (tasks_: unknown) => Buffer.from(JSON.stringify({ ...source, tasks: tasks_ }));
+  assert.equal(validatePrimaryLcbCohort(cohort, rows, audit(tasks), source).tasks.length, 2);
+  assert.throws(() => validatePrimaryLcbCohort(cohort, [{ ...rows[0]!, contest_date: "2025-04-01" }, rows[1]!], audit(tasks), source), /post-cutoff/);
+  assert.throws(() => validatePrimaryLcbCohort(cohort, rows, audit([{ ...tasks[0]!, gradedPrivateCases: 1 }, tasks[1]!]), source), /judge coverage/);
+  assert.throws(() => validatePrimaryLcbCohort(cohort, rows, audit([{ ...tasks[0]!, publicPassingWrongFailsHidden: false }, tasks[1]!]), source), /judge coverage/);
+  assert.throws(() => validatePrimaryLcbCohort(cohort, rows.map(row => ({ ...row, difficulty: "easy" })), audit(tasks), source), /difficulty/);
+  assert.throws(() => validatePrimaryLcbCohort({ ...cohort, modelCutoff: "2025-01-01" }, rows, audit(tasks), source), /mismatched/);
 });
 
 test("prepare freezes only reviewed tasks, validated conditions and a separate grading index", async t => {

@@ -12,6 +12,7 @@ import type { FrozenCandidate } from "../../../src/benchmark.ts";
 import { parseConfig, record, requiredText } from "../../../src/config.ts";
 import { sha256 } from "../../../src/storage/runs.ts";
 import type { RunHandle } from "../../../src/run.ts";
+import type { Config } from "../../../src/config.ts";
 
 export interface GradeRequest {
   kind: "lcb" | "swe";
@@ -25,6 +26,26 @@ export interface IndependentGrader {
   grade(request: GradeRequest, signal: AbortSignal): Promise<"pass" | "fail">;
 }
 const readJson = async (path: string): Promise<unknown> => JSON.parse(await readFile(path, "utf8"));
+
+// All capability/ablation studies keep the same main model. Only the explicitly
+// paired manager-replacement study may vary one role, with all other settings fixed.
+export function validateManagerComparison(conditions: readonly { id: string; mode: string }[], configs: readonly Config[]) {
+  if (!configs.some(config => Object.keys(config.models?.roles ?? {}).length)) return false;
+  const [reference, intervention] = configs;
+  const [left, right] = conditions;
+  if (configs.length !== 2 || conditions.length !== 2 || left?.id !== "manager-reference" || right?.id !== "manager-cheap" ||
+      left.mode !== "pi-task-driven" || right.mode !== "pi-task-driven" || !reference || !intervention ||
+      Object.keys(reference.models?.roles ?? {}).length !== 0 ||
+      Object.keys(intervention.models?.roles ?? {}).join() !== "manager")
+    throw new Error("Role-model overrides are allowed only in the paired manager-replacement experiment");
+  function withoutRoles(config: Config) {
+    const { models, ...rest } = config;
+    return { ...rest, ...(models?.default ? { models: { default: models.default } } : {}) };
+  }
+  if (JSON.stringify(withoutRoles(reference)) !== JSON.stringify(withoutRoles(intervention)))
+    throw new Error("Manager-replacement conditions must differ only in the manager model");
+  return true;
+}
 
 export async function preflight(manifestFile: string, indexFile: string) {
   const manifest = await loadBenchmarkManifest(manifestFile);
@@ -46,16 +67,23 @@ export async function preflight(manifestFile: string, indexFile: string) {
     (task.repo !== undefined) !== (index.kind === "swe"))) throw new Error("Grading index task set does not match");
   const configs = await Promise.all(manifest.conditions.map(async condition =>
     parseConfig(await readJson(resolve(dirname(manifestFile), condition.configFile)))));
+  const cohort = index.cohort === undefined ? undefined : record(index.cohort, "primary cohort metadata");
+  if (cohort && (cohort.purpose !== "primary" || index.kind !== "lcb" || cohort.modelProvider !== "openai" ||
+      typeof cohort.modelId !== "string" || typeof cohort.modelCutoff !== "string" ||
+      typeof cohort.judgeAuditSha256 !== "string" || !/^[a-f0-9]{64}$/.test(cohort.judgeAuditSha256) ||
+      !Array.isArray(cohort.tasks) || cohort.tasks.length !== vendorIds.size ||
+      new Set(cohort.tasks.map(value => record(value, "cohort task").vendorId)).size !== vendorIds.size ||
+      cohort.tasks.some(value => ![...vendorIds.values()].includes(String(record(value, "cohort task").vendorId)))))
+    throw new Error("Primary cohort metadata does not match the frozen grading index");
   if (configs.some(config => config.maxCostUsd === undefined))
     throw new Error("Live benchmark requires an explicit maxCostUsd per condition");
-  if (configs.some(config => config.models?.roles && Object.keys(config.models.roles).length))
-    throw new Error("Capability controls cannot override models per role");
+  const managerComparison = validateManagerComparison(manifest.conditions, configs);
   const attempts = manifest.tasks.length * manifest.repetitions * manifest.conditions.length;
   const nominalUsd = configs.reduce((sum, config) => sum + config.maxCostUsd!, 0) *
     manifest.tasks.length * manifest.repetitions;
   const request = (taskId: string, candidate: FrozenCandidate): GradeRequest => ({
     kind: index.kind as GradeRequest["kind"], dataset, datasetRevision, vendorId: vendorIds.get(taskId)!, candidate });
-  return { manifest, attempts, nominalUsd, indexHash: sha256(indexBytes), request, configs };
+  return { manifest, attempts, nominalUsd, indexHash: sha256(indexBytes), request, configs, managerComparison, cohort };
 }
 
 async function fingerprint(root: string) {
@@ -122,7 +150,7 @@ async function main(args: string[]) {
   const grader = await import(pathToFileURL(graderPath).href) as IndependentGrader;
   if (grader.graderId !== plan.manifest.graderId || typeof grader.grade !== "function")
     throw new Error("Independent grader module identity mismatch");
-  const [{ ModelRuntime, ModelRegistry, VERSION }, { createPiSession, resolvePiSession }, { launch }] = await Promise.all([
+  const [{ ModelRuntime, ModelRegistry, VERSION }, { createPiSession, resolvePiSession, sessionForRole }, { launch }] = await Promise.all([
     import("@earendil-works/pi-coding-agent"), import("../../../src/pi/session.ts"), import("../../../src/application.ts")]);
   const controller = new AbortController();
   const stop = () => controller.abort(new DOMException("Cancelled", "AbortError"));
@@ -140,13 +168,22 @@ async function main(args: string[]) {
     });
     if (new Set(effectiveModels.map(model => JSON.stringify(model))).size !== 1)
       throw new Error("Capability controls require the same effective model and reasoning level");
-    const runnerIdentity = JSON.stringify({ piVersion: VERSION, effectiveModels,
+    if (plan.cohort && (effectiveModels[0]?.provider !== plan.cohort.modelProvider || effectiveModels[0]?.model !== plan.cohort.modelId))
+      throw new Error("Selected model does not match the preregistered primary cohort cutoff");
+    const effectiveManagers = plan.managerComparison ? plan.configs.map(config => {
+      const pi = sessionForRole(host, config.models, "manager");
+      return { provider: pi.model.provider, model: pi.model.id, api: pi.model.api,
+        thinkingLevel: pi.thinkingLevel, maxTokens: pi.model.maxTokens, contextWindow: pi.model.contextWindow, cost: pi.model.cost };
+    }) : undefined;
+    if (effectiveManagers && effectiveManagers[0]?.provider === effectiveManagers[1]?.provider && effectiveManagers[0]?.model === effectiveManagers[1]?.model)
+      throw new Error("Manager-replacement requires two distinct model identities");
+    const runnerIdentity = JSON.stringify({ piVersion: VERSION, effectiveModels, effectiveManagers,
       implementationSha256: await fingerprint(resolve(import.meta.dirname, "../../../src")),
       adapterSha256: sha256(await readFile(new URL(import.meta.url))),
       indexSha256: plan.indexHash, graderSha256: sha256(await readFile(graderPath)) });
     console.log(JSON.stringify({ plannedAttempts: plan.attempts, nominalSettledCapUsd: plan.nominalUsd, runnerIdentity }));
     const report = await runBenchmark({ manifestFile, output, runnerIdentity,
-      graderId: grader.graderId, signal: controller.signal,
+      graderId: grader.graderId, signal: controller.signal, stopOnInfrastructureError: true,
       async execute({ task, condition, output }, signal) {
         const options = ["--mode", condition.mode, "--config", condition.configFile,
           "--task-file", task.taskFile, "--output", output, "--live"];

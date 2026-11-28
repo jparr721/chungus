@@ -14,13 +14,13 @@ export interface BenchmarkTask {
   readonly expectedCandidateSha256?: string;
 }
 
-interface BenchmarkCondition {
+export interface BenchmarkCondition {
   readonly id: string;
   readonly mode: Mode;
   readonly configFile: string;
 }
 
-interface BenchmarkManifest {
+export interface BenchmarkManifest {
   readonly schemaVersion: 1;
   readonly repetitions: number;
   readonly graderId: string;
@@ -36,6 +36,8 @@ export interface BenchmarkExecution {
   readonly condition: FrozenCondition;
   readonly repetition: number;
   readonly output: string;
+  /** Attach the native RunHandle directory for an optional, read-only observer. */
+  readonly observeRun: (directory: string) => void;
 }
 
 export interface FrozenCandidate {
@@ -47,7 +49,7 @@ type Grade = "pass" | "fail" | "ungraded";
 const tokenMetrics = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens", "totalTokens"] as const;
 type TokenMetric = typeof tokenMetrics[number];
 
-interface Usage {
+export interface Usage {
   readonly calls: number | null;
   readonly billedSubtotalUsd: number;
   readonly estimatedSubtotalUsd: number;
@@ -60,7 +62,7 @@ interface Usage {
   readonly tokens: Readonly<Record<TokenMetric, number | null>>;
 }
 
-interface Attempt {
+export interface Attempt {
   readonly id: string;
   readonly taskId: string;
   readonly conditionId: string;
@@ -71,6 +73,8 @@ interface Attempt {
   readonly elapsedMs: number | null;
   readonly grade: Grade;
   readonly usage: Usage;
+  /** Native model-side termination code, when explicitly reported. */
+  readonly termination?: string;
   readonly errorStage?: "execute" | "freeze" | "grade";
 }
 
@@ -83,6 +87,36 @@ export interface BenchmarkOptions {
   // Evaluator-private information is unavailable to execute, and outcomes never feed subsequent calls.
   readonly grade: (task: BenchmarkTask, candidate: FrozenCandidate, signal: AbortSignal) => Promise<Exclude<Grade, "ungraded">>;
   readonly signal?: AbortSignal;
+  /** Stop dispatching new attempts after an unresolved infrastructure or grading error.
+   * Existing claims/results remain immutable. A model producing no candidate is a graded fail. */
+  readonly stopOnInfrastructureError?: boolean;
+  /** Receives a detached snapshot. Observer errors cannot affect experiment execution. */
+  readonly onProgress?: (progress: BenchmarkProgress) => void;
+}
+
+export type BenchmarkReport = ReturnType<typeof summarize>;
+
+export interface BenchmarkActiveAttempt {
+  readonly id: string;
+  readonly taskId: string;
+  readonly conditionId: string;
+  readonly repetition: number;
+  readonly state: "executing" | "grading";
+  readonly runDirectory?: string;
+}
+
+export interface BenchmarkProgress {
+  readonly phase: "prepared" | "attempt" | "run" | "grading" | "settled" | "finished";
+  readonly planned: number;
+  /** All examined attempt positions, including unstarted and interrupted ones. */
+  readonly settled: number;
+  /** Terminal attempt outcomes, excluding interrupted and unstarted positions. */
+  readonly completed: number;
+  readonly graded: number;
+  readonly elapsedMs: number;
+  readonly output: string;
+  readonly active?: BenchmarkActiveAttempt;
+  readonly report: BenchmarkReport;
 }
 
 function fields(value: unknown, label: string, known: readonly string[]): Record<string, unknown> {
@@ -281,29 +315,34 @@ async function freezeCandidate(outcome: RunOutcome, attemptDirectory: string): P
   return { path, sha256: declared };
 }
 
-function summarize(attempts: readonly Attempt[], conditionIds: readonly string[]) {
+function summarize(attempts: readonly Attempt[], conditionIds: readonly string[], plannedPerCondition?: number, stoppedAfterInfrastructureError?: string) {
   const conditions = conditionIds.map((id) => {
     const rows = attempts.filter(({ conditionId }) => conditionId === id);
     const attempted = rows.filter(({ state }) => state !== "not_started");
     const successes = rows.filter(({ grade }) => grade === "pass").length;
     const failures = rows.filter(({ grade }) => grade === "fail").length;
     const totalCostUsd = sum(attempted.map(({ usage }) => usage.totalCostUsd));
-    return { id, planned: rows.length, attempted: attempted.length, graded: successes + failures, successes, failures,
+    const planned = plannedPerCondition ?? rows.length;
+    return { id, planned, attempted: attempted.length, graded: successes + failures, successes, failures,
       ungraded: attempted.length - successes - failures, interrupted: rows.filter(({ state }) => state === "interrupted").length,
+      modelProtocolFailures: rows.filter(({ termination }) => termination === "protocol_error").length,
       successRateAmongGraded: successes + failures ? successes / (successes + failures) : null,
-      successRateLowerBound: successes / rows.length, totalCostUsd,
+      successRateLowerBound: successes / planned, totalCostUsd,
       billedSubtotalUsd: attempted.reduce((total, { usage }) => total + usage.billedSubtotalUsd, 0),
       estimatedSubtotalUsd: attempted.reduce((total, { usage }) => total + usage.estimatedSubtotalUsd, 0),
-      costPerSuccessUsd: totalCostUsd !== null && successes > 0 && successes + failures === attempted.length ? totalCostUsd / successes : null,
+      billedCalls: attempted.reduce((total, { usage }) => total + usage.billedCalls, 0),
+      estimatedCalls: attempted.reduce((total, { usage }) => total + usage.estimatedCalls, 0),
+      unknownCostCalls: sum(attempted.map(({ usage }) => usage.unknownCostCalls)),
+      costPerSuccessUsd: totalCostUsd !== null && successes > 0 && successes + failures === planned ? totalCostUsd / successes : null,
       calls: sum(attempted.map(({ usage }) => usage.calls)),
       decisionCalls: sum(attempted.map(({ usage }) => usage.decisionCalls)), decisionCostUsd: sum(attempted.map(({ usage }) => usage.decisionCostUsd)),
       tokens: Object.fromEntries(tokenMetrics.map((key) => [key, sum(attempted.map(({ usage }) => usage.tokens[key]))])),
       elapsedMs: sum(attempted.map(({ elapsedMs }) => elapsedMs)) };
   });
-  const baseline = conditionIds[0]!;
   const key = (task: string, condition: string, repetition: number) => JSON.stringify([task, condition, repetition]);
   const byKey = new Map(attempts.map((attempt) => [key(attempt.taskId, attempt.conditionId, attempt.repetition), attempt]));
-  const comparisons = conditionIds.slice(1).map((condition) => {
+  // All ordered, nonduplicated pairwise contrasts; the earlier arm is the control.
+  const comparisons = conditionIds.flatMap((baseline, index) => conditionIds.slice(index + 1).map((condition) => {
     let wins = 0, losses = 0, ties = 0, missing = 0;
     for (const control of attempts.filter(({ conditionId }) => conditionId === baseline)) {
       const candidate = byKey.get(key(control.taskId, condition, control.repetition));
@@ -313,17 +352,41 @@ function summarize(attempts: readonly Attempt[], conditionIds: readonly string[]
       else losses++;
     }
     const paired = wins + losses + ties;
-    return { baseline, condition, paired, missing, wins, losses, ties, successRateDifference: paired ? (wins - losses) / paired : null };
-  });
-  return { attempts, conditions, comparisons };
+    return { baseline, condition, paired, missing: plannedPerCondition === undefined ? missing : plannedPerCondition - paired,
+      wins, losses, ties, successRateDifference: paired ? (wins - losses) / paired : null };
+  }));
+  return { attempts, conditions, comparisons, ...(stoppedAfterInfrastructureError ? { stoppedAfterInfrastructureError } : {}) };
 }
 
 /** Sequential paired execution. Never silently re-run an already claimed or interrupted attempt. */
 export async function runBenchmark(options: BenchmarkOptions) {
+  const startedAt = performance.now();
   const signal = options.signal ?? new AbortController().signal;
   signal.throwIfAborted();
   const { output, manifest, tasks, conditions, manifestHash } = await prepare(options);
   const attempts: Attempt[] = [];
+  const conditionIds = conditions.map(({ condition }) => condition.id);
+  const plannedPerCondition = tasks.length * manifest.repetitions;
+  const planned = plannedPerCondition * conditions.length;
+  let stoppedAfterInfrastructureError: string | undefined;
+  function progress(phase: BenchmarkProgress["phase"], active?: BenchmarkActiveAttempt) {
+    if (!options.onProgress) return;
+    try {
+      options.onProgress(structuredClone({ phase, planned, settled: attempts.length,
+        completed: attempts.filter(({ state }) => state !== "not_started" && state !== "interrupted").length,
+        graded: attempts.filter(({ grade }) => grade !== "ungraded").length,
+        elapsedMs: performance.now() - startedAt, output, active,
+        report: summarize(attempts, conditionIds, plannedPerCondition, stoppedAfterInfrastructureError) }));
+    } catch { /* Telemetry must not alter the experiment or its persisted observations. */ }
+  }
+  function settle(result: Attempt) {
+    attempts.push(result);
+    if (options.stopOnInfrastructureError && (result.errorStage !== undefined ||
+      result.state === "infra_error" || result.state === "unsupported" || result.state === "executor_error"))
+      stoppedAfterInfrastructureError ??= result.id;
+    progress("settled");
+  }
+  progress("prepared");
   for (let repetition = 1; repetition <= manifest.repetitions; repetition++) {
     for (const [taskIndex, { task, privateTask }] of tasks.entries()) {
       // Alternate ordering to avoid systematically putting one condition first.
@@ -342,15 +405,15 @@ export async function runBenchmark(options: BenchmarkOptions) {
           if (result.id !== id || result.taskId !== task.id || result.conditionId !== condition.id || result.repetition !== repetition) throw new Error("Mismatched persisted attempt");
           if (result.candidate && (result.candidate.path !== join(directory, candidateFilename(condition.mode)) ||
             sha256(await readFile(result.candidate.path)) !== result.candidate.sha256)) throw new Error("Frozen benchmark candidate changed");
-          attempts.push(result);
+          settle(result);
           continue;
         }
-        if (signal.aborted) {
+        if (signal.aborted || stoppedAfterInfrastructureError !== undefined) {
           const claimed = await realpath(directory).then(() => true, (error: NodeJS.ErrnoException) => {
             if (error.code === "ENOENT") return false;
             throw error;
           });
-          attempts.push(pending(claimed ? "interrupted" : "not_started"));
+          settle(pending(claimed ? "interrupted" : "not_started"));
           continue;
         }
         if (task.repo && (await resolveRepository(task.repo)).base !== task.baseCommit) throw new Error(`Repository base changed for ${task.id}`);
@@ -361,16 +424,32 @@ export async function runBenchmark(options: BenchmarkOptions) {
           if (error.code === "EEXIST") return false;
           throw error;
         });
-        if (!claimed) { attempts.push(pending("interrupted")); continue; }
+        if (!claimed) { settle(pending("interrupted")); continue; }
         await atomicWrite(join(directory, "started.json"), json(entry));
+        let active: BenchmarkActiveAttempt = { ...entry, state: "executing" };
+        let observing = true;
+        progress("attempt", active);
+        const runsOutput = join(directory, "runs");
+        function observeRun(runDirectory: string) {
+          if (!options.onProgress || !observing || active.state !== "executing" || active.runDirectory) return;
+          const normalized = resolve(runDirectory);
+          const path = relative(runsOutput, normalized);
+          if (!path || isAbsolute(path) || path === ".." || path.startsWith("../") || path.startsWith("..\\")) return;
+          active = { ...active, runDirectory: normalized };
+          progress("run", active);
+        }
         let result: Attempt = { ...pending("interrupted"), state: "executor_error" };
         const start = performance.now();
         let stage: NonNullable<Attempt["errorStage"]> = "execute";
         try {
           signal.throwIfAborted();
           // Explicit projection: no grading fields or manifest are handed to the workload.
-          const outcome = await options.execute({ task, condition, repetition, output: join(directory, "runs") }, signal);
-          result = { ...result, state: outcome.state, runId: outcome.id, elapsedMs: performance.now() - start, usage: await readUsage(outcome.directory) };
+          const outcome = await options.execute({ task, condition, repetition, output: runsOutput, observeRun }, signal);
+          if (!active.runDirectory) observeRun(outcome.directory);
+          const summary = outcome.summary && typeof outcome.summary === "object" ? outcome.summary as Record<string, unknown> : {};
+          const termination = typeof summary.termination === "string" && /^[a-z_]{1,80}$/.test(summary.termination) ? summary.termination : undefined;
+          result = { ...result, state: outcome.state, runId: outcome.id, elapsedMs: performance.now() - start, usage: await readUsage(outcome.directory),
+            ...(termination ? { termination } : {}) };
           if (outcome.mode !== condition.mode) throw new Error("Executor returned the wrong condition");
           stage = "freeze";
           const candidate = await freezeCandidate(outcome, directory);
@@ -378,6 +457,8 @@ export async function runBenchmark(options: BenchmarkOptions) {
             result = { ...result, candidate };
             if (!signal.aborted) {
               stage = "grade";
+              active = { ...active, state: "grading" };
+              progress("grading", active);
               const grade = await options.grade(privateTask, candidate, signal);
               if (grade !== "pass" && grade !== "fail") throw new Error("Invalid grader result");
               if (sha256(await readFile(candidate.path)) !== candidate.sha256) throw new Error("Grader modified the frozen candidate");
@@ -388,12 +469,14 @@ export async function runBenchmark(options: BenchmarkOptions) {
           // The call may have incurred cost. Keep its claim and any known run/usage, without claiming success.
           result = { ...result, elapsedMs: result.elapsedMs ?? performance.now() - start, errorStage: stage };
         }
+        observing = false;
         await atomicWrite(resultPath, json(result));
-        attempts.push(result);
+        settle(result);
       }
     }
   }
-  const report = summarize(attempts, conditions.map(({ condition }) => condition.id));
+  const report = summarize(attempts, conditionIds, plannedPerCondition, stoppedAfterInfrastructureError);
   await atomicWrite(join(output, "report.json"), json(report));
+  progress("finished");
   return report;
 }

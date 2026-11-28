@@ -133,7 +133,10 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
               signal.throwIfAborted();
               throw new Error("Pi model request failed");
             }
-          }, (message) => ({ ...describePiReply(message, model.cost), requestedThinkingLevel: selected.thinkingLevel })).then(() => {}, (error: unknown) => {
+          }, (message) => ({ ...describePiReply(message, model.cost), requestedThinkingLevel: selected.thinkingLevel,
+            // A failed provider stream with no usage receipt is infrastructure,
+            // not a successfully graded model budget cutoff.
+            transportFailure: message.stopReason === "error" || message.stopReason === "aborted" })).then(() => {}, (error: unknown) => {
             dispatchFailure = { error };
             reject(error);
           });

@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": { "outDir": "dist", "rootDir": ".", "declaration": true, "sourceMap": true },
-  "include": ["extensions/**/*.ts", "src/cli.ts"]
+  "include": ["extensions/**/*.ts", "src/cli.ts", "research/round2/benchmark/prepare.ts"]
 }

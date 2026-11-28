@@ -37,8 +37,7 @@ export function analyze(report) {
   }
   if (report.conditions.some(c => typeof c.planned === "number" && c.planned !== pairs.size))
     throw new Error("Benchmark report omits planned task/repetition pairs");
-  const baseline = conditions[0];
-  return conditions.slice(1).map(condition => {
+  return conditions.flatMap((baseline, i) => conditions.slice(i + 1).map(condition => {
     const tasks = new Map();
     let wins = 0, losses = 0, ties = 0, incomplete = 0;
     let lower = 0, upper = 0;
@@ -74,7 +73,7 @@ export function analyze(report) {
       costPerSuccessUsd: { baseline: costA ?? null, intervention: costB ?? null,
         ratio: typeof costA === "number" && costA > 0 && typeof costB === "number" ? costB / costA : null },
     };
-  });
+  }));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

@@ -109,6 +109,59 @@ test("paired runner freezes public inputs, grades independently, reports costs, 
   assert.deepEqual(count(), { executes: 8, grades: 8 });
 });
 
+test("four-arm benchmark reports every paired contrast, including Chungus versus budgeted-single and GVS5H", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "chungus-pairs-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { options } = await fixture(root);
+  const conditions = ["single", "single-budgeted", "gvs5h-v2", "task-driven-raw"].map(mode => ({ id: mode, mode, configFile: `${mode}.json` }));
+  for (const condition of conditions) await writeFile(join(root, condition.configFile), "{}");
+  await writeFile(options.manifestFile, JSON.stringify({ ...manifest, conditions }));
+  const report = await runBenchmark(options);
+  assert.equal(report.comparisons.length, 6);
+  assert.ok(report.comparisons.some(c => c.baseline === "single-budgeted" && c.condition === "task-driven-raw" && c.paired === 4));
+  assert.ok(report.comparisons.some(c => c.baseline === "gvs5h-v2" && c.condition === "task-driven-raw" && c.paired === 4));
+  assert.ok(report.conditions.every(c => c.billedCalls === 4 && c.estimatedCalls === 0 && c.unknownCostCalls === 0));
+});
+
+test("fail-fast preserves the failed claim and never starts the rest after unresolved infrastructure errors", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "chungus-fail-fast-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { options, count } = await fixture(root);
+  const failFast: BenchmarkOptions = { ...options, stopOnInfrastructureError: true, async execute(input, signal) {
+    return { ...await options.execute(input, signal), state: "infra_error" };
+  } };
+  const report = await runBenchmark(failFast);
+  assert.deepEqual(count(), { executes: 1, grades: 0 });
+  assert.equal(report.stoppedAfterInfrastructureError, report.attempts[0]?.id);
+  assert.equal(report.attempts[0]?.state, "infra_error");
+  assert.equal(report.attempts[0]?.usage.totalCostUsd, 0.25);
+  assert.ok(report.attempts.slice(1).every(a => a.state === "not_started" && a.grade === "ungraded"));
+  assert.equal(report.comparisons[0]?.missing, 4);
+  assert.deepEqual(await runBenchmark(failFast), report);
+  assert.deepEqual(count(), { executes: 1, grades: 0 });
+});
+
+test("fail-fast stops on grading failure but not on a complete model protocol failure with no candidate", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "chungus-stop-grade-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { options, count } = await fixture(root);
+  const stopped = await runBenchmark({ ...options, stopOnInfrastructureError: true, async grade() { throw new Error("grader unavailable"); } });
+  assert.equal(stopped.attempts[0]?.errorStage, "grade");
+  assert.equal(stopped.stoppedAfterInfrastructureError, stopped.attempts[0]?.id);
+  assert.deepEqual(count(), { executes: 1, grades: 0 });
+  const protocol = await runBenchmark({ ...options, output: join(root, "protocol-experiment"), stopOnInfrastructureError: true,
+    async execute({ condition, output }) {
+      const directory = join(output, "run");
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, "events.jsonl"), [...receipt("a", 0.25, null), { type: "run_end", calls: 1 }].map(event => JSON.stringify(event)).join("\n"));
+      return { id: "protocol-failure", mode: condition.mode, state: "completed", directory,
+        summary: { candidateSha256: null, termination: "protocol_error" } };
+    } });
+  assert.equal(protocol.stoppedAfterInfrastructureError, undefined);
+  assert.ok(protocol.attempts.every(a => a.grade === "fail" && a.termination === "protocol_error"));
+  assert.ok(protocol.conditions.every(c => c.failures === 4 && c.modelProtocolFailures === 4 && c.totalCostUsd === 1));
+});
+
 test("cancelled and interrupted claims are never repeated on resume; unknown costs stay unknown", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "chungus-resume-"));
   t.after(() => rm(root, { recursive: true, force: true }));

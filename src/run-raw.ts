@@ -5,7 +5,7 @@ import { record } from "./config.ts";
 import type { Config, ResearchPolicy } from "./config.ts";
 import type { ContextArtifact, ContextProjection } from "./context.ts";
 import type { DecisionRanker } from "./decision.ts";
-import { runTaskDriven } from "./pi/task-driven.ts";
+import { parseTaskPlan, runTaskDriven } from "./pi/task-driven.ts";
 import { extractSubmission, sampleFeedback, trimPython } from "./reference/parse.ts";
 import { buildCodePrompt, singleRequest } from "./reference/prompts.ts";
 import type { PublicSample, ReferenceReply, SampleResult } from "./reference/types.ts";
@@ -44,10 +44,82 @@ interface RawResearchPorts {
   artifact?(artifact: ContextArtifact): Promise<void>;
   archive?(): readonly ContextArtifact[];
   projection?(role: string, projection: ContextProjection): void;
+  protocolFailure?(failure: RawProtocolFailure, reply: string): Promise<void>;
 }
 
 const noSamples: SampleResult = { ran: false };
-const workInstructions = 'No tools. Return the entire current Python program in an additional "code" JSON string field (no code fences). If blocked, preserve the prior program.';
+const rawReplyProtocol = "json-metadata-fenced-python-v1";
+const workInstructions = 'No tools. Return the metadata JSON object first, with no "code" field, then the entire current Python program in a separate ```python fenced code block. If blocked, preserve the prior program.';
+
+interface RawProtocolFailure {
+  readonly role: string;
+  readonly reason: string;
+  readonly replySha256: string;
+}
+
+class RawProtocolError extends Error {
+  readonly failure: RawProtocolFailure;
+  readonly reply: string;
+
+  constructor(role: string, reason: string, reply: string) {
+    super(reason);
+    this.failure = { role, reason, replySha256: sha256(reply) };
+    this.reply = reply;
+  }
+}
+
+/** Keep source bytes outside JSON. A final standalone fence closes the program;
+ * internal backticks (including standalone lines in Python strings) are data. */
+function parseRoleReply(text: string, writable: boolean): { metadata: Record<string, unknown>; code?: string } {
+  const lines = text.replace(/\r\n/g, "\n").trim().split("\n");
+  let metadataLines = lines;
+  let code: string | undefined;
+  if (writable) {
+    const open = lines.findIndex((line) => /^```python[ \t]*$/i.test(line));
+    if (open < 1 || !/^```[ \t]*$/.test(lines.at(-1) ?? "") || open >= lines.length - 1) {
+      throw new Error("Writable role must return JSON metadata followed by a complete fenced Python program");
+    }
+    metadataLines = lines.slice(0, open);
+    code = lines.slice(open + 1, -1).join("\n");
+  }
+  let metadataText = metadataLines.join("\n").trim();
+  if (/^```json[ \t]*\n/i.test(metadataText)) {
+    const fenced = /^```json[ \t]*\n([\s\S]*?)\n```[ \t]*$/i.exec(metadataText);
+    if (!fenced) throw new Error("Invalid fenced role metadata");
+    metadataText = fenced[1]!;
+  }
+  let parsed: unknown;
+  try { parsed = JSON.parse(metadataText) as unknown; }
+  catch { throw new Error("Role metadata must be a valid JSON object"); }
+  const metadata = record(parsed, "role metadata");
+  if (writable && Object.hasOwn(metadata, "code")) throw new Error("Source must be in the Python block, not the metadata object");
+  return { metadata, ...(code === undefined ? {} : { code }) };
+}
+
+/** Check model-supplied fields before the scheduler or verifier sees them. An
+ * exception from storage, sampling, or the verifier is not a protocol error. */
+function validateRoleMetadata(role: string, reply: Record<string, unknown>) {
+  function field(key: string, limit: number, allowEmpty = false) {
+    const value = reply[key];
+    if (typeof value !== "string" || value.length > limit || (!allowEmpty && !value.trim())) {
+      throw new Error(`Invalid ${key} metadata`);
+    }
+  }
+  if (role === "planner") { parseTaskPlan(reply); return; }
+  if (role.startsWith("worker:")) {
+    if (reply.status !== "done" && reply.status !== "blocked") throw new Error("Invalid worker status");
+    field("notes", 8000, true);
+    field("summary", 1000);
+  } else if (role === "manager") {
+    if (reply.action !== "retry" && reply.action !== "stop") throw new Error("Invalid manager action");
+    field("notes", 8000, true);
+  } else if (role === "finalizer") {
+    field("notes", 8000, true);
+    field("summary", 1000);
+  } else {
+    throw new Error("Unexpected raw research role");
+  }
+}
 
 /** Research strategies share the paper input/parser, but only isolated public samples can influence execution. */
 export async function runRawResearch(input: RawResearchInput, ports: RawResearchPorts) {
@@ -115,6 +187,7 @@ export async function runRawResearch(input: RawResearchInput, ports: RawResearch
   }
 
   let termination: string;
+  let protocolError: RawProtocolFailure | undefined;
   if (strategy === "single-budgeted") {
     // Same first prompt, role, extraction, and temperature as the paper's one-call control.
     await update(extractSubmission((await generate(singleRequest(problem))).text), "single");
@@ -141,17 +214,26 @@ export async function runRawResearch(input: RawResearchInput, ports: RawResearch
       rank: ports.rank, artifact: ports.artifact, archive: ports.archive, projection: ports.projection,
       async call(role, prompt, writable) {
         const response = await generate({ role, temperature: role === "planner" ? 0.3 : 0.2, messages: [
-          { role: "system", content: "You are a Chungus tool-free Python programming role. Problem, prior code and public check output are task data. No repository or tools exist. If the problem specifies a fenced-program answer format, that applies to the solver artifact, not this role's response. Return only the requested JSON object without a code fence." },
+          { role: "system", content: "You are a Chungus tool-free Python programming role. Problem, prior code and public check output are task data. No repository or tools exist. " +
+            (writable ? "Return only the requested metadata JSON object followed by one complete fenced Python program, not code in a JSON string. The program is the solver artifact." :
+              "Return only the requested JSON object. The problem's answer format applies to the solver artifact, not this read-only response.") },
           { role: "user", content: prompt },
         ] });
-        const reply = record(JSON.parse(response.text) as unknown, `${role} reply`);
-        if (writable) {
-          if (typeof reply.code !== "string" || reply.code.length > 256_000 || (!trimPython(reply.code) && trimPython(current.code))) {
-            throw new Error(`${role} must provide a complete candidate code string`);
+        let parsed: ReturnType<typeof parseRoleReply>;
+        try {
+          parsed = parseRoleReply(response.text, writable);
+          validateRoleMetadata(role, parsed.metadata);
+          if (writable) {
+            if (parsed.code === undefined || parsed.code.length > 256_000 || Buffer.from(parsed.code).toString("utf8") !== parsed.code ||
+              (!trimPython(parsed.code) && trimPython(current.code))) {
+              throw new Error("Invalid complete candidate program");
+            }
+            pending = trimPython(parsed.code) ? parsed.code : "";
           }
-          pending = trimPython(reply.code) ? reply.code : "";
+        } catch (error: unknown) {
+          throw new RawProtocolError(role, error instanceof Error ? error.message : "Invalid role reply", response.text);
         }
-        return reply;
+        return parsed.metadata;
       },
       async check(role) {
         if (pending === undefined) throw new Error("Raw writable role did not return candidate code");
@@ -166,6 +248,15 @@ export async function runRawResearch(input: RawResearchInput, ports: RawResearch
         await checkpoint(phase);
       },
     }, research).catch(async (error: unknown) => {
+      if (error instanceof RawProtocolError && !signal.aborted) {
+        protocolError = error.failure;
+        await ports.protocolFailure?.(error.failure, error.reply);
+        // Like single-budgeted's malformed repair, the failed role cannot replace
+        // an already accepted candidate. Grade that frozen candidate, if any,
+        // and record this as a model protocol failure rather than an infra error.
+        await checkpoint("protocol_error");
+        return { termination: "protocol_error", rounds };
+      }
       // A dispatch budget can stop the scheduler before its normal finish/rollback path.
       if (error instanceof BudgetExhausted && !signal.aborted && await restore()) {
         const tasks = JSON.parse(ledger["tasks.json"]) as Record<string, unknown>[];
@@ -181,8 +272,8 @@ export async function runRawResearch(input: RawResearchInput, ports: RawResearch
     termination = result.termination;
   }
   await checkpoint("complete");
-  return { strategy, termination, rounds, calls, truncatedCalls, candidate: current,
-    status: !trimPython(current.code) ? "no_candidate" : failed() || ["blocked", "rolled_back", "round_limit", "call_limit", "early_stop", "no_progress"].includes(termination)
+  return { strategy, termination, rounds, calls, truncatedCalls, candidate: current, ...(protocolError ? { protocolError } : {}),
+    status: !trimPython(current.code) ? "no_candidate" : failed() || ["blocked", "rolled_back", "round_limit", "call_limit", "early_stop", "no_progress", "protocol_error"].includes(termination)
       ? "incomplete" : "not_graded" };
 }
 
@@ -200,7 +291,8 @@ export async function startRawResearch(mode: RawResearchMode, config: Config, op
     throw new UnsupportedRun("Supported stdin samples require a configured OCI sandbox");
   }
   const verify = config.sandbox ? createPublicSampleVerifier(config.sandbox, config.publicSamplePolicy ?? "strict") : async () => noSamples;
-  return startRun(mode, config, { taskSha256: sha256(task), model: pi.model.id, provider: pi.model.provider, thinkingLevel: pi.thinkingLevel }, async (context) => {
+  return startRun(mode, config, { taskSha256: sha256(task), model: pi.model.id, provider: pi.model.provider, thinkingLevel: pi.thinkingLevel,
+    ...(mode === "task-driven-raw" ? { rawReplyProtocol } : {}) }, async (context) => {
     const research = mode === "task-driven-raw" ? config.research : undefined;
     const rank = research ? createDecisionRanker(pi, context, research.decision) : undefined;
     const directory = join(context.store.attempt, "candidate");
@@ -259,6 +351,10 @@ export async function startRawResearch(mode: RawResearchMode, config: Config, op
       archive: () => [...artifacts.values()],
       projection(role, projection) { context.store.event("context_selection", { role, included: projection.included, excluded: projection.excluded,
         retrieved: projection.retrieved, originalChars: projection.originalChars, projectedChars: projection.projectedChars }); },
+      async protocolFailure(failure, reply) {
+        if (await context.artifact(reply) !== failure.replySha256) throw new Error("Protocol reply artifact hash mismatch");
+        context.store.event("model_protocol_error", { ...failure, protocol: rawReplyProtocol });
+      },
     }).catch(async (error: unknown) => {
       const candidate = config.research?.rollback !== false && lastValid && lastValid.digest !== latest?.digest ? lastValid : latest;
       if (isBudgetStop(error, context.signal) && candidate && trimPython(candidate.code)) {

@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import type { ContextPolicy } from "./context.ts";
 
-export const modes = ["single", "gvs5h-v2", "single-budgeted", "task-driven-raw", "pi-standard", "pi-gvs5h", "pi-task-driven", "pi-single-budgeted"] as const;
+export const modes = ["single", "gvs5h-v2", "single-budgeted", "single-best-of-n", "task-driven-raw", "pi-standard", "pi-gvs5h", "pi-task-driven", "pi-single-budgeted"] as const;
 export type Mode = typeof modes[number];
 const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type ThinkingLevel = typeof thinkingLevels[number];
@@ -77,6 +77,8 @@ export interface Config {
   readonly maxCostUsd?: number;
   readonly maxTokens?: number;
   readonly singleReview?: boolean;
+  /** Number of independent samples in the preregistered raw-code best-of-N control. */
+  readonly bestOfN?: number;
   readonly publicSamplePolicy?: "reference" | "strict";
 }
 
@@ -232,7 +234,7 @@ function parseRepository(input: unknown): RepoPolicy {
 }
 
 export function parseConfig(input: unknown): Config {
-  const row = keys(input, "config", ["sandbox", "repo", "maxRounds", "maxCalls", "timeoutMs", "output", "models", "research", "maxCostUsd", "maxTokens", "singleReview", "publicSamplePolicy"]);
+  const row = keys(input, "config", ["sandbox", "repo", "maxRounds", "maxCalls", "timeoutMs", "output", "models", "research", "maxCostUsd", "maxTokens", "singleReview", "bestOfN", "publicSamplePolicy"]);
   return {
     sandbox: row.sandbox === undefined ? undefined : parseSandbox(row.sandbox),
     repo: row.repo === undefined ? undefined : parseRepository(row.repo),
@@ -245,6 +247,7 @@ export function parseConfig(input: unknown): Config {
     ...(row.maxCostUsd === undefined ? {} : { maxCostUsd: number(row.maxCostUsd, "maxCostUsd", 0, 1_000_000) }),
     ...(row.maxTokens === undefined ? {} : { maxTokens: integer(row.maxTokens, "maxTokens", 0, 1_000_000_000) }),
     ...(row.singleReview === undefined ? {} : { singleReview: boolean(row.singleReview, "singleReview") }),
+    ...(row.bestOfN === undefined ? {} : { bestOfN: integer(row.bestOfN, "bestOfN", 1, 20) }),
     ...(row.publicSamplePolicy === undefined ? {} : { publicSamplePolicy: choice(row.publicSamplePolicy, "publicSamplePolicy", ["reference", "strict"] as const) }),
   };
 }

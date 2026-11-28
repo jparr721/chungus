@@ -14,6 +14,29 @@ pi -e "$PWD/dist/extensions/index.js"
 
 To make Chungus available in later Pi sessions, run `pi install "$PWD"` from the built checkout.
 
+## SWE-rebench July 2026
+
+`/chungus benchmark swe-rebench` currently performs a read-only readiness review of a locally reviewed July 2026 inventory and its official control receipts. It cannot start inference. The real dataset archive, compatible base snapshots, and independent Harbor evaluator still need verification against the actual release; a fixture or a self-reported reward is not a substitute.
+
+The review binds the selected Luna model and medium effort to the documented cutoff, requires an explicit disposition for all 111 published problems, checks dates of the original issue and solution PR, and checks pinned task, verifier, image and control receipt identities. Only reviewed ordinary non-security engineering tasks are eligible. The cost-tier plan reports the number of paired attempts and nominal settled cost against the declared approval; identical ceilings are not evidence of identical realized compute.
+
+## LiveCodeBench in Pi
+
+The primary study is blocked until a reviewed, full-test, post-cutoff cohort is ready. The public LiveCodeBench v6 release predates the published Luna training cutoffs. The default `/chungus benchmark livecodebench` command refuses to spend credits on the old diagnostic cohort. Select a model and reasoning effort inside Pi; the explicit diagnostic command remains available for infrastructure checks only:
+
+```text
+/chungus benchmark livecodebench smoke
+/chungus-status
+/chungus-cancel
+/chungus-inspect
+```
+
+The benchmark command presents the selected model, reasoning level and nominal $10 inference ceiling (20 attempts, $0.50 per attempt). Accepting it prepares the pinned five-problem LiveCodeBench v6 smoke cohort, pulls a Python Docker image if required, independently checks known-good and known-bad solutions, then runs the four native Chungus capability controls. No model inference starts if preparation or grading validation fails. Python 3, Node and a working Docker daemon are required; no separate model login or benchmark script is needed. The first preparation downloads approximately 134 MB.
+
+The progress widget shows per-condition grades, in-flight and settled model calls, observed input/output/reasoning/cache tokens, billed and catalog-estimated costs, and elapsed time. Unknown or in-flight receipts are not treated as zero. `/chungus-inspect` displays the final comparison and report path. Frozen inputs, outputs and usage artifacts are stored under `~/.cache/chungus/benchmarks/livecodebench-smoke/`. Cancelling retains settled results. The nominal spend is a settled-usage ceiling, not a hard pre-dispatch maximum.
+
+This fixed cohort uses genuine competition problems and a small, independent slice of their hidden tests. It is for end-to-end validation, **not** a full LiveCodeBench score or a GVS5H paper replication. No general benchmark source or repository target is accepted by this native command.
+
 ## Run a repository task
 
 Put a tool policy in `.chungus.json` at the Git checkout root or pass it explicitly with `--config`. Start from [the example policy](configs/repo-v2.json) and set the editable paths and optional named checks to match the repository. Work starts from the clean `HEAD` snapshot. Select your model and thinking level in Pi before invoking Chungus.

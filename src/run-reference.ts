@@ -1,8 +1,10 @@
 import { readFile } from "node:fs/promises";
 import { extname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { record, requiredText } from "./config.ts";
 import type { Config } from "./config.ts";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { AssistantMessage, ProviderResponse } from "@earendil-works/pi-ai";
 import type { PiSession } from "./pi/session.ts";
 import { describePiReply, resolvePiSession, sessionForRole } from "./pi/session.ts";
 import { extractSubmission, runReference } from "./reference/index.ts";
@@ -38,22 +40,72 @@ export function parseTask(mode: ReferenceMode, path: string, raw: string): Refer
 
 export type RawGenerationRequest = Omit<ReferenceRequest, "role"> & { readonly role: string };
 
+// Retry only explicit HTTP rejections at the direct OpenAI API, not an accepted
+// stream whose work or billing may be ambiguous. A terminal quota error is not transient.
+export function rejectionDelay(message: AssistantMessage, responses: readonly ProviderResponse[], retry: number): number | undefined {
+  if (responses.length !== 1 || message.stopReason !== "error" || message.responseId || message.content.length ||
+      message.usage.totalTokens !== 0 || message.usage.input !== 0 || message.usage.output !== 0 ||
+      message.usage.cacheRead !== 0 || message.usage.cacheWrite !== 0 || (message.usage.reasoning ?? 0) !== 0 ||
+      message.usage.cost.total !== 0 || message.usage.cost.totalFromProvider === true) return;
+  const { status, headers } = responses[0]!;
+  if (![429, 503].includes(status) || headers["x-should-retry"] === "false" ||
+      /insufficient.quota|billing.hard.limit|usage.limit.reached|subscription.sharing|exceeded your current quota/i.test(message.errorMessage ?? "")) return;
+  let ms = 500 * 2 ** retry;
+  if (headers["retry-after-ms"] !== undefined) ms = Number(headers["retry-after-ms"]);
+  else if (headers["retry-after"] !== undefined) {
+    const seconds = Number(headers["retry-after"]);
+    ms = Number.isFinite(seconds) ? seconds * 1000 : Math.max(0, Date.parse(headers["retry-after"]) - Date.now());
+  }
+  // Do not shorten the server's required wait. Long outages are infrastructure failures.
+  return Number.isFinite(ms) && ms >= 0 && ms <= 30_000 ? ms : undefined;
+}
+
 /** Shared direct Pi dispatch, preserving the original reference request bytes and role model. */
 export async function generateReferenceReply(pi: PiSession, config: Config, context: RunContext,
   request: RawGenerationRequest, signal: AbortSignal, thinkingLevel?: ThinkingLevel): Promise<ReferenceReply> {
   const roleSession = sessionForRole(pi, config.models, request.role);
   const selected = thinkingLevel === undefined ? roleSession : resolvePiSession(roleSession,
     { provider: roleSession.model.provider, id: roleSession.model.id, thinkingLevel });
-  const message = await context.dispatch(request.role, async () => {
+  const strict = config.publicSamplePolicy === "strict";
+  const canRetry = strict && selected.model.provider === "openai" && selected.model.api === "openai-responses";
+  const requestSha256 = strict ? await context.artifact(JSON.stringify({ role: request.role, messages: request.messages,
+    model: selected.model.id, provider: selected.model.provider, thinkingLevel: selected.thinkingLevel,
+    temperature: request.temperature })) : undefined;
+  for (let retry = 0; ; retry++) {
+    let result;
+    try {
+      result = await context.dispatch(request.role, async () => {
+        signal.throwIfAborted();
+        const timestamp = Date.now(), responses: ProviderResponse[] = [];
+        const message = await selected.stream(selected.model, { messages: request.messages.map((part) => ({ ...part, timestamp })) },
+          { signal, temperature: request.temperature, reasoning: selected.thinkingLevel === "off" ? undefined : selected.thinkingLevel,
+            maxRetries: 0, onResponse: response => { responses.push(response); } }).result();
+        const text = message.content.filter((part) => part.type === "text").map(({ text }) => text).join("");
+        const replySha256 = strict ? await context.artifact(text) : undefined;
+        const wait = canRetry ? rejectionDelay(message, responses, retry) : undefined;
+        return { message, text, replySha256, wait, statuses: responses.map(({ status }) => status) };
+      }, ({ message, wait, replySha256, statuses }) => ({
+        ...describePiReply(message, selected.model.cost), requestedThinkingLevel: selected.thinkingLevel,
+        ...(strict ? { requestSha256, replySha256, transportAttempt: retry + 1, httpStatuses: statuses,
+          transportFailure: message.stopReason === "error" || message.stopReason === "aborted" } : {}),
+        // Explicit rejection with no generation: zero *estimated* inference,
+        // never a claim of a provider-confirmed zero bill.
+        ...(wait === undefined ? {} : { requestRejected: true, usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0,
+          cacheWriteTokens: 0, reasoningTokens: 0, totalTokens: 0, billedUsd: null, estimatedUsd: 0 } }),
+      }));
+    } catch (error) {
+      if (retry > 0 && error instanceof BudgetExhausted && !signal.aborted)
+        throw new Error("Provider retries exhausted the dispatch allowance");
+      throw error;
+    }
     signal.throwIfAborted();
-    const timestamp = Date.now();
-    return selected.stream(selected.model, { messages: request.messages.map((part) => ({ ...part, timestamp })) },
-      { signal, temperature: request.temperature, reasoning: selected.thinkingLevel === "off" ? undefined : selected.thinkingLevel,
-        maxRetries: 0 }).result();
-  }, (message) => ({ ...describePiReply(message, selected.model.cost), requestedThinkingLevel: selected.thinkingLevel }));
-  signal.throwIfAborted();
-  if (message.stopReason !== "stop" && message.stopReason !== "length") throw new Error("Pi returned no settled reference response");
-  return { text: message.content.filter((part) => part.type === "text").map(({ text }) => text).join(""), finishReason: message.stopReason };
+    if (result.message.stopReason === "stop" || result.message.stopReason === "length")
+      return { text: result.text, finishReason: result.message.stopReason };
+    if (result.wait === undefined || retry >= 2) throw new Error("Pi returned no settled reference response");
+    context.store.event("provider_retry", { role: request.role, nextAttempt: retry + 2,
+      httpStatus: result.statuses[0], delayMs: result.wait });
+    await delay(result.wait, undefined, { signal });
+  }
 }
 
 export async function startReference(mode: ReferenceMode, config: Config, options: ReferenceOptions) {

@@ -124,7 +124,9 @@ export async function startRun(
       }
       store.endDispatch(id, result, true);
       signal.throwIfAborted();
-      enforceUsage(false);
+      // Provider errors are infrastructure failures, not a model budget outcome.
+      // Unknown cost still prevents any *subsequent* dispatch through the admission gate.
+      if (result.transportFailure !== true) enforceUsage(false);
       return reply;
     },
     async artifact(data) {

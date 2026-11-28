@@ -10,6 +10,8 @@
   "files": [
     "dist/src",
     "dist/extensions",
+    "dist/research/round2/benchmark",
+    "research/round2/benchmark/prepare_lcb_smoke.py",
     "configs",
     "README.md",
     "THIRD_PARTY_NOTICES.md"

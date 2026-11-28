@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import chungus from "../extensions/index.ts";
+import { benchmarkAssets, LCB_SMOKE, preparationEnvironment, validatePreparedSmoke } from "../extensions/native-benchmark.ts";
+import type { NativeBenchmarkHandle } from "../extensions/native-benchmark.ts";
+import { prepare } from "../research/round2/benchmark/prepare.ts";
+import { sha256 } from "../src/storage/runs.ts";
+
+const dataset = "livecodebench/code_generation_lite:v6-smoke-sliced";
+const revision = "0fe84c3912ea0c4d4a78037083943e8f0c4dd505:test6.jsonl:bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5";
+const ids = ["abc393_b", "abc394_b", "abc394_c", "abc396_c", "abc399_c"];
+const image = `python@sha256:${"b".repeat(64)}`;
+const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
+
+test("native preparation does not forward API credentials", () => {
+  assert.deepEqual(preparationEnvironment({ PATH: "/bin", HOME: "/tmp/example", OPENAI_API_KEY: "fake", ANTHROPIC_API_KEY: "fake",
+    PI_CODING_AGENT_DIR: "/private/agent", DOCKER_CONTEXT: "local" }), { PATH: "/bin", HOME: "/tmp/example", DOCKER_CONTEXT: "local" });
+});
+
+test("benchmark assets resolve from the installed plugin rather than cwd", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chungus-assets-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const dir of ["research/round2/benchmark", "dist/research/round2/benchmark", "dist/src/verification", "dist/extensions"])
+    await mkdir(join(root, dir), { recursive: true });
+  for (const file of ["research/round2/benchmark/prepare_lcb_smoke.py", "dist/research/round2/benchmark/prepare.js", "dist/src/verification/oci.js"])
+    await writeFile(join(root, file), "fixture");
+  assert.equal(benchmarkAssets(join(root, "dist/extensions")).root, root);
+});
+
+async function preparedFixture(root: string) {
+  const privateTests = json({ fixture: "private" });
+  const privateTestsSha256 = sha256(privateTests), graderId = `lcb-v6-stdin-smoke-v1:${privateTestsSha256}`;
+  await writeFile(join(root, "private-tests.json"), privateTests);
+  await writeFile(join(root, "records.json"), json(ids.map(question_id => ({ question_id, question_content: "A harmless fixture problem.", starter_code: "",
+    public_test_cases: [{ input: "one", output: "two", testtype: "stdin" }] }))));
+  await writeFile(join(root, "config.json"), json({ sandbox: { image }, maxRounds: 4, maxCalls: 20, maxTokens: 100000, maxCostUsd: 0.5, timeoutMs: 600000 }));
+  await writeFile(join(root, "spec.json"), json({ kind: "lcb", dataset, datasetRevision: revision, graderId, recordsFile: "records.json", selectedIds: ids,
+    configFile: "config.json", repetitions: 1 }));
+  await prepare(join(root, "spec.json"), join(root, "prepared"));
+  const grader = `export const graderId = ${JSON.stringify(graderId)}; export async function grade(){throw new Error("offline fixture: no grading");}\n`;
+  await writeFile(join(root, "grader.mjs"), grader);
+  const hash = async (file: string) => sha256(await readFile(join(root, file)));
+  const manifest = JSON.parse(await readFile(join(root, "prepared/manifest.json"), "utf8")) as {tasks: {taskFile: string}[]};
+  const ready = { schemaVersion: 1, kind: "lcb-smoke", dataset, datasetRevision: revision, graderId, image,
+    tasks: 5, conditions: 4, repetitions: 1, attempts: 20, controlChecks: 10, maxCostUsd: 0.5, nominalMaxCostUsd: 10,
+    manifestSha256: await hash("prepared/manifest.json"), graderIndexSha256: await hash("prepared/grader-index.json"),
+    conditionsSha256: await hash("prepared/conditions.json"), graderSha256: await hash("grader.mjs"), privateTestsSha256,
+    taskSha256s: Object.fromEntries(await Promise.all(manifest.tasks.map(async t => [`prepared/${t.taskFile}`, await hash(`prepared/${t.taskFile}`)]))) };
+  await writeFile(join(root, "ready.json"), json(ready));
+  return { manifest, ready };
+}
+
+test("a successful pinned preflight is required and altered inputs are rejected before inference", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chungus-native-smoke-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await assert.rejects(validatePreparedSmoke(root), /ready\.json/);
+  const { manifest } = await preparedFixture(root);
+  const validated = await validatePreparedSmoke(root);
+  assert.equal(validated.plan.attempts, LCB_SMOKE.attempts);
+  assert.equal(validated.plan.nominalUsd, LCB_SMOKE.nominalUsd);
+  await writeFile(join(root, "prepared", manifest.tasks[0]!.taskFile), "changed after preflight");
+  await assert.rejects(validatePreparedSmoke(root), /artifact changed/);
+});
+
+function fakePi(approve: boolean) {
+  const handlers = new Map<string, (raw: string, ctx: ExtensionCommandContext) => Promise<void>>();
+  const confirmations: string[] = [], notifications: string[] = [], widgets: string[][] = [], entries: unknown[] = [];
+  const pi = {
+    registerCommand(name: string, options: { handler: (raw: string, ctx: ExtensionCommandContext) => Promise<void> }) { handlers.set(name, options.handler); },
+    on() {}, getThinkingLevel() { return "medium"; }, appendEntry(_name: string, entry: unknown) { entries.push(entry); },
+  } as unknown as ExtensionAPI;
+  const ctx = { hasUI: true, cwd: "/fixture", thinkingLevel: "medium", model: { provider: "openai", id: "fixture-luna" },
+    modelRegistry: { streamSimple() { throw new Error("offline fixture must not make model requests"); } },
+    ui: { confirm: async (_title: string, value: string) => { confirmations.push(value); return approve; },
+      notify(value: string) { notifications.push(value); }, setStatus() {}, setWidget(_key: string, lines?: string[]) { if (lines) widgets.push(lines); } },
+  } as unknown as ExtensionCommandContext;
+  return { pi, ctx, handlers, confirmations, notifications, widgets, entries };
+}
+
+test("SWE-rebench command only checks reviewed readiness; missing corpus cannot dispatch or approve inference", async () => {
+  const fake = fakePi(true);
+  let reviewed = 0;
+  chungus(fake.pi, { startBenchmark: () => { throw new Error("must not run the old benchmark"); },
+    reviewSweRebench: async (_directory, selected) => {
+      reviewed++;
+      assert.equal(selected.id, "fixture-luna");
+      throw Object.assign(new Error("missing inventory"), { code: "ENOENT" });
+    } });
+  await fake.handlers.get("chungus")!("benchmark swe-rebench", fake.ctx);
+  assert.equal(reviewed, 1);
+  assert.equal(fake.confirmations.length, 0);
+  assert.match(fake.notifications.at(-1)!, /No paid attempts started/);
+});
+
+test("native command displays selected model and costs; declining cannot start preparation or inference", async () => {
+  const fake = fakePi(false);
+  let starts = 0;
+  chungus(fake.pi, { startBenchmark: () => { starts++; throw new Error("must not start"); } });
+  await fake.handlers.get("chungus")!("benchmark livecodebench", fake.ctx);
+  assert.equal(fake.confirmations.length, 0);
+  assert.equal(starts, 0);
+  assert.match(fake.notifications.at(-1)!, /post-cutoff cohort/);
+  await fake.handlers.get("chungus")!("benchmark livecodebench smoke", fake.ctx);
+  assert.equal(starts, 0);
+  assert.match(fake.confirmations[0]!, /openai\/fixture-luna · reasoning: medium/);
+  assert.match(fake.confirmations[0]!, /\$10\.00/);
+  assert.match(fake.confirmations[0]!, /20 attempts/);
+  await fake.handlers.get("chungus")!("benchmark arbitrary-target", fake.ctx);
+  assert.equal(fake.confirmations.length, 1);
+  assert.equal(starts, 0);
+});
+
+test("approved command uses selected model, shows progress, blocks concurrent starts, and cancels", async () => {
+  const fake = fakePi(true);
+  let starts = 0, cancelled = 0;
+  let finish!: (result: Awaited<NativeBenchmarkHandle["result"]>) => void;
+  const result = new Promise<Awaited<NativeBenchmarkHandle["result"]>>(resolve => { finish = resolve; });
+  chungus(fake.pi, { startBenchmark: (host, options) => {
+    starts++;
+    assert.equal(host.model.id, "fixture-luna");
+    assert.equal(host.thinkingLevel, "medium");
+    options.onStage("Validating grader");
+    options.onProgress({ phase: "prepared", planned: 20, completed: 0, graded: 0, settled: 0, elapsedMs: 0,
+      output: "/fixture/results", report: { attempts: [], conditions: [], comparisons: [] } });
+    return { directory: "/fixture", result, cancel: () => { cancelled++; } };
+  } });
+  await fake.handlers.get("chungus")!("benchmark livecodebench smoke", fake.ctx);
+  await fake.handlers.get("chungus-benchmark")!("livecodebench smoke", fake.ctx);
+  assert.equal(starts, 1);
+  assert.ok(fake.widgets.some(lines => lines.some(line => line.includes("0/20 completed"))));
+  await fake.handlers.get("chungus-cancel")!("", fake.ctx);
+  assert.equal(cancelled, 1);
+  finish({ output: "/fixture/results", report: { attempts: [], conditions: [], comparisons: [] }, cancelled: true });
+  await result;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(fake.entries.length, 1);
+});

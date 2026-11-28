@@ -95,6 +95,14 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal((await overBudget.result).state, "budget_exhausted");
   assert.equal(executed, 0);
 
+  // Provider failures without valid usage must not masquerade as a budget
+  // exhaustion (which would permit a model failure grade from a partial run).
+  faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "offline fixture provider failure" })]);
+  const providerFailure = await startRun("pi-standard", parseConfig({ output, maxTokens: 10, maxCostUsd: 0.01 }), {}, async (context) =>
+    createPiRoleRunner(host, context, undefined, true)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+      signal: context.signal }));
+  assert.equal((await providerFailure.result).state, "infra_error");
+
   // Real native classifier registry path using a locally scripted provider, not the chat faux transport.
   const classifierProvider = "chungus-fixture-classifier";
   runtime.registerNativeProvider(createProvider({ id: classifierProvider, auth: { apiKey: { name: "Fixture", resolve: async () => ({ auth: {} }) } },

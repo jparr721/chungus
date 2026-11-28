@@ -12,6 +12,80 @@ import { resolveRepository } from "../../../src/pi/workspace.ts";
 import { sha256 } from "../../../src/storage/runs.ts";
 
 type Kind = "lcb" | "swe";
+const lunaCutoffs: Readonly<Record<string, string>> = {
+  "gpt-6-luna": "2026-05-18",
+  "gpt-5.6-luna": "2026-02-16",
+};
+
+function calendarDate(value: unknown, label: string): string {
+  const date = requiredText(value, label);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) ||
+      new Date(date).toISOString().slice(0, 10) !== date) throw new Error(`Invalid ${label}`);
+  return date;
+}
+
+/** Primary-study eligibility. Dates are necessary, not proof of training-set absence.
+ * Audit bytes must originate from the independently reviewed complete grader, not
+ * from model feedback. This validates the audit's binding and coverage, not its authorship.
+ */
+export function validatePrimaryLcbCohort(input: unknown, rows: readonly Record<string, unknown>[], auditBytes: Buffer,
+  source: { datasetRevision: string; sourceSha256: string; graderId: string }) {
+  const metadata = record(input, "primary cohort");
+  if (metadata.purpose !== "primary" || metadata.modelProvider !== "openai") throw new Error("Primary cohort requires the declared Luna provider");
+  const modelId = requiredText(metadata.modelId, "modelId"), modelCutoff = calendarDate(metadata.modelCutoff, "model cutoff");
+  if (lunaCutoffs[modelId] !== modelCutoff) throw new Error("Unknown or mismatched documented Luna training cutoff");
+  const datasetAsOf = calendarDate(metadata.datasetAsOf, "dataset freeze date");
+  if (datasetAsOf <= modelCutoff) throw new Error("Dataset freeze predates the selected model cutoff");
+  const minimumTasks = metadata.minimumTasks;
+  if (!Number.isSafeInteger(minimumTasks) || typeof minimumTasks !== "number" || minimumTasks < 2 || rows.length < minimumTasks)
+    throw new Error("Primary cohort does not meet the preregistered distinct task floor");
+  const fraction = metadata.minimumMediumOrHardFraction;
+  if (typeof fraction !== "number" || !Number.isFinite(fraction) || fraction <= 0 || fraction > 1)
+    throw new Error("Predeclare a nonzero medium/hard cohort fraction");
+  const sourceUrl = requiredText(metadata.sourceUrl, "source URL");
+  if (!sourceUrl.startsWith("https://")) throw new Error("Primary cohort requires traceable source provenance");
+  const selectionRule = requiredText(metadata.selectionRule, "frozen task selection rule");
+  const audit = record(JSON.parse(auditBytes.toString("utf8")), "judge audit");
+  if (audit.datasetRevision !== source.datasetRevision || audit.sourceSha256 !== source.sourceSha256 ||
+      audit.graderId !== source.graderId || !Array.isArray(audit.tasks) || audit.tasks.length !== rows.length)
+    throw new Error("Independent judge audit does not match the frozen dataset and grader");
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const item of audit.tasks) {
+    const entry = record(item, "judge audit task");
+    const id = requiredText(entry.vendorId, "judge audit ID");
+    if (byId.has(id)) throw new Error("Duplicate judge audit task");
+    byId.set(id, entry);
+  }
+  const tasks = rows.map(row => {
+    const vendorId = requiredText(row.question_id, "question_id");
+    const date = requiredText(row.contest_date, "contest_date");
+    const releaseDate = calendarDate(date.slice(0, 10), "task release date");
+    if (releaseDate <= modelCutoff || releaseDate > datasetAsOf)
+      throw new Error(`Task ${vendorId} is outside the post-cutoff frozen date window`);
+    const difficulty = requiredText(row.difficulty, "difficulty");
+    if (!["easy", "medium", "hard"].includes(difficulty)) throw new Error("Missing reviewed difficulty");
+    const publicTask = projectLcb(row);
+    if (publicTask.starterCode || !publicTask.publicSamples.length || publicTask.publicSamples.some(sample => sample.testtype !== "stdin"))
+      throw new Error("Primary raw-code cohort requires ordinary stdin tasks and public samples");
+    const privateCases: unknown = typeof row.private_test_cases === "string" ? JSON.parse(row.private_test_cases) : row.private_test_cases;
+    if (!Array.isArray(privateCases) || !privateCases.length || privateCases.some(value => {
+      const sample = record(value, "private test case");
+      return sample.testtype !== "stdin" || typeof sample.input !== "string" || typeof sample.output !== "string";
+    })) throw new Error("Primary cohort requires the complete normalized private test array at preparation time");
+    const judge = byId.get(vendorId), digest = sha256(JSON.stringify(privateCases));
+    if (!judge || judge.officialPrivateCases !== privateCases.length || judge.gradedPrivateCases !== privateCases.length ||
+        judge.privateCasesSha256 !== digest || judge.gradedPrivateCasesSha256 !== digest ||
+        judge.referencePass !== true || judge.wrongFails !== true || judge.publicVerifierReferencePass !== true ||
+        judge.publicVerifierRejectsWrong !== true || judge.publicPassingWrongFailsHidden !== true)
+      throw new Error(`Full independent judge coverage or controls are unverified for ${vendorId}`);
+    return { vendorId, releaseDate, difficulty, officialPrivateCases: privateCases.length, gradedPrivateCases: privateCases.length };
+  });
+  if (new Set(tasks.map(task => task.vendorId)).size !== tasks.length ||
+      tasks.filter(task => task.difficulty !== "easy").length / tasks.length < fraction)
+    throw new Error("Primary task cohort does not meet the frozen difficulty and uniqueness rules");
+  return { purpose: "primary" as const, modelProvider: "openai", modelId, modelCutoff, datasetAsOf, minimumTasks,
+    minimumMediumOrHardFraction: fraction, selectionRule, sourceUrl, judgeAuditSha256: sha256(auditBytes), tasks };
+}
 
 const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
 const readJson = async (path: string): Promise<unknown> => JSON.parse(await readFile(path, "utf8"));
@@ -91,7 +165,15 @@ export async function prepare(specFile: string, output: string) {
     if (byId.has(id)) throw new Error(`Duplicate dataset ID ${id}`);
     byId.set(id, row);
   }
-  const base = conditionConfig(await readJson(fromSpec(spec.configFile)), kind);
+  const baseConfig = conditionConfig(await readJson(fromSpec(spec.configFile)), kind);
+  const cohort = spec.cohort === undefined ? undefined : record(spec.cohort, "cohort");
+  if (cohort && (kind !== "lcb" || cohort.purpose !== "primary")) throw new Error("Explicit primary cohort is supported for raw-code LCB preparation only");
+  const primary = cohort ? validatePrimaryLcbCohort(cohort, ids.map(id => {
+    const row = byId.get(id);
+    if (!row) throw new Error(`Missing reviewed ID ${id}`);
+    return row;
+  }), await readFile(fromSpec(cohort.judgeAuditFile)), { datasetRevision, sourceSha256: sha256(datasetBytes), graderId }) : undefined;
+  const base = primary ? { ...baseConfig, bestOfN: parseConfig(baseConfig).bestOfN ?? 4 } : baseConfig;
   const repoLocations = kind === "swe" ? record(spec.repoLocations, "repoLocations") : {};
   const cases = [];
   for (const vendorId of ids) {
@@ -110,13 +192,13 @@ export async function prepare(specFile: string, output: string) {
     }
   }
   const modes = kind === "lcb"
-    ? ["single", "single-budgeted", "gvs5h-v2", "task-driven-raw"]
+    ? ["single", "single-budgeted", "gvs5h-v2", "task-driven-raw", ...(primary ? ["single-best-of-n"] : [])]
     : ["pi-standard", "pi-single-budgeted", "pi-gvs5h", "pi-task-driven"];
   const conditions = modes.map(mode => ({ id: mode, mode, configFile: "conditions.json" }));
   const manifest = parseBenchmarkManifest({ schemaVersion: 1, repetitions: spec.repetitions,
     graderId, tasks: cases.map(c => c.task), conditions });
   const index = { kind, dataset, datasetRevision, sourceSha256: sha256(datasetBytes),
-    graderId, tasks: cases.map(c => ({ id: c.task.id, vendorId: c.vendorId })) };
+    graderId, tasks: cases.map(c => ({ id: c.task.id, vendorId: c.vendorId })), ...(primary ? { cohort: primary } : {}) };
   // Exclusively create a new directory. Never overwrite frozen inputs.
   await mkdir(output, { mode: 0o700 });
   await mkdir(join(output, "tasks"), { mode: 0o700 });

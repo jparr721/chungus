@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { parseConfig } from "../src/config.ts";
 import { singleRequest } from "../src/reference/prompts.ts";
 import type { SampleResult } from "../src/reference/types.ts";
-import { runRawResearch } from "../src/run-raw.ts";
+import { runRawResearch, startRawResearch } from "../src/run-raw.ts";
 import { sha256 } from "../src/storage/runs.ts";
 
 type Input = Parameters<typeof runRawResearch>[0];
@@ -14,14 +17,15 @@ const publicSamples = [{ testtype: "stdin", input: "", output: "1" }];
 const answer = (code: string) => `\x60\x60\x60python\n${code}\n\x60\x60\x60`;
 const planner = JSON.stringify({ plan: "Plan", tasks: [{ id: "first", description: "Create a solution", dependsOn: [] },
   { id: "second", description: "Review it", dependsOn: ["first"] }] });
-const worker = (code: string) => JSON.stringify({ status: "done", notes: "notes", summary: "summary", code });
-const finalizer = (code: string) => JSON.stringify({ notes: "notes", summary: "repair", code });
+const worker = (code: string) => JSON.stringify({ status: "done", notes: "notes", summary: "summary" }) + "\n" + answer(code);
+const finalizer = (code: string) => JSON.stringify({ notes: "notes", summary: "repair" }) + "\n" + answer(code);
 
 function fixture(mode: Input["mode"], replies: readonly string[], overrides: Partial<Input> = {}) {
   const requests: Parameters<Ports["generate"]>[0][] = [];
   const checks: string[] = [];
   const revisions: { digest: string; parent: string; role: string }[] = [];
   const checkpoints: { phase: string; ledger: Readonly<Record<string, string>> }[] = [];
+  const protocolFailures: { failure: Parameters<NonNullable<Ports["protocolFailure"]>>[0]; reply: string }[] = [];
   const input: Input = { mode, problem, maxCalls: 20, maxRounds: 4, publicSamples, signal: new AbortController().signal, ...overrides };
   const ports: Ports = {
     async generate(request) {
@@ -38,8 +42,9 @@ function fixture(mode: Input["mode"], replies: readonly string[], overrides: Par
     },
     async revision(candidate, parent, role) { revisions.push({ digest: candidate.digest, parent, role }); },
     async checkpoint(phase, ledger) { checkpoints.push({ phase, ledger }); },
+    async protocolFailure(failure, reply) { protocolFailures.push({ failure, reply }); },
   };
-  return { input, ports, requests, checks, revisions, checkpoints, run: () => runRawResearch(input, ports) };
+  return { input, ports, requests, checks, revisions, checkpoints, protocolFailures, run: () => runRawResearch(input, ports) };
 }
 
 test("single-budgeted starts from exactly the paper single request and repairs only public failures", async () => {
@@ -113,8 +118,8 @@ test("task-driven raw uses the shared scheduler without tools; the candidate and
   const f = fixture("task-driven-raw", [planner, worker(good), worker(bad), finalizer(good)]);
   const result = await f.run();
   assert.deepEqual(f.requests.map(({ role }) => role), ["planner", "worker:1", "worker:2", "finalizer"]);
-  assert.match(f.requests[1]!.messages[1]!.content, /additional "code" JSON string field/);
-  assert.match(f.requests[1]!.messages[0]!.content, /fenced-program answer format/);
+  assert.match(f.requests[1]!.messages[1]!.content, /no "code" field/);
+  assert.match(f.requests[1]!.messages[0]!.content, /complete fenced Python program/);
   assert.doesNotMatch(f.requests[1]!.messages[1]!.content, /Edit via tools/);
   assert.match(f.requests[2]!.messages[1]!.content, /print\(1\)/);
   assert.match(f.requests[3]!.messages[1]!.content, /SAMPLE TESTS: FAILED/);
@@ -141,14 +146,124 @@ test("task-driven raw restores and rechecks the exact public-valid candidate aft
   assert.equal(tasks[1].status, "pending");
 });
 
-test("task-driven raw validates writable roles before candidate mutation", async () => {
-  const f = fixture("task-driven-raw", [planner, JSON.stringify({ status: "done", notes: "notes", summary: "summary" })]);
-  await assert.rejects(f.run(), /complete candidate code string/);
+test("task-driven raw validates writable roles before candidate mutation and records model failure", async () => {
+  const missingCode = JSON.stringify({ status: "done", notes: "notes", summary: "summary" });
+  const f = fixture("task-driven-raw", [planner, missingCode]);
+  const result = await f.run();
+  assert.equal(result.termination, "protocol_error");
+  assert.equal(result.status, "no_candidate");
+  assert.equal(result.protocolError?.role, "worker:1");
+  assert.match(result.protocolError?.reason ?? "", /complete fenced Python program/);
+  assert.equal(result.protocolError?.replySha256, sha256(missingCode));
+  assert.deepEqual(f.protocolFailures, [{ failure: result.protocolError, reply: missingCode }]);
+  assert.equal(result.calls, 2);
   assert.deepEqual(f.checks, []);
   assert.deepEqual(f.revisions, []);
-  const invalid = fixture("task-driven-raw", [planner, JSON.stringify({ status: "bad", notes: "notes", summary: "summary", code: good })]);
-  await assert.rejects(invalid.run(), /Invalid worker status/);
+  assert.deepEqual(f.checkpoints.map(({ phase }) => phase), ["init", "planner", "protocol_error", "complete"]);
+  const invalid = fixture("task-driven-raw", [planner, JSON.stringify({ status: "bad", notes: "notes", summary: "summary" }) + "\n" + answer(good)]);
+  assert.match((await invalid.run()).protocolError?.reason ?? "", /Invalid worker status/);
   assert.deepEqual(invalid.revisions, []);
+});
+
+test("task-driven raw transports complete Python source without JSON escaping", async () => {
+  const code = ["def solve():", '    print("quoted\\\\path")', '    text = """', "```", "```python", "inside string", '"""', "    print(text)", "solve()"].join("\n");
+  const oneTask = JSON.stringify({ plan: "Plan", tasks: [{ id: "main", description: "Solve", dependsOn: [] }] });
+  const fencedMetadata = "```json\n" + JSON.stringify({ status: "done", notes: "", summary: "Done" }) + "\n```\n";
+  const f = fixture("task-driven-raw", [oneTask, fencedMetadata + answer(code)], { publicSamples: [] });
+  const result = await f.run();
+  assert.equal(result.candidate.code, code);
+  assert.equal(result.candidate.digest, sha256(code));
+  assert.equal(result.termination, "tasks_done_unverified");
+  assert.deepEqual(f.protocolFailures, []);
+});
+
+test("task-driven raw reports bad planner, manager and finalizer metadata as model protocol errors", async () => {
+  const badPlanner = fixture("task-driven-raw", [JSON.stringify({ plan: "Plan", tasks: [{ id: "first", description: "Self-cycle", dependsOn: ["first"] }] })]);
+  const planResult = await badPlanner.run();
+  assert.equal(planResult.protocolError?.role, "planner");
+  assert.match(planResult.protocolError?.reason ?? "", /Cyclic task dependencies/);
+  assert.equal(planResult.status, "no_candidate");
+  const blocked = JSON.stringify({ status: "blocked", notes: "", summary: "blocked" }) + "\n" + answer(good);
+  const badManager = fixture("task-driven-raw", [planner, blocked, "invalid json"]);
+  const managerResult = await badManager.run();
+  assert.equal(managerResult.protocolError?.role, "manager");
+  assert.equal(managerResult.candidate.code, good);
+  assert.equal(managerResult.status, "incomplete");
+  const badFinalizer = fixture("task-driven-raw", [planner, worker(good), worker(bad), JSON.stringify({ notes: "", summary: "", code: good })]);
+  const finalizerResult = await badFinalizer.run();
+  assert.equal(finalizerResult.protocolError?.role, "finalizer");
+  assert.equal(finalizerResult.candidate.code, bad);
+  assert.equal(finalizerResult.status, "incomplete");
+  assert.deepEqual(badFinalizer.checks, [good, bad]);
+});
+
+test("task-driven raw rejects legacy JSON source and does not overwrite a prior candidate on protocol error", async () => {
+  const legacy = JSON.stringify({ status: "done", notes: "", summary: "Done", code: bad });
+  const f = fixture("task-driven-raw", [planner, worker(good), legacy]);
+  const result = await f.run();
+  assert.equal(result.termination, "protocol_error");
+  assert.equal(result.status, "incomplete");
+  assert.equal(result.candidate.code, good);
+  assert.equal(result.calls, 3);
+  assert.equal(result.rounds, 1);
+  assert.deepEqual(f.checks, [good]);
+  assert.equal(f.revisions.length, 1);
+});
+
+test("task-driven raw does not mistake generation or verification exceptions for model protocol errors", async () => {
+  const f = fixture("task-driven-raw", [planner, worker(good)]);
+  await assert.rejects(runRawResearch(f.input, { ...f.ports, generate: async () => { throw new Error("provider failed"); } }), /provider failed/);
+  await assert.rejects(runRawResearch(f.input, { ...f.ports, verify: async () => { throw new Error("verifier failed"); } }), /verifier failed/);
+  assert.deepEqual(f.protocolFailures, []);
+});
+
+test("raw Pi integration freezes protocol failure evidence and grades the prior candidate when available", async (t) => {
+  // Real Pi stream adapter, but every response is local and scripted.
+  for (const dependency of ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent"]) {
+    try { import.meta.resolve(dependency); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ERR_MODULE_NOT_FOUND" || process.env.CI) throw error;
+      t.skip(`Pinned Pi packages are not installed (${dependency})`);
+      return;
+    }
+  }
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("Network is disabled for raw Pi integration fixtures"); });
+  const [{ fauxProvider, fauxAssistantMessage, InMemoryCredentialStore }, { ModelRuntime, ModelRegistry }, { createPiSession }] = await Promise.all([
+    import("@earendil-works/pi-ai"), import("@earendil-works/pi-coding-agent"), import("../src/pi/session.ts"),
+  ]);
+  const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
+    allowModelNetwork: false, refreshOnCreate: false });
+  const provider = "chungus-fixture-raw-protocol";
+  const faux = fauxProvider({ provider, models: [{ id: "model", cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } }] });
+  runtime.registerNativeProvider(faux.provider);
+  const registry = new ModelRegistry(runtime);
+  const pi = createPiSession(registry, registry.find(provider, "model")!, "off");
+  const output = await mkdtemp(join(tmpdir(), "chungus-raw-protocol-"));
+  t.after(() => rm(output, { recursive: true, force: true }));
+  const taskFile = join(output, "task.txt");
+  await writeFile(taskFile, problem);
+  const config = parseConfig({ output, maxCalls: 6 });
+  const malformed = "invalid metadata";
+  faux.setResponses([fauxAssistantMessage(malformed)]);
+  const first = await (await startRawResearch("task-driven-raw", config, { pi, taskFile, live: true })).result;
+  const firstSummary = first.summary as { termination: string; candidateSha256: string | null; protocolError: { role: string; replySha256: string } };
+  assert.equal(first.state, "completed");
+  assert.equal(firstSummary.termination, "protocol_error");
+  assert.equal(firstSummary.candidateSha256, null);
+  assert.equal(firstSummary.protocolError.role, "planner");
+  assert.equal(firstSummary.protocolError.replySha256, sha256(malformed));
+  assert.equal(await readFile(join(first.directory, "attempts", "initial", "artifacts", "ledger", sha256(malformed)), "utf8"), malformed);
+  const events = (await readFile(join(first.directory, "events.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(events.filter(({ type }) => type === "model_protocol_error").length, 1);
+  assert.equal(events.find(({ type }) => type === "model_protocol_error").replySha256, sha256(malformed));
+  assert.equal(events.filter(({ type }) => type === "inference_start").length, 1);
+  faux.setResponses([fauxAssistantMessage(planner), fauxAssistantMessage(worker(good)), fauxAssistantMessage(malformed)]);
+  const second = await (await startRawResearch("task-driven-raw", config, { pi, taskFile, live: true })).result;
+  assert.equal(second.state, "completed");
+  const secondSummary = second.summary as typeof firstSummary;
+  assert.equal(secondSummary.protocolError.role, "worker:2");
+  assert.equal(secondSummary.candidateSha256, sha256(good));
+  assert.equal(await readFile(join(second.directory, "attempts", "initial", "candidate", "solution.py"), "utf8"), good);
 });
 
 test("budget stop after raw regression exports the rechecked historical candidate as incomplete", async () => {
