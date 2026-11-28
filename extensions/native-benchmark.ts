@@ -15,7 +15,7 @@ import type { PiSession } from "../src/pi/session.ts";
 import { waitForRun } from "../src/run.ts";
 import { preflight } from "../research/round2/benchmark/run.ts";
 import type { IndependentGrader } from "../research/round2/benchmark/run.ts";
-import { auditSweRebenchControls, bindSweRebenchProvenance, SWEREBENCH_CONTROL_COHORT_SHA256 } from "../research/round2/benchmark/swe-rebench-review.ts";
+import { auditSweRebenchControls, bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit, SWEREBENCH_CONTROL_COHORT_SHA256 } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 export const LCB_SMOKE = Object.freeze({ tasks: 5, repetitions: 1, conditions: 4, attempts: 20, maxCostUsd: 0.5, nominalUsd: 10 });
 const expectedModes = ["single", "single-budgeted", "gvs5h-v2", "task-driven-raw"];
@@ -68,7 +68,9 @@ async function harborPython() {
 export async function inspectSweRebenchInventory(directory: string) {
   const relativeHelper = "research/round2/benchmark/inspect_swe_rebench.py";
   const provenanceFile = "research/round2/benchmark/swe-rebench-2026-07-r4-provenance.json";
-  const root = benchmarkRoot(import.meta.dirname, [relativeHelper, provenanceFile]);
+  const scopeFile = "research/round2/benchmark/swe-rebench-control-cohort.json";
+  const workspaceFile = "research/round2/benchmark/swe-rebench-workspace-audit.json";
+  const root = benchmarkRoot(import.meta.dirname, [relativeHelper, provenanceFile, scopeFile, workspaceFile]);
   const helper = join(root, relativeHelper);
   const python = await harborPython();
   const { stdout } = await promisify(execFile)(python, ["-B", helper, directory], {
@@ -81,7 +83,9 @@ export async function inspectSweRebenchInventory(directory: string) {
     throw new Error("Unexpected inspected SWE-rebench release identity");
 
   const bound = bindSweRebenchProvenance(snapshot, JSON.parse(await readFile(join(root, provenanceFile), "utf8")));
-  return { bytes: Buffer.from(JSON.stringify(bound.snapshot), "utf8"), revision: snapshot.revision, tasks: snapshot.tasks.length,
+  const workspace = bindSweRebenchWorkspaceAudit(bound.snapshot, await readFile(join(root, workspaceFile)), await readFile(join(root, scopeFile)));
+  return { bytes: Buffer.from(JSON.stringify(workspace.snapshot), "utf8"), revision: snapshot.revision, tasks: snapshot.tasks.length,
+    workspace: workspace.summary,
     sourceTreeSha256: snapshot.sourceTreeSha256, dateEligible: bound.dateEligible,
     offlineDeclared: snapshot.tasks.filter(task => obj(task, "Harbor task").offlineDeclared === true).length };
 }

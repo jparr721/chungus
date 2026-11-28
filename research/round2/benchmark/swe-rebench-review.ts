@@ -2,9 +2,11 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { record, requiredText } from "../../../src/config.ts";
 import { sha256 } from "../../../src/storage/runs.ts";
+import { REPOSITORY_WORKSPACE_LIMITS } from "../../../src/pi/workspace.ts";
 
 export const SWEREBENCH_SNAPSHOT = "ibragim-badertdinov/swe-rebench-07-2026";
 export const SWEREBENCH_PUBLISHED_TASKS = 111;
+export const SWEREBENCH_WORKSPACE_AUDIT_SHA256 = "68fa22e92fa73ff8ec81e015550534c3a4a1a2a47cd78955e3f0fc71a33af952";
 export const SWEREBENCH_CONTROL_COHORT_SHA256 = "e5896a29596d4ce412fa22a8aaf057a9ceeab64d29d448fd3c401277b8adaf8d";
 const cutoffs: Readonly<Record<string, string>> = {
   "gpt-6-luna": "2026-05-18",
@@ -115,6 +117,89 @@ export function bindSweRebenchProvenance(rawSnapshot: unknown, rawProvenance: un
   return { snapshot: { ...snapshot, tasks }, dateEligible };
 }
 
+/** A Git tree metadata audit is a necessary (not sufficient) compatibility check.
+ * Positive metadata alone never proves a clean local checkout or public checks.
+ * Partial metadata may establish rejection, but not acceptance. */
+export function classifyWorkspaceMetadata(raw: unknown) {
+  const row = record(raw, "Git tree metadata");
+  const limits = REPOSITORY_WORKSPACE_LIMITS;
+  if (row.status === "partial") {
+    if (number(row.nonregularLowerBound, "nonregular lower bound", 1, Number.MAX_SAFE_INTEGER, true) > 0 &&
+        typeof row.proofSubtree === "string" && /^[a-f0-9]{40}$/.test(row.proofSubtree) && row.proofMode === "160000")
+      return { status: "incompatible" as const, reasons: ["nonregular_git_entry"] };
+    throw new Error("Partial Git tree metadata cannot establish compatibility");
+  }
+  if (row.status !== "inspected") return { status: "unknown" as const, reasons: ["missing_complete_tree"] };
+  if (typeof row.tree !== "string" || !/^[a-f0-9]{40}$/.test(row.tree))
+    throw new Error("Missing exact Git tree identity");
+  const files = number(row.files, "tracked file count", 0, Number.MAX_SAFE_INTEGER, true);
+  const bytes = number(row.bytes, "tracked bytes", 0, Number.MAX_SAFE_INTEGER, true);
+  const nonregular = number(row.nonregular, "nonregular entries", 0, files, true);
+  const oversize = number(row.oversize, "oversized files", 0, files, true);
+  const reasons = [];
+  if (files > limits.maxFiles) reasons.push("file_count");
+  if (bytes > limits.maxTreeBytes) reasons.push("tree_bytes");
+  if (nonregular > 0) reasons.push("nonregular_git_entry");
+  if (oversize > 0) reasons.push("file_bytes");
+  return { status: reasons.length ? "incompatible" as const : "metadata-compatible" as const, reasons };
+}
+
+export function bindSweRebenchWorkspaceAudit(rawSnapshot: unknown, auditBytes: Buffer, scopeBytes: Buffer) {
+  const snapshot = record(rawSnapshot, "inspected release");
+  if (sha256(auditBytes) !== SWEREBENCH_WORKSPACE_AUDIT_SHA256 ||
+      sha256(scopeBytes) !== SWEREBENCH_CONTROL_COHORT_SHA256)
+    throw new Error("Installed workspace audit or control cohort changed");
+  const audit = record(JSON.parse(auditBytes.toString("utf8")), "workspace audit");
+  const scope = record(JSON.parse(scopeBytes.toString("utf8")), "control scope");
+  const declared = record(audit.limits, "audited workspace limits");
+  if (audit.schemaVersion !== 1 || snapshot.dataset !== SWEREBENCH_SNAPSHOT || audit.dataset !== snapshot.dataset ||
+      scope.dataset !== snapshot.dataset || audit.revision !== snapshot.revision || scope.revision !== snapshot.revision ||
+      audit.sourceTreeSha256 !== snapshot.sourceTreeSha256 || scope.sourceTreeSha256 !== snapshot.sourceTreeSha256 ||
+      !Object.entries(REPOSITORY_WORKSPACE_LIMITS).every(([name, value]) => declared[name] === value) ||
+      !Array.isArray(audit.tasks) || !Array.isArray(scope.tasks) || scope.tasks.length !== 24 ||
+      !Array.isArray(snapshot.tasks))
+    throw new Error("Workspace audit does not match the actual release and current workspace limits");
+  const sourceById = new Map<string, Record<string, unknown>>();
+  for (const value of snapshot.tasks) {
+    const row = record(value, "snapshot task"), id = safeId(row.id);
+    if (sourceById.has(id)) throw new Error("Duplicate snapshot identity");
+    sourceById.set(id, row);
+  }
+  const controls = new Map<string, Record<string, unknown>>();
+  for (const value of scope.tasks) {
+    const row = record(value, "control task"), id = safeId(row.id), source = sourceById.get(id);
+    if (!source || controls.has(id) || !["taskSha256", "statementSha256", "verifierSha256", "harborTaskChecksum", "harborTaskName", "image"]
+        .every(key => row[key] === source[key])) throw new Error("Control cohort differs from the inspected task");
+    digest(row.offlineTaskChecksum, "offline task checksum");
+    digest(row.offlineTaskSha256, "offline task package");
+    controls.set(id, row);
+  }
+  const byId = new Map<string, ReturnType<typeof classifyWorkspaceMetadata>>();
+  let metadataCompatible = 0, incompatible = 0, unknown = 0, additionalCompatible = 0;
+  const compatibleRepositories = new Set<string>();
+  for (const raw of audit.tasks) {
+    const row = record(raw, "audited repository"), id = safeId(row.id), source = sourceById.get(id);
+    if (!source || byId.has(id) || row.repository !== source.repository || row.baseCommit !== source.baseCommit ||
+        row.cohort !== (controls.has(id) ? "control" : "additional")) throw new Error("Audited base commit differs from the installed release");
+    const result = classifyWorkspaceMetadata(row);
+    byId.set(id, result);
+    if (controls.has(id)) {
+      if (result.status === "metadata-compatible") { metadataCompatible++; compatibleRepositories.add(requiredText(row.repository, "repository")); }
+      else if (result.status === "incompatible") incompatible++;
+      else unknown++;
+    } else if (result.status === "metadata-compatible") additionalCompatible++;
+  }
+  if ([...controls.keys()].some(id => !byId.has(id))) throw new Error("Workspace audit omitted a control candidate");
+  const tasks = [...sourceById.entries()].map(([id, row]) => {
+    const control = controls.get(id);
+    return { ...row, workspace: byId.get(id) ?? { status: "unknown", reasons: ["not_audited"] },
+      ...(control ? { offlineTaskChecksum: control.offlineTaskChecksum, offlineTaskSha256: control.offlineTaskSha256 } : {}) };
+  });
+  const summary = { controlCandidates: controls.size, metadataCompatible, incompatible, unknown, additionalCompatible,
+    compatibleRepositories: compatibleRepositories.size, audited: byId.size };
+  return { snapshot: { ...snapshot, tasks, workspaceAuditSha256: SWEREBENCH_WORKSPACE_AUDIT_SHA256 }, summary };
+}
+
 /** Operator-reviewed snapshot inventory and dispositions. This is deliberately
  * a review-only contract, not a downloader, repository agent or executable
  * grader. A digest binds the review to the supplied bytes, not to an upstream
@@ -135,6 +220,8 @@ export function validateSweRebenchReview(snapshotBytes: Buffer, reviewBytes: Buf
   if (revision !== "2026-07-r4" || snapshot.harborVersion !== "0.27.0")
     throw new Error("Use the inspected immutable July r4 release and Harbor 0.27.0");
   const sourceTreeSha256 = digest(snapshot.sourceTreeSha256, "downloaded release tree");
+  if (snapshot.workspaceAuditSha256 !== SWEREBENCH_WORKSPACE_AUDIT_SHA256)
+    throw new Error("Review must use the verified workspace audit");
   if (selectedModel.provider !== "openai" || !cutoffs[selectedModel.id] || selectedModel.thinkingLevel !== "medium" ||
       review.modelProvider !== selectedModel.provider || review.modelId !== selectedModel.id || review.thinkingLevel !== selectedModel.thinkingLevel ||
       review.cutoff !== cutoffs[selectedModel.id])
@@ -169,6 +256,12 @@ export function validateSweRebenchReview(snapshotBytes: Buffer, reviewBytes: Buf
         decision.licenseReviewed !== true || decision.workspaceCompatible !== true ||
         decision.publicChecksReviewed !== true || decision.independentJudgeReviewed !== true)
       throw new Error("An included task must be explicitly reviewed as ordinary non-security engineering with compatible checks and judge");
+    const workspace = record(task.workspace, "audited workspace");
+    if (workspace.status !== "metadata-compatible") throw new Error("Included task is not compatible with the current repository workspace limits");
+    const offlineTaskChecksum = digest(task.offlineTaskChecksum, "reviewed offline task checksum");
+    const offlineTaskSha256 = digest(task.offlineTaskSha256, "reviewed offline task package");
+    if (decision.offlineTaskChecksum !== offlineTaskChecksum || decision.offlineTaskSha256 !== offlineTaskSha256)
+      throw new Error("Review must bind the exact network-disabled control package");
     const repository = requiredText(task.repository, "repository");
     if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) throw new Error("Invalid upstream repository identity");
     const issueUrl = sourceUrl(decision.issueUrl, repository, "issues"), solutionUrl = sourceUrl(decision.solutionUrl, repository, "pull");
@@ -200,7 +293,7 @@ export function validateSweRebenchReview(snapshotBytes: Buffer, reviewBytes: Buf
     if (baselineReceiptSha256 === referenceReceiptSha256)
       throw new Error("Distinct baseline and reference receipts are required");
     eligible.push({ id, repository, issueUrl, solutionUrl, issuePublished, solutionPublished, baseCommit: task.baseCommit,
-      harborTaskName, harborTaskChecksum, taskSha256, statementSha256, verifierSha256, publicChecksSha256, image, baselineReceiptSha256, referenceReceiptSha256 });
+      harborTaskName, harborTaskChecksum, offlineTaskChecksum, offlineTaskSha256, taskSha256, statementSha256, verifierSha256, publicChecksSha256, image, baselineReceiptSha256, referenceReceiptSha256 });
   }
   const settings = record(review.study, "preregistered study");
   const minimumTasks = number(settings.minimumTasks, "minimum distinct task count", 2, SWEREBENCH_PUBLISHED_TASKS, true);
@@ -253,7 +346,7 @@ export async function reviewSweRebenchDirectory(path: string, model: { provider:
       const receipt = await readBounded(root, `controls/${task.id}/${kind}.json`, 2 * 1024 * 1024);
       if (sha256(receipt) !== expected) throw new Error(`Official control receipt differs from the reviewed result for ${task.id}`);
       const raw = record(JSON.parse(receipt.toString("utf8")), "Harbor control receipt");
-      if (readHarborBinaryReward(raw, { taskName: task.harborTaskName, taskChecksum: task.harborTaskChecksum, agent }) !== grade)
+      if (readHarborBinaryReward(raw, { taskName: task.harborTaskName, taskChecksum: task.offlineTaskChecksum, agent }) !== grade)
         throw new Error(`Unexpected official control grade for ${task.id}`);
       const id = requiredText(raw.id, "Harbor trial ID");
       if (trialIds.has(id)) throw new Error("A Harbor control trial cannot be reused");

@@ -5,9 +5,12 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { RepoPolicy } from "../config.ts";
 
-const MAX_FILES = 4096;
-const MAX_FILE_BYTES = 4 * 1024 * 1024;
-const MAX_TREE_BYTES = 16 * 1024 * 1024;
+// The same limits are used by the research preflight. Do not raise them or
+// silently truncate a repository for a benchmark.
+export const REPOSITORY_WORKSPACE_LIMITS = Object.freeze({
+  maxFiles: 4096, maxFileBytes: 4 * 1024 * 1024, maxTreeBytes: 16 * 1024 * 1024, regularFilesOnly: true,
+});
+const { maxFiles: MAX_FILES, maxFileBytes: MAX_FILE_BYTES, maxTreeBytes: MAX_TREE_BYTES } = REPOSITORY_WORKSPACE_LIMITS;
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const LONE_SURROGATE = /[\ud800-\udfff]/u;
 const EMPTY = Buffer.alloc(0);

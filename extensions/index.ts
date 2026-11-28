@@ -131,6 +131,10 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       try {
         inspected = await (dependencies.inspectSweRebench ?? inspectSweRebenchInventory)(join(dataRoot, "swe-rebench-07-2026"));
         if (shutdown) return;
+        if (inspected.workspace.metadataCompatible !== inspected.workspace.controlCandidates) {
+          ctx.ui.notify(`SWE-rebench blocked: ${inspected.workspace.metadataCompatible}/${inspected.workspace.controlCandidates} reviewed tasks pass even the Git tree metadata limits (${inspected.workspace.incompatible} incompatible, ${inspected.workspace.unknown} unknown). Only ${inspected.workspace.compatibleRepositories} distinct repositories remain. The fixed cohort cannot run with the current workspace. No paid attempts started.`, "warning");
+          return;
+        }
         const result = await (dependencies.reviewSweRebench ?? reviewSweRebenchDirectory)(directory, {
           provider: ctx.model.provider, id: ctx.model.id, thinkingLevel: ctx.thinkingLevel ?? pi.getThinkingLevel(),
         }, inspected.bytes);

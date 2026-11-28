@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { sha256 } from "../src/storage/runs.ts";
-import { auditSweRebenchControls, bindSweRebenchProvenance, readHarborBinaryReward, reviewSweRebenchDirectory, validateSweRebenchReview,
-  SWEREBENCH_SNAPSHOT, SWEREBENCH_PUBLISHED_TASKS } from "../research/round2/benchmark/swe-rebench-review.ts";
+import { auditSweRebenchControls, bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit, classifyWorkspaceMetadata, readHarborBinaryReward, reviewSweRebenchDirectory, validateSweRebenchReview,
+  SWEREBENCH_SNAPSHOT, SWEREBENCH_PUBLISHED_TASKS, SWEREBENCH_WORKSPACE_AUDIT_SHA256 } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 const json = (value: unknown) => Buffer.from(JSON.stringify(value));
 const model = { provider: "openai", id: "gpt-6-luna", thinkingLevel: "medium" };
@@ -20,23 +20,24 @@ const receipt = (reward: number, extra = {}, index = 0) => ({
   started_at: "2026-11-27T09:00:00Z", finished_at: "2026-11-27T09:00:01Z",
   exception_info: null, reward_valid: true, step_results: null, verifier_result: { rewards: { reward } }, ...extra,
 });
-const control = (reward: number, index = 0) => json(receipt(reward, {}, index));
+const offlineIdentity = (index: number) => ({ offlineTaskChecksum: sha256("offline-" + index), offlineTaskSha256: sha256("offline-package-" + index) });
+const control = (reward: number, index = 0) => json(receipt(reward, { task_checksum: offlineIdentity(index).offlineTaskChecksum }, index));
 const digests = { taskSha256: "b".repeat(64), statementSha256: "c".repeat(64), verifierSha256: "d".repeat(64),
   baseCommit: "a".repeat(40), image: `example@sha256:${"e".repeat(64)}` };
 
 function fixture() {
   // Unit fixtures only. These are not the real release, tasks or judge executions.
   const tasks = Array.from({ length: SWEREBENCH_PUBLISHED_TASKS }, (_, i) =>
-    ({ id: `fixture-${i}`, repository: "example/fixture", ...digests, ...identity(i),
+    ({ id: `fixture-${i}`, repository: "example/fixture", ...digests, ...identity(i), ...offlineIdentity(i), workspace: { status: "metadata-compatible", reasons: [] as string[] },
       issueUrl: `https://github.com/example/fixture/issues/${i + 1}`,
       solutionUrl: `https://github.com/example/fixture/pull/${i + 10}`,
       issuePublished: "2026-06-01", solutionPublished: "2026-06-15", offlineDeclared: true }));
   const snapshot = { schemaVersion: 1, dataset: SWEREBENCH_SNAPSHOT, revision: "2026-07-r4", harborVersion: "0.27.0",
-    sourceTreeSha256: "a".repeat(64), tasks };
+    sourceTreeSha256: "a".repeat(64), workspaceAuditSha256: SWEREBENCH_WORKSPACE_AUDIT_SHA256, tasks };
   const dispositions = tasks.map((task, index): Record<string, unknown> => index >= 2 ?
     { id: task.id, decision: "exclude", reason: "unsupported_workspace" } : {
       id: task.id, decision: "include", ordinaryNonSecurity: true, licenseReviewed: true, workspaceCompatible: true,
-      publicChecksReviewed: true, independentJudgeReviewed: true, ...digests, ...identity(index),
+      publicChecksReviewed: true, independentJudgeReviewed: true, ...digests, ...identity(index), ...offlineIdentity(index),
       issueUrl: `https://github.com/example/fixture/issues/${index + 1}`,
       solutionUrl: `https://github.com/example/fixture/pull/${index + 10}`,
       issuePublished: "2026-06-01", solutionPublished: "2026-06-15", publicChecksSha256: "f".repeat(64),
@@ -182,4 +183,37 @@ test("offline Harbor controls bind to the frozen derived package and remain sepa
   await assert.rejects(auditSweRebenchControls(root, Buffer.from("{}")), /cohort changed/);
   await writeFile(join(root, "control-index.json"), json({ ...index, complete: true }));
   await assert.rejects(auditSweRebenchControls(root, scopeBytes), /receipts disagree/);
+});
+
+test("Git tree metadata checks the actual workspace limits without expanding the runner", () => {
+  const row = { status: "inspected", tree: "a".repeat(40), files: 4096, bytes: 16 * 1024 * 1024, nonregular: 0, oversize: 0 };
+  assert.equal(classifyWorkspaceMetadata(row).status, "metadata-compatible");
+  assert.deepEqual(classifyWorkspaceMetadata({ ...row, files: 4097 }).reasons, ["file_count"]);
+  assert.deepEqual(classifyWorkspaceMetadata({ ...row, bytes: row.bytes + 1, nonregular: 1, oversize: 1 }).reasons,
+    ["tree_bytes", "nonregular_git_entry", "file_bytes"]);
+  assert.equal(classifyWorkspaceMetadata({ status: "unavailable" }).status, "unknown");
+  assert.equal(classifyWorkspaceMetadata({ status: "partial", nonregularLowerBound: 1, proofSubtree: "b".repeat(40), proofMode: "160000" }).status, "incompatible");
+  const { snapshot, review, validate } = fixture();
+  snapshot.tasks[0]!.workspace.status = "incompatible";
+  review.snapshotSha256 = sha256(json(snapshot));
+  assert.throws(validate, /not compatible/);
+});
+
+test("actual pinned source metadata gives only three of 24 control candidates compatible with repository limits", async () => {
+  const scopeBytes = await readFile(new URL("../research/round2/benchmark/swe-rebench-control-cohort.json", import.meta.url));
+  const auditBytes = await readFile(new URL("../research/round2/benchmark/swe-rebench-workspace-audit.json", import.meta.url));
+  const audit = JSON.parse(auditBytes.toString()) as { dataset: string; revision: string; sourceTreeSha256: string;
+    tasks: { id: string; repository: string; baseCommit: string }[] };
+  const scope = JSON.parse(scopeBytes.toString()) as { tasks: { id: string }[] };
+  const byId = new Map(scope.tasks.map(t => [t.id, t]));
+  // Source identity fixture from the shipped audited metadata; no source trees
+  // are fetched and no graders are run by the unit test.
+  const source = { dataset: audit.dataset, revision: audit.revision, sourceTreeSha256: audit.sourceTreeSha256,
+    tasks: audit.tasks.map(t => ({ ...byId.get(t.id), id: t.id, repository: t.repository, baseCommit: t.baseCommit })) };
+  const result = bindSweRebenchWorkspaceAudit(source, auditBytes, scopeBytes);
+  assert.deepEqual(result.summary, { controlCandidates: 24, metadataCompatible: 3, incompatible: 21, unknown: 0,
+    additionalCompatible: 1, compatibleRepositories: 3, audited: 30 });
+  assert.throws(() => bindSweRebenchWorkspaceAudit(source, Buffer.from("{}"), scopeBytes), /changed/);
+  source.tasks[0]!.baseCommit = "0".repeat(40);
+  assert.throws(() => bindSweRebenchWorkspaceAudit(source, auditBytes, scopeBytes), /base commit differs/);
 });
