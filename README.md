@@ -26,6 +26,10 @@ Put a tool policy in `.chungus.json` at the Git checkout root or pass it explici
 
 The default mode, `pi-gvs5h`, runs the planner, brainstormer, manager, workers, and finalizer as fresh native Pi agent loops. Use `--mode pi-standard` for one Pi loop with the same workspace and tools. Repository results include the frozen patch and check receipts. If the shared tool budget runs out, Pi can surface an unchanged checkpoint that already passed the configured checks.
 
+The experimental `--mode pi-task-driven` uses a validated dependency graph and deterministic ready-task scheduling with the same Pi runner and repository tools. It skips routine brainstorming and management; a blocked task may receive one manager-assisted retry, and failed public checks may trigger one finalizer within the round limit. Task completion reports are not proof of acceptance; frozen candidates remain independently graded. The original modes are unchanged.
+
+Ledger snapshots retain their exact content in `attempts/initial/artifacts/ledger`, addressed by the SHA-256 hashes in the snapshot JSON. Candidate events record their parent digest, and `candidate/last-public-valid.json` references the latest changed patch with passing public checks. This is recoverable evidence; automatic rollback is not yet implemented.
+
 Use `/chungus-cancel` to stop a run. The status, inspection and cancellation commands accept `RUN_ID --output DIR` for runs in a custom output directory. Repository artifacts default to `~/.cache/chungus/runs` and stay outside the source checkout. Repository checks run in a local OCI sandbox using a preloaded image pinned by digest.
 
 ## Run the paper scaffold

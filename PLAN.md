@@ -92,15 +92,18 @@ Track provider-reported versus estimated cost, input/cache read/cache write/outp
 
 Each milestone has independently runnable acceptance checks. Do not claim completion of a gate from a source inspection alone. Existing functionality can satisfy checks once tested; do not implement it again. Begin with the smallest runnable increment and carry unresolved checks explicitly.
 
+**Initial implementation status:** main merged; `pi-task-driven` scheduling and recoverable ledger snapshots implemented. The dependency-free scheduler, run-accounting and actual Git workspace tests pass. Revision parent and last public-valid checkpoint metadata are retained. Actual workspace rollback/task reopening and the Pi integration gates remain open. Dependency installation is currently blocked by npm registry connectivity and an incomplete offline cache; do not claim a full typecheck, build or real Pi smoke until the pinned dependencies can be installed.
+
 ### M0 — Validate existing baseline and Pi integration
 
-- [ ] Merge main into `TJ/init` preserving docs and baseline modes. Record base SHA, pinned dependencies and licenses. Run `npm ci --ignore-scripts`, `npm run typecheck`, `npm run build`, package/extension smoke with no paid calls.
+- [x] Merge main into `TJ/init` preserving docs and baseline modes. Record base SHA, pinned dependencies and licenses.
+- [ ] Run `npm ci --ignore-scripts`, `npm run typecheck`, `npm run build`, package/extension smoke with no paid calls.
 - [ ] Establish Node built-in test runner, pure unit tests and real Pi offline fixtures. Verify fresh session isolation, tool boundaries, existing run/cancel/storage/check semantics, original reference parity, model requests and call accounting. Confirm native classifier and context/compaction integration points as above. No mocks of the entire Pi runtime as sole evidence.
 - [ ] If network/dependencies are unavailable, run dependency-free tests and report the blocked Pi gates; resume full integration tests before declaring the runtime validated.
 
 ### M1 — Minimal state and deterministic orchestration
 
-- [ ] Add `pi-task-driven` using the existing runner, workspace, config, role calls, ledger and verification. Validate bounded acyclic task graph, deterministic ready-task choice, bounded blocked-task intervention, conditional finalization, correct outcomes, cancellation and finite budgets. Keep old modes unchanged.
+- [x] Add `pi-task-driven` using the existing runner, workspace, config, role calls, ledger and verification. Validate bounded acyclic task graph, deterministic ready-task choice, bounded blocked-task intervention, conditional finalization, correct outcomes, cancellation and finite budgets in scripted tests. Keep old modes unchanged; real Pi integration verification remains M2 work.
 - [ ] Test scripted planner, dependency ordering, success without manager, blocked retry, exhausted rounds, regression and no-candidate paths without provider credentials. Add minimal immutable candidate lineage/promotion/rollback and task reopening; tests prove stale evidence cannot verify later changes. Preserve original patches and notes, and use the existing event store.
 - [ ] Retain explicit failure/retry behavior, typed output where appropriate, stable IDs, and sufficient artifacts for reproducible tests. No large generic reducer or event bus unless a concrete need appears.
 

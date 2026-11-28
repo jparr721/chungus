@@ -24,7 +24,7 @@ export async function launch(args: readonly string[], environment: {
   const configuredPath = fromCwd(values.config ?? environment.defaultConfig);
   const loaded = await loadConfig(configuredPath);
   const output = fromCwd(values.output ?? (loaded.output !== "runs" ? loaded.output : undefined));
-  const config = { ...loaded, output: output ?? (mode === "pi-standard" || mode === "pi-gvs5h" ? "runs" : resolve(environment.cwd, "runs")) };
+  const config = { ...loaded, output: output ?? (mode.startsWith("pi-") ? "runs" : resolve(environment.cwd, "runs")) };
   if (mode === "single" || mode === "gvs5h-v2") {
     if (values.repo || values["allow-private-repo"] || environment.task) throw new Error("Reference modes use --task-file");
     return startReference(mode, config, { taskFile: fromCwd(values["task-file"]), live: values.live, pi: environment.pi });

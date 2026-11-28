@@ -1,7 +1,7 @@
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { mkdir, realpath, rm } from "node:fs/promises";
 import { record } from "../config.ts";
-import type { Config, RepoPolicy } from "../config.ts";
+import type { Config, Mode, RepoPolicy } from "../config.ts";
 import { BudgetExhausted, startRun, UnsupportedRun } from "../run.ts";
 import type { RunContext } from "../run.ts";
 import { atomicWrite, defaultRepositoryOutput, sha256 } from "../storage/runs.ts";
@@ -10,10 +10,11 @@ import type { RepoCheckResult } from "../verification/repository.ts";
 import { createPiRoleRunner } from "./session.ts";
 import type { PiSession, RunRole } from "./session.ts";
 import { bounded, repositoryTools } from "./tools.ts";
+import { runTaskDriven } from "./task-driven.ts";
 import { openRepository, resolveRepository } from "./workspace.ts";
 import type { RepositorySource } from "./workspace.ts";
 
-export type RepositoryMode = "pi-standard" | "pi-gvs5h";
+export type RepositoryMode = Extract<Mode, `pi-${string}`>;
 type RepositoryChecker = ReturnType<typeof createRepositoryChecker>;
 class SlotToolCeiling extends BudgetExhausted {}
 
@@ -106,6 +107,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   let baselineDigest: string | undefined;
   let evidence: readonly RepoCheckResult[] = [];
   let checkedDigest: string | undefined;
+  let lastPublicValidDigest: string | undefined;
   let slotToolCalls = 0;
 
   async function ledger(phase: string) {
@@ -142,7 +144,9 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
         await atomicWrite(join(revisions, candidate.digest + ".patch"), candidate.text);
         recordedRevisions.add(candidate.digest);
       }
-      const checkpoint = { role, candidateSha256: candidate.digest, changedFiles: candidate.files };
+      const parent = committed?.digest ?? baselineDigest;
+      const checkpoint = { role, candidateSha256: candidate.digest, parentCandidateSha256: parent === candidate.digest ? null : parent,
+        changedFiles: candidate.files };
       await atomicWrite(join(candidateDirectory, "committed.json"), JSON.stringify(checkpoint, null, 2) + "\n");
       committed = candidate;
       context.store.event("repository_candidate", checkpoint);
@@ -150,6 +154,13 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     if (checkedDigest !== candidate.digest) {
       evidence = candidate.digest === baselineDigest ? baseline : await runChecks("candidate", candidate.digest);
       checkedDigest = candidate.digest;
+    }
+    if (candidate.files.length && gateStatus(evidence) === "pass" && lastPublicValidDigest !== candidate.digest) {
+      await atomicWrite(join(candidateDirectory, "last-public-valid.json"), JSON.stringify({
+        candidateSha256: candidate.digest, changedFiles: candidate.files,
+      }, null, 2) + "\n");
+      lastPublicValidDigest = candidate.digest;
+      context.store.event("repository_candidate_promoted", { candidateSha256: candidate.digest });
     }
   }
 
@@ -246,11 +257,24 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     if (mode === "pi-standard") {
       await call("standard", task, true);
       await checkCandidate("standard");
+    } else if (mode === "pi-task-driven") {
+      const candidate = () => ({ digest: checkedDigest ?? base.digest, changed: Boolean(committed?.files.length),
+        checks: evidence.map(({ id, status, exitCode }) => ({ id, status, exitCode })) });
+      const result = await runTaskDriven(task, config.maxRounds, candidate(), context.signal, {
+        async call(role, prompt, writable) { return parseReply(await call(role, prompt, writable, host), role); },
+        async check(role) { await checkCandidate(role); return candidate(); },
+        async checkpoint(phase, state) {
+          rounds = state.rounds;
+          await context.ledger({ "task.md": task, "plan.md": state.plan, "notes.md": state.notes,
+            "tasks.json": JSON.stringify(state.tasks, null, 2) }, { phase, rounds });
+        },
+      });
+      termination = result.termination;
     } else termination = await scaffold();
     const candidate = committed ?? base;
     await atomicWrite(join(candidateDirectory, "change.patch"), candidate.text);
     const verification = gateStatus(evidence);
-    const complete = mode === "pi-standard" || termination.startsWith("manager_done");
+    const complete = mode === "pi-standard" || termination.startsWith("manager_done") || termination.startsWith("tasks_done");
     return { baseCommit: source.base, candidateSha256: candidate.digest, changedFiles: candidate.files, rounds,
       termination, verification, status: !candidate.files.length ? "no_candidate" : verification === "fail" || !complete ? "incomplete" : "not_graded",
       baseline: baseline.map(({ id, status }) => ({ id, status })) };

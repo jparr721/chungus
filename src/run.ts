@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Mode, Config } from "./config.ts";
@@ -89,7 +90,11 @@ export async function startRun(
         if (!["task.md", "plan.md", "notes.md", "tasks.json", "solution.py", "answer.md"].includes(name)) {
           throw new Error("Unexpected ledger filename");
         }
-        hashes[name] = sha256(data);
+        const hash = sha256(data);
+        hashes[name] = hash;
+        // Snapshots refer to immutable content, even after the live ledger is replaced.
+        const artifact = join(store.attempt, "artifacts", "ledger", hash);
+        if (!existsSync(artifact)) await atomicWrite(artifact, data);
         const target = join(store.attempt, "ledger", name);
         const previous = await readFile(target, "utf8").catch((error: NodeJS.ErrnoException) => {
           if (error.code === "ENOENT") return undefined;

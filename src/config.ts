@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 
-export const modes = ["single", "gvs5h-v2", "pi-standard", "pi-gvs5h"] as const;
+export const modes = ["single", "gvs5h-v2", "pi-standard", "pi-gvs5h", "pi-task-driven"] as const;
 export type Mode = typeof modes[number];
 
 export interface CheckSpec {
