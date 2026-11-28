@@ -1,5 +1,7 @@
 # Chungus — implementation specification
 
+The current delivery is a Pi plugin. The GVS5H v2 reference, native Pi repository adaptation, and parity requirements remain in scope. The standalone CLI, custom provider transport, and paired benchmark runner described below are historical design context. Pi owns inference and provider credentials.
+
 ## 0. Execution contract
 
 Implement Chungus as a TypeScript package and native extension for the Pi coding agent. The first deliverable is a faithful implementation of the GVS5H v2 reference scaffold, not a redesigned multi-agent framework. The second deliverable is a separately named repository-engineering adaptation using Pi's coding tools. Both must be callable headlessly and from the Pi extension. Implement and validate the reference mode before changing the orchestration algorithm or adding repository tools.

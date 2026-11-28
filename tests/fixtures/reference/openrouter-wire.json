@@ -1,0 +1,1380 @@
+{
+  "schemaVersion": 1,
+  "sourceCommit": "40ec3d29a809e0c0a64a4f360fae3085d8f2464f",
+  "cases": [
+    {
+      "id": "default-reasoning-disabled",
+      "profile": {
+        "providers": [],
+        "reasoning": "none",
+        "maxTokens": 128000
+      },
+      "model": "openrouter:offline/wire-model",
+      "temperature": 0.3,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Solve exactly."
+        },
+        {
+          "role": "user",
+          "content": "Double λ."
+        }
+      ],
+      "responses": [
+        {
+          "body": {
+            "provider": "Mock",
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "Canned answer.",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        }
+      ],
+      "expected": {
+        "requests": [
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          }
+        ],
+        "waits": [],
+        "answer": "Canned answer.",
+        "metadata": {
+          "finish_reason": "stop",
+          "completion_tokens": 32,
+          "prompt_tokens": 14,
+          "reasoning": "",
+          "provider": "Mock",
+          "attempts": 1
+        },
+        "diagnostics": []
+      }
+    },
+    {
+      "id": "provider-order-and-short-cap",
+      "profile": {
+        "providers": [
+          "Mock A",
+          "Mock B",
+          "Mock C"
+        ],
+        "reasoning": "budget:4096",
+        "maxTokens": 128000
+      },
+      "model": "openrouter:offline/wire-model",
+      "temperature": 0.3,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Solve exactly."
+        },
+        {
+          "role": "user",
+          "content": "Double λ."
+        }
+      ],
+      "responses": [
+        {
+          "body": {
+            "provider": "Mock A",
+            "choices": [],
+            "error": "unavailable"
+          }
+        },
+        {
+          "body": {
+            "provider": "Mock B",
+            "choices": [
+              {
+                "finish_reason": "length",
+                "message": {
+                  "content": "Discarded partial answer.",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 16000
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": "Mock C",
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "Canned answer.",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        }
+      ],
+      "expected": {
+        "requests": [
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\", \"only\": [\"Mock A\", \"Mock B\", \"Mock C\"], \"order\": [\"Mock A\", \"Mock B\", \"Mock C\"]}, \"reasoning\": {\"max_tokens\": 4096}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\", \"only\": [\"Mock A\", \"Mock B\", \"Mock C\"], \"order\": [\"Mock B\", \"Mock C\", \"Mock A\"], \"ignore\": [\"Mock A\"]}, \"reasoning\": {\"max_tokens\": 4096}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\", \"only\": [\"Mock A\", \"Mock B\", \"Mock C\"], \"order\": [\"Mock C\", \"Mock A\", \"Mock B\"], \"ignore\": [\"Mock A\", \"Mock B\"]}, \"reasoning\": {\"max_tokens\": 4096}}"
+          }
+        ],
+        "waits": [
+          2,
+          1
+        ],
+        "answer": "Canned answer.",
+        "metadata": {
+          "discarded": [
+            {
+              "attempt": 1,
+              "provider": "Mock A",
+              "why": "no choices in response",
+              "body": "unavailable"
+            },
+            {
+              "attempt": 2,
+              "provider": "Mock B",
+              "why": "clamped at 16000 tok (< cap)",
+              "finish_reason": "length",
+              "completion_tokens": 16000,
+              "content": "Discarded partial answer.",
+              "reasoning": ""
+            }
+          ],
+          "finish_reason": "stop",
+          "completion_tokens": 32,
+          "prompt_tokens": 14,
+          "reasoning": "",
+          "provider": "Mock C",
+          "attempts": 3
+        },
+        "diagnostics": [
+          "    [cloud] no choices from Mock A (unavailable); rerouting",
+          "    [cloud] clamped at 16000 tok (< cap) from Mock B; rerouting to another provider (attempt 2)"
+        ]
+      }
+    },
+    {
+      "id": "context-and-rate-limit",
+      "profile": {
+        "providers": [],
+        "reasoning": "high",
+        "maxTokens": 128000
+      },
+      "model": "openrouter:offline/wire-model",
+      "temperature": 0.3,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Solve exactly."
+        },
+        {
+          "role": "user",
+          "content": "Double λ."
+        }
+      ],
+      "responses": [
+        {
+          "status": 429,
+          "text": "rate-limited",
+          "headers": {
+            "retry-after": "2"
+          }
+        },
+        {
+          "status": 400,
+          "text": "maximum context length exceeded",
+          "headers": {}
+        },
+        {
+          "status": 503,
+          "text": "unavailable",
+          "headers": {}
+        },
+        {
+          "body": {
+            "provider": "Mock",
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "Canned answer.",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        }
+      ],
+      "expected": {
+        "requests": [
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"effort\": \"high\"}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"effort\": \"high\"}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 104000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"effort\": \"high\"}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 104000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"effort\": \"high\"}}"
+          }
+        ],
+        "waits": [
+          3.0,
+          9
+        ],
+        "answer": "Canned answer.",
+        "metadata": {
+          "discarded": [
+            {
+              "attempt": 1,
+              "why": "HTTPError: HTTP Error 429: scripted HTTP error",
+              "http_code": 429,
+              "body": "rate-limited"
+            },
+            {
+              "attempt": 2,
+              "why": "HTTPError: HTTP Error 400: scripted HTTP error",
+              "http_code": 400,
+              "body": "maximum context length exceeded"
+            },
+            {
+              "attempt": 3,
+              "why": "HTTPError: HTTP Error 503: scripted HTTP error",
+              "http_code": 503,
+              "body": "unavailable"
+            }
+          ],
+          "finish_reason": "stop",
+          "completion_tokens": 32,
+          "prompt_tokens": 14,
+          "reasoning": "",
+          "provider": "Mock",
+          "attempts": 4
+        },
+        "diagnostics": [
+          "    [cloud] 429 rate-limited, sleep 2s (attempt 1)",
+          "    [cloud] HTTP 400 (prompt+max_tokens > context); reducing max_tokens to 104000",
+          "    [cloud] HTTPError on attempt 3, retrying"
+        ]
+      }
+    },
+    {
+      "id": "reasoning-only-at-cap",
+      "profile": {
+        "providers": [],
+        "reasoning": "none",
+        "maxTokens": 128000
+      },
+      "model": "openrouter:offline/wire-model",
+      "temperature": 0.3,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Solve exactly."
+        },
+        {
+          "role": "user",
+          "content": "Double λ."
+        }
+      ],
+      "responses": [
+        {
+          "body": {
+            "provider": "Mock",
+            "choices": [
+              {
+                "finish_reason": "length",
+                "message": {
+                  "content": null,
+                  "reasoning_content": "Canned partial reasoning."
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 117000
+            }
+          }
+        }
+      ],
+      "expected": {
+        "requests": [
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          }
+        ],
+        "waits": [],
+        "answer": "Canned partial reasoning.",
+        "metadata": {
+          "finish_reason": "length",
+          "completion_tokens": 117000,
+          "prompt_tokens": 14,
+          "reasoning": "Canned partial reasoning.",
+          "provider": "Mock",
+          "attempts": 1
+        },
+        "diagnostics": []
+      }
+    },
+    {
+      "id": "nonretryable",
+      "profile": {
+        "providers": [],
+        "reasoning": "none",
+        "maxTokens": 128000
+      },
+      "model": "openrouter:offline/wire-model",
+      "temperature": 0.3,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Solve exactly."
+        },
+        {
+          "role": "user",
+          "content": "Double λ."
+        }
+      ],
+      "responses": [
+        {
+          "status": 401,
+          "text": "invalid key",
+          "headers": {}
+        }
+      ],
+      "expected": {
+        "requests": [
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          }
+        ],
+        "waits": [],
+        "answer": "",
+        "metadata": {
+          "discarded": [
+            {
+              "attempt": 1,
+              "why": "HTTPError: HTTP Error 401: scripted HTTP error",
+              "http_code": 401,
+              "body": "invalid key"
+            }
+          ],
+          "infra_exhausted": true
+        },
+        "diagnostics": [
+          "    [cloud] HTTP 401 is not retryable, aborting: invalid key",
+          "    [cloud] gave up after 1 attempt(s) without a clean completion (got_response=False)"
+        ]
+      }
+    },
+    {
+      "id": "context-floor",
+      "profile": {
+        "providers": [],
+        "reasoning": "none",
+        "maxTokens": 128000
+      },
+      "model": "openrouter:offline/wire-model",
+      "temperature": 0.3,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Solve exactly."
+        },
+        {
+          "role": "user",
+          "content": "Double λ."
+        }
+      ],
+      "responses": [
+        {
+          "status": 400,
+          "text": "maximum context length exceeded",
+          "headers": {}
+        },
+        {
+          "status": 400,
+          "text": "maximum context length exceeded",
+          "headers": {}
+        },
+        {
+          "status": 400,
+          "text": "maximum context length exceeded",
+          "headers": {}
+        },
+        {
+          "status": 400,
+          "text": "maximum context length exceeded",
+          "headers": {}
+        },
+        {
+          "status": 400,
+          "text": "maximum context length exceeded",
+          "headers": {}
+        }
+      ],
+      "expected": {
+        "requests": [
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 104000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 80000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 56000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 40000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          }
+        ],
+        "waits": [],
+        "answer": "",
+        "metadata": {
+          "discarded": [
+            {
+              "attempt": 1,
+              "why": "HTTPError: HTTP Error 400: scripted HTTP error",
+              "http_code": 400,
+              "body": "maximum context length exceeded"
+            },
+            {
+              "attempt": 2,
+              "why": "HTTPError: HTTP Error 400: scripted HTTP error",
+              "http_code": 400,
+              "body": "maximum context length exceeded"
+            },
+            {
+              "attempt": 3,
+              "why": "HTTPError: HTTP Error 400: scripted HTTP error",
+              "http_code": 400,
+              "body": "maximum context length exceeded"
+            },
+            {
+              "attempt": 4,
+              "why": "HTTPError: HTTP Error 400: scripted HTTP error",
+              "http_code": 400,
+              "body": "maximum context length exceeded"
+            },
+            {
+              "attempt": 5,
+              "why": "HTTPError: HTTP Error 400: scripted HTTP error",
+              "http_code": 400,
+              "body": "maximum context length exceeded"
+            }
+          ],
+          "infra_exhausted": true
+        },
+        "diagnostics": [
+          "    [cloud] HTTP 400 (prompt+max_tokens > context); reducing max_tokens to 104000",
+          "    [cloud] HTTP 400 (prompt+max_tokens > context); reducing max_tokens to 80000",
+          "    [cloud] HTTP 400 (prompt+max_tokens > context); reducing max_tokens to 56000",
+          "    [cloud] HTTP 400 (prompt+max_tokens > context); reducing max_tokens to 40000",
+          "    [cloud] prompt alone exceeds the context window at max_tokens=40000; not retryable, aborting",
+          "    [cloud] gave up after 5 attempt(s) without a clean completion (got_response=False)"
+        ]
+      }
+    },
+    {
+      "id": "exhausted-empty",
+      "profile": {
+        "providers": [],
+        "reasoning": "none",
+        "maxTokens": 128000
+      },
+      "model": "openrouter:offline/wire-model",
+      "temperature": 0.3,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Solve exactly."
+        },
+        {
+          "role": "user",
+          "content": "Double λ."
+        }
+      ],
+      "responses": [
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        },
+        {
+          "body": {
+            "provider": null,
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "  ",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        }
+      ],
+      "expected": {
+        "requests": [
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          },
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"max_tokens\": 128000, \"provider\": {\"sort\": \"throughput\"}, \"reasoning\": {\"enabled\": false}}"
+          }
+        ],
+        "waits": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "answer": "  ",
+        "metadata": {
+          "finish_reason": "stop",
+          "completion_tokens": 32,
+          "prompt_tokens": 14,
+          "reasoning": "",
+          "provider": null,
+          "attempts": 16,
+          "discarded": [
+            {
+              "attempt": 1,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            },
+            {
+              "attempt": 2,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            },
+            {
+              "attempt": 3,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            },
+            {
+              "attempt": 4,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            },
+            {
+              "attempt": 5,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            },
+            {
+              "attempt": 6,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            },
+            {
+              "attempt": 7,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            },
+            {
+              "attempt": 8,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            },
+            {
+              "attempt": 9,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            },
+            {
+              "attempt": 10,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            },
+            {
+              "attempt": 11,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            },
+            {
+              "attempt": 12,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            },
+            {
+              "attempt": 13,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            },
+            {
+              "attempt": 14,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            },
+            {
+              "attempt": 15,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            },
+            {
+              "attempt": 16,
+              "provider": null,
+              "why": "empty reply (finish=stop)",
+              "finish_reason": "stop",
+              "completion_tokens": 32,
+              "content": "  ",
+              "reasoning": ""
+            }
+          ],
+          "infra_exhausted": true
+        },
+        "diagnostics": [
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 1)",
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 2)",
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 3)",
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 4)",
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 5)",
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 6)",
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 7)",
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 8)",
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 9)",
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 10)",
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 11)",
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 12)",
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 13)",
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 14)",
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 15)",
+          "    [cloud] empty reply (finish=stop) from None; rerouting to another provider (attempt 16)",
+          "    [cloud] gave up after 16 attempt(s) without a clean completion (got_response=True)"
+        ]
+      }
+    },
+    {
+      "id": "provider-default-and-no-cap",
+      "profile": {
+        "providers": [],
+        "reasoning": "provider-default",
+        "maxTokens": 0
+      },
+      "model": "openrouter:offline/wire-model",
+      "temperature": 0.3,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Solve exactly."
+        },
+        {
+          "role": "user",
+          "content": "Double λ."
+        }
+      ],
+      "responses": [
+        {
+          "body": {
+            "provider": "Mock",
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "message": {
+                  "content": "Canned answer.",
+                  "reasoning_content": ""
+                }
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 14,
+              "completion_tokens": 32
+            }
+          }
+        }
+      ],
+      "expected": {
+        "requests": [
+          {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "method": "POST",
+            "timeout": 120,
+            "headers": {
+              "Content-type": "application/json",
+              "Authorization": "Bearer offline-fixture-key",
+              "User-agent": "model-test/1.0"
+            },
+            "body": "{\"model\": \"offline/wire-model\", \"messages\": [{\"role\": \"system\", \"content\": \"Solve exactly.\"}, {\"role\": \"user\", \"content\": \"Double \\u03bb.\"}], \"stream\": false, \"temperature\": 0.3, \"provider\": {\"sort\": \"throughput\"}}"
+          }
+        ],
+        "waits": [],
+        "answer": "Canned answer.",
+        "metadata": {
+          "finish_reason": "stop",
+          "completion_tokens": 32,
+          "prompt_tokens": 14,
+          "reasoning": "",
+          "provider": "Mock",
+          "attempts": 1
+        },
+        "diagnostics": []
+      }
+    }
+  ]
+}
