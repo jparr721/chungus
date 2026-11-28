@@ -4,6 +4,14 @@
 export const tokenMetrics = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens", "totalTokens"] as const;
 export type TokenMetric = typeof tokenMetrics[number];
 
+export interface DispatchObservations {
+  readonly started: number;
+  readonly settled: number;
+  readonly failed: number;
+  readonly unresolved: number;
+  readonly byRole: Readonly<Record<string, { started: number; settled: number; failed: number }>>;
+}
+
 export interface UsageMetric {
   readonly known: number;
   /** Settled receipts lacking this measurement; excludes pending calls. */
@@ -38,6 +46,7 @@ export function accountInferenceEvents(events: readonly unknown[]) {
   if (!events.length) return null;
   const starts = new Map<string, string | null>();
   const receipts = new Map<string, ReturnType<typeof normalizeUsage>>();
+  const failed = new Set<string>();
   let runEnded = false, runEndValid = false;
   let role: string | null = null, state: string | null = null;
   let elapsedMs: number | null = null;
@@ -60,6 +69,7 @@ export function accountInferenceEvents(events: readonly unknown[]) {
       case "inference_end": {
         if (typeof event.id !== "string" || !starts.has(event.id) || receipts.has(event.id)) return null;
         receipts.set(event.id, normalizeUsage(event.usage));
+        if (event.transportFailure === true || event.error != null || event.finishReason === "error" || event.finishReason === "aborted") failed.add(event.id);
         break;
       }
       case "run_end":
@@ -73,8 +83,15 @@ export function accountInferenceEvents(events: readonly unknown[]) {
   const tokens = Object.fromEntries(tokenMetrics.map(key => [key, { known: 0, unknown: 0 }])) as Record<TokenMetric, { known: number; unknown: number }>;
   let billedSubtotalUsd = 0, estimatedSubtotalUsd = 0, billedCalls = 0, estimatedCalls = 0, unknownCostReceipts = 0;
   let decisionCallsStarted = 0, unknownRoleCalls = 0, decisionCostUsd: number | null = 0;
+  const byRole = new Map<string, { started: number; settled: number; failed: number }>();
   for (const [id, startRole] of starts) {
     const receipt = receipts.get(id);
+    const roleName = startRole?.split(":", 1)[0] || "unknown";
+    const counts = byRole.get(roleName) ?? { started: 0, settled: 0, failed: 0 };
+    counts.started++;
+    if (receipt) counts.settled++;
+    if (failed.has(id)) counts.failed++;
+    byRole.set(roleName, counts);
     if (startRole === null) unknownRoleCalls++;
     if (startRole?.startsWith("decision:")) {
       decisionCallsStarted++;
@@ -91,7 +108,9 @@ export function accountInferenceEvents(events: readonly unknown[]) {
       else tokens[key].known += value;
     }
   }
-  return { callsStarted: starts.size, callsSettled: receipts.size, callsPending: starts.size - receipts.size,
+  const dispatches: DispatchObservations = { started: starts.size, settled: receipts.size, failed: failed.size,
+    unresolved: starts.size - receipts.size, byRole: Object.fromEntries(byRole) };
+  return { dispatches, callsStarted: starts.size, callsSettled: receipts.size, callsPending: starts.size - receipts.size,
     tokens, billedSubtotalUsd, estimatedSubtotalUsd, billedCalls, estimatedCalls, unknownCostReceipts,
     decisionCallsStarted, unknownRoleCalls, decisionCostUsd, role, state, runEnded, runEndValid, elapsedMs };
 }

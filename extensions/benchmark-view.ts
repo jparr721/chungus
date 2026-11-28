@@ -62,8 +62,10 @@ function observedUsage(progress: BenchmarkProgress, live?: LiveRunUsage | null):
     if (attempt.id === progress.active?.id) activeAlreadySettled = true;
     if (attempt.state === "not_started") continue;
     const usage = attempt.usage;
-    if (usage.calls === null) result.unknownCallAttempts++;
-    else result.calls += usage.calls;
+    if (usage.calls === null) {
+      result.unknownCallAttempts++;
+      result.calls += usage.dispatches?.started ?? 0;
+    } else result.calls += usage.calls;
     if (usage.decisionCalls === null) result.unknownDecisionAttempts++;
     else result.decisionCalls += usage.decisionCalls;
     result.billed += usage.billedSubtotalUsd;
@@ -74,8 +76,10 @@ function observedUsage(progress: BenchmarkProgress, live?: LiveRunUsage | null):
     else result.missingCostReceipts += usage.unknownCostCalls;
     for (const metric of tokenMetrics) {
       const value = usage.tokens[metric];
-      if (value === null) tokens[metric].missingAttempts++;
-      else tokens[metric].known += value;
+      if (value === null) {
+        tokens[metric].missingAttempts++;
+        tokens[metric].known += usage.observedTokens?.[metric] ?? 0;
+      } else tokens[metric].known += value;
     }
   }
   // The monitor is polled asynchronously; never double-count a run after its
@@ -113,6 +117,27 @@ function gradeLine(condition: BenchmarkProgress["report"]["conditions"][number])
   return `  ${label(condition.id)}: ${condition.successes} pass / ${condition.failures} fail / ${condition.ungraded} ungraded · ${condition.attempted}/${condition.planned} attempted · ${accuracy}${protocol}`;
 }
 
+/** Condition-level observed receipts (partial attempts remain marked incomplete). */
+function conditionUsage(progress: BenchmarkProgress, condition: BenchmarkProgress["report"]["conditions"][number], live?: LiveRunUsage | null) {
+  const active = progress.active?.conditionId === condition.id && !progress.report.attempts.some(a => a.id === progress.active?.id)
+    ? progress.active : undefined;
+  const scoped = { ...progress, active, report: { ...progress.report,
+    attempts: progress.report.attempts.filter(a => a.conditionId === condition.id) } };
+  const usage = observedUsage(scoped, active ? live : null);
+  const activeAlreadySettled = scoped.report.attempts.some(a => a.id === active?.id);
+  const extra = active?.runDirectory && !activeAlreadySettled ? live?.dispatches : undefined;
+  const observed = condition.dispatches;
+  const failed = (observed?.failed ?? 0) + (extra?.failed ?? 0);
+  const roles = new Map<string, number>();
+  for (const counts of [observed?.byRole, extra?.byRole]) for (const [role, row] of Object.entries(counts ?? {}))
+    roles.set(role, (roles.get(role) ?? 0) + row.started);
+  const observedCalls = usage.calls;
+  const incomplete = usage.unknownActiveRun || usage.missingCostAttempts || usage.missingCostReceipts || usage.pendingCalls || usage.unresolvedCalls;
+  return `    calls ${quantity(observedCalls)}${usage.unknownCallAttempts ? "+?" : ""} · cost ${usd(usage.billed + usage.estimated)}${incomplete ? "+?" : ""} · total tokens ${token(usage.tokens.totalTokens)}` +
+    (failed ? ` · ${failed} failed request${failed === 1 ? "" : "s"}` : "") +
+    (roles.size ? ` · roles ${[...roles].map(([role, count]) => `${label(role)} ${count}`).join(", ")}` : "");
+}
+
 function phaseLabel(phase: BenchmarkProgress["phase"]): string {
   switch (phase) {
     case "prepared": return "Prepared";
@@ -141,7 +166,9 @@ export function renderBenchmarkView(progress: BenchmarkProgress, live?: LiveRunU
     const role = active.state === "grading" ? "independent grader" : live?.role ? label(live.role) : "awaiting runner";
     lines.push(`  ${label(active.conditionId)} / ${label(active.taskId)} · repeat ${active.repetition} · ${role}`);
   }
-  for (const condition of progress.report.conditions) lines.push(gradeLine(condition));
+  for (const condition of progress.report.conditions) {
+    lines.push(gradeLine(condition), conditionUsage(progress, condition, live));
+  }
   const callCaveat = usage.unknownCallAttempts ? ` · ${usage.unknownCallAttempts} attempts with unknown calls` : "";
   lines.push(`Calls observed: ${quantity(usage.calls)} · ${quantity(usage.pendingCalls)} in flight${callCaveat}`);
   if (usage.decisionCalls || usage.unknownDecisionAttempts || usage.unknownRoleCalls) {
@@ -172,6 +199,7 @@ export function renderBenchmarkFinal(progress: BenchmarkProgress): string {
     lines.push(`${label(condition.id)} observed total cost: ${cost} · cost/pass: ${perPass}`);
     const shown = (n: number | null | undefined) => n == null ? "unknown" : quantity(n);
     lines.push(`  calls ${shown(condition.calls)} · tokens in ${shown(condition.tokens.inputTokens)} / out ${shown(condition.tokens.outputTokens)} / reasoning ${shown(condition.tokens.reasoningTokens)} · elapsed ${condition.elapsedMs === null ? "unknown" : duration(condition.elapsedMs)}`);
+    lines.push(`  execution ${condition.executionMs == null ? "unknown" : duration(condition.executionMs)} · grading ${condition.gradingMs == null ? "unknown" : duration(condition.gradingMs)}`);
   }
   for (const comparison of progress.report.comparisons) {
     const delta = comparison.successRateDifference === null ? "unavailable" : `${(comparison.successRateDifference * 100).toFixed(1)} pp`;

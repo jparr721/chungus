@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { accountInferenceEvents, asRecord, tokenMetrics } from "./usage.ts";
-import type { TokenMetric, UsageMetric } from "./usage.ts";
+import type { DispatchObservations, TokenMetric, UsageMetric } from "./usage.ts";
 
 export const liveTokenMetrics = tokenMetrics;
 export type LiveTokenMetric = TokenMetric;
@@ -10,6 +10,7 @@ export type LiveMetric = UsageMetric;
 
 export interface LiveRunUsage {
   readonly source: "sqlite" | "jsonl";
+  readonly dispatches?: DispatchObservations;
   readonly callsStarted: number;
   /** Dispatches with an inference_end event; receipts themselves may still be unknown. */
   readonly callsSettled: number;
@@ -63,19 +64,24 @@ export function liveUsageFromEvents(events: readonly unknown[], source: LiveRunU
  * Never opens a database writable, never waits for a lock, never executes candidate code.
  * An unavailable/invalid snapshot is null (not zero calls/cost/tokens).
  */
-export async function readActiveBenchmarkUsage(directory: string): Promise<LiveRunUsage | null> {
-  const status: unknown = await readFile(join(directory, "status.json"), "utf8")
-    .then(data => JSON.parse(data) as unknown).catch(() => undefined);
+export async function readBenchmarkEvents(directory: string): Promise<{ events: unknown[]; source: LiveRunUsage["source"] } | null> {
   try {
     const events = (await readFile(join(directory, "events.jsonl"), "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line) as unknown);
-    const snapshot = liveUsageFromEvents(events, "jsonl", status);
-    if (snapshot) return snapshot;
+    const usage = accountInferenceEvents(events);
+    if (usage && (!usage.runEnded || usage.runEndValid)) return { events, source: "jsonl" };
   } catch { /* Active runs have not exported their final JSONL yet. */ }
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(join(directory, "events.sqlite"), { readOnly: true });
     const rows = db.prepare("SELECT event FROM events ORDER BY seq").all();
-    return liveUsageFromEvents(rows.map(({ event }) => JSON.parse(String(event)) as unknown), "sqlite", status);
+    return { events: rows.map(({ event }) => JSON.parse(String(event)) as unknown), source: "sqlite" };
   } catch { return null; }
   finally { try { db?.close(); } catch { /* The read-only observer must not interrupt a run. */ } }
+}
+
+export async function readActiveBenchmarkUsage(directory: string): Promise<LiveRunUsage | null> {
+  const status: unknown = await readFile(join(directory, "status.json"), "utf8")
+    .then(data => JSON.parse(data) as unknown).catch(() => undefined);
+  const snapshot = await readBenchmarkEvents(directory);
+  return snapshot ? liveUsageFromEvents(snapshot.events, snapshot.source, status) : null;
 }

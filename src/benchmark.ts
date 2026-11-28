@@ -6,7 +6,8 @@ import { resolveRepository } from "./pi/workspace.ts";
 import type { RunOutcome } from "./run.ts";
 import { atomicWrite, sha256 } from "./storage/runs.ts";
 import { accountInferenceEvents, tokenMetrics } from "./usage.ts";
-import type { TokenMetric } from "./usage.ts";
+import type { DispatchObservations, TokenMetric } from "./usage.ts";
+import { readBenchmarkEvents } from "./benchmark-telemetry.ts";
 
 export interface BenchmarkTask {
   readonly id: string;
@@ -50,6 +51,10 @@ export interface FrozenCandidate {
 type Grade = "pass" | "fail" | "ungraded";
 export interface Usage {
   readonly calls: number | null;
+  /** Observed dispatch counts, including partial histories; not a billing receipt. */
+  readonly dispatches?: DispatchObservations;
+  /** Observed lower bounds even when a complete run total cannot be established. */
+  readonly observedTokens?: Readonly<Record<TokenMetric, number>>;
   readonly billedSubtotalUsd: number;
   readonly estimatedSubtotalUsd: number;
   readonly billedCalls: number;
@@ -70,6 +75,9 @@ export interface Attempt {
   readonly runId?: string;
   readonly candidate?: FrozenCandidate;
   readonly elapsedMs: number | null;
+  /** Generation and grading times are separated; elapsedMs includes both and freezing. */
+  readonly executionMs?: number | null;
+  readonly gradingMs?: number | null;
   readonly grade: Grade;
   readonly usage: Usage;
   /** Native model-side termination code, when explicitly reported. */
@@ -188,6 +196,8 @@ export function usageFromEvents(events: readonly unknown[]): Usage {
   const rolesKnown = runEndValid && unknownRoleCalls === 0;
   return {
     calls: runEndValid ? callsStarted : null,
+    dispatches: usage.dispatches,
+    observedTokens: Object.fromEntries(tokenMetrics.map(key => [key, usage.tokens[key].known])) as Record<TokenMetric, number>,
     billedSubtotalUsd, estimatedSubtotalUsd, billedCalls, estimatedCalls, unknownCostCalls,
     totalCostUsd: unknownCostCalls === 0 ? billedSubtotalUsd + estimatedSubtotalUsd : null,
     decisionCalls: rolesKnown ? decisionCallsStarted : null,
@@ -199,7 +209,8 @@ export function usageFromEvents(events: readonly unknown[]): Usage {
 
 async function readUsage(directory: string): Promise<Usage> {
   try {
-    return usageFromEvents((await readFile(join(directory, "events.jsonl"), "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line) as unknown));
+    const snapshot = await readBenchmarkEvents(directory);
+    return snapshot ? usageFromEvents(snapshot.events) : unknownUsage();
   } catch { return unknownUsage(); }
 }
 
@@ -292,6 +303,22 @@ async function freezeCandidate(outcome: RunOutcome, attemptDirectory: string): P
   return { path, sha256: declared };
 }
 
+function observedDispatches(attempts: readonly Attempt[]) {
+  const byRole = new Map<string, { started: number; settled: number; failed: number }>();
+  let started = 0, settled = 0, failed = 0, unresolved = 0, unknownAttempts = 0;
+  for (const attempt of attempts) {
+    const counts = attempt.usage.dispatches;
+    if (!counts) { unknownAttempts++; continue; }
+    started += counts.started; settled += counts.settled; failed += counts.failed; unresolved += counts.unresolved;
+    for (const [role, row] of Object.entries(counts.byRole)) {
+      const sum = byRole.get(role) ?? { started: 0, settled: 0, failed: 0 };
+      sum.started += row.started; sum.settled += row.settled; sum.failed += row.failed;
+      byRole.set(role, sum);
+    }
+  }
+  return { started, settled, failed, unresolved, unknownAttempts, byRole: Object.fromEntries(byRole) };
+}
+
 function summarize(attempts: readonly Attempt[], conditionIds: readonly string[], plannedPerCondition?: number, stoppedAfterInfrastructureError?: string) {
   const conditions = conditionIds.map((id) => {
     const rows = attempts.filter(({ conditionId }) => conditionId === id);
@@ -314,7 +341,10 @@ function summarize(attempts: readonly Attempt[], conditionIds: readonly string[]
       calls: sum(attempted.map(({ usage }) => usage.calls)),
       decisionCalls: sum(attempted.map(({ usage }) => usage.decisionCalls)), decisionCostUsd: sum(attempted.map(({ usage }) => usage.decisionCostUsd)),
       tokens: Object.fromEntries(tokenMetrics.map((key) => [key, sum(attempted.map(({ usage }) => usage.tokens[key]))])),
-      elapsedMs: sum(attempted.map(({ elapsedMs }) => elapsedMs)) };
+      elapsedMs: sum(attempted.map(({ elapsedMs }) => elapsedMs)),
+      executionMs: sum(attempted.map(({ executionMs }) => executionMs ?? null)),
+      gradingMs: sum(attempted.map(({ gradingMs }) => gradingMs ?? null)),
+      dispatches: observedDispatches(attempted) };
   });
   const key = (task: string, condition: string, repetition: number) => JSON.stringify([task, condition, repetition]);
   const byKey = new Map(attempts.map((attempt) => [key(attempt.taskId, attempt.conditionId, attempt.repetition), attempt]));
@@ -408,7 +438,7 @@ export async function runBenchmark(options: BenchmarkOptions) {
         progress("attempt", active);
         const runsOutput = join(directory, "runs");
         function observeRun(runDirectory: string) {
-          if (!options.onProgress || !observing || active.state !== "executing" || active.runDirectory) return;
+          if (!observing || active.state !== "executing" || active.runDirectory) return;
           const normalized = resolve(runDirectory);
           const path = relative(runsOutput, normalized);
           if (!path || isAbsolute(path) || path === ".." || path.startsWith("../") || path.startsWith("..\\")) return;
@@ -418,6 +448,7 @@ export async function runBenchmark(options: BenchmarkOptions) {
         let result: Attempt = { ...pending("interrupted"), state: "executor_error" };
         const start = performance.now();
         let stage: NonNullable<Attempt["errorStage"]> = "execute";
+        let gradingStarted: number | undefined;
         try {
           signal.throwIfAborted();
           // Explicit projection: no grading fields or manifest are handed to the workload.
@@ -425,7 +456,7 @@ export async function runBenchmark(options: BenchmarkOptions) {
           if (!active.runDirectory) observeRun(outcome.directory);
           const summary = outcome.summary && typeof outcome.summary === "object" ? outcome.summary as Record<string, unknown> : {};
           const termination = typeof summary.termination === "string" && /^[a-z_]{1,80}$/.test(summary.termination) ? summary.termination : undefined;
-          result = { ...result, state: outcome.state, runId: outcome.id, elapsedMs: performance.now() - start, usage: await readUsage(outcome.directory),
+          result = { ...result, state: outcome.state, runId: outcome.id, executionMs: performance.now() - start, usage: await readUsage(outcome.directory),
             ...(termination ? { termination } : {}) };
           if (outcome.mode !== condition.mode) throw new Error("Executor returned the wrong condition");
           stage = "freeze";
@@ -434,6 +465,7 @@ export async function runBenchmark(options: BenchmarkOptions) {
             result = { ...result, candidate };
             if (!signal.aborted) {
               stage = "grade";
+              gradingStarted = performance.now();
               active = { ...active, state: "grading" };
               progress("grading", active);
               const grade = await options.grade(privateTask, candidate, signal);
@@ -444,9 +476,16 @@ export async function runBenchmark(options: BenchmarkOptions) {
           } else if (outcome.state === "completed" || outcome.state === "budget_exhausted") result = { ...result, grade: "fail" };
         } catch {
           // The call may have incurred cost. Keep its claim and any known run/usage, without claiming success.
-          result = { ...result, elapsedMs: result.elapsedMs ?? performance.now() - start, errorStage: stage };
+          result = { ...result, errorStage: stage };
+          if (stage === "execute") {
+            result = { ...result, executionMs: result.executionMs ?? performance.now() - start,
+              usage: active.runDirectory ? await readUsage(active.runDirectory) : result.usage };
+          }
         }
         observing = false;
+        const ended = performance.now();
+        result = { ...result, elapsedMs: ended - start,
+          gradingMs: gradingStarted === undefined ? 0 : ended - gradingStarted };
         await atomicWrite(resultPath, json(result));
         settle(result);
       }

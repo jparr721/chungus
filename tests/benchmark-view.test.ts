@@ -28,11 +28,13 @@ const condition: Condition = {
   modelProtocolFailures: 0, billedCalls: 1, estimatedCalls: 1, unknownCostCalls: null,
   successRateAmongGraded: 1, successRateLowerBound: 0.5, totalCostUsd: null, billedSubtotalUsd: 0.1,
   estimatedSubtotalUsd: 0.03, costPerSuccessUsd: null, calls: null, decisionCalls: null, decisionCostUsd: null,
-  tokens: unknown.tokens, elapsedMs: null,
+  tokens: unknown.tokens, elapsedMs: null, executionMs: null, gradingMs: null,
+  dispatches: { started: 2, settled: 2, failed: 0, unresolved: 0, unknownAttempts: 1, byRole: { worker: { started: 2, settled: 2, failed: 0 } } },
 };
 
 const live: LiveRunUsage = {
   source: "sqlite", callsStarted: 4, callsSettled: 3, callsPending: 1,
+  dispatches: { started: 4, settled: 3, failed: 1, unresolved: 1, byRole: { worker: { started: 4, settled: 3, failed: 1 } } },
   billedSubtotalUsd: 0.02, estimatedSubtotalUsd: 0.003, billedCalls: 1, estimatedCalls: 1, unknownCostReceipts: 1,
   decisionCallsStarted: 0, unknownRoleCalls: 0, role: "worker:2", state: "running", runEnded: false, elapsedMs: 12345,
   tokens: {
@@ -48,7 +50,7 @@ function sampleProgress(): BenchmarkProgress {
     active: { id: "active", conditionId: "single-budgeted", taskId: "case-2", repetition: 1, state: "executing", runDirectory: "/tmp/research/run/live" },
     report: {
       attempts: [attempt("complete", "completed", known, "pass"), attempt("error", "executor_error", unknown, "ungraded")],
-      conditions: [condition, { ...condition, id: "single-budgeted", attempted: 0, graded: 0, successes: 0, ungraded: 0 }],
+      conditions: [condition, { ...condition, id: "single-budgeted", attempted: 0, graded: 0, successes: 0, ungraded: 0, dispatches: { started: 0, settled: 0, failed: 0, unresolved: 0, unknownAttempts: 0, byRole: {} } }],
       comparisons: [],
     },
   };
@@ -61,6 +63,8 @@ test("benchmark widget aggregates known active + completed receipts and labels u
   assert.match(text, /01:01/);
   assert.match(text, /single-budgeted \/ case-2 · repeat 1 · worker:2/);
   assert.match(text, /single: 1 pass \/ 0 fail \/ 1 ungraded · 2\/2 attempted · 100.0% of graded/);
+  assert.match(text, /1 failed request/);
+  assert.match(text, /roles worker 4/);
   assert.match(text, /Calls observed: 6 · 1 in flight · 1 attempts with unknown calls/);
   assert.match(text, /in 180\+\? · out 250\+\? · reasoning 60\+\?/);
   assert.match(text, /Cache: read 12\+\? · write 4\+\? · total 446\+\?/);
