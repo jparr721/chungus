@@ -21,3 +21,9 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run chungus -- --help
+      - name: Replay recorded research scores
+        run: |
+          node --experimental-strip-types research/context-pilot.ts project
+          node --experimental-strip-types research/context-pilot.ts score
+          node --experimental-strip-types research/orchestration-pilot.mjs prepare handoffs score > /dev/null
+          git diff --exit-code -- research

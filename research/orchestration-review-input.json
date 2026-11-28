@@ -1,0 +1,362 @@
+[
+  {
+    "id": "t01",
+    "prompt": "Predict the exact JSON-compatible return value of this JavaScript async function body. Do not execute it; reason manually.\nconst a = [2, 5, 8, 11];\nconst seen = [];\nfor (const x of a) {\n  seen.push(x);\n  if (x === 5) a.splice(0, 2, 1, 3, 4);\n  if (x === 8) a.push(13);\n}\nreturn {a, seen};",
+    "priorAnswer": {
+      "a": [
+        1,
+        3,
+        4,
+        8,
+        11,
+        13
+      ],
+      "seen": [
+        2,
+        5,
+        4,
+        8,
+        11,
+        13
+      ]
+    }
+  },
+  {
+    "id": "t02",
+    "prompt": "Predict the exact JSON-compatible return value of this JavaScript async function body. Do not execute it; reason manually.\nconst a = [{id:'a',p:2},{id:'b',p:1},{id:'c',p:2},{id:'d',p:1},{id:'e',p:0}];\nconst b = a.slice().sort((x,y)=>y.p-x.p);\nconst out=[];\nfor(let i=0;i<b.length;i++) {\n  if(i%2===0) b[i].p--;\n  out.push(a.filter(x=>x.p===1).map(x=>x.id).join(''));\n}\nreturn [b.map(x=>x.id).join(''),a.map(x=>x.p),out];",
+    "priorAnswer": [
+      "acbde",
+      [
+        1,
+        0,
+        2,
+        1,
+        0
+      ],
+      [
+        "abd",
+        "abd",
+        "ad",
+        "ad",
+        "ad"
+      ]
+    ]
+  },
+  {
+    "id": "t03",
+    "prompt": "Predict the exact JSON-compatible return value of this JavaScript async function body. Do not execute it; reason manually.\nconst fs=[]; let q=1;\nfor(let i=0;i<4;i++) {\n  let x=i+q;\n  fs.push(()=>{ x+=q++; return [i,x,q]; });\n  q+=i%2;\n}\nreturn [fs[2](),fs[0](),fs[2](),fs[1](),fs[3]()];",
+    "priorAnswer": [
+      [
+        2,
+        6,
+        3
+      ],
+      [
+        0,
+        4,
+        4
+      ],
+      [
+        2,
+        10,
+        5
+      ],
+      [
+        1,
+        7,
+        6
+      ],
+      [
+        3,
+        11,
+        7
+      ]
+    ]
+  },
+  {
+    "id": "t04",
+    "prompt": "Predict the exact JSON-compatible return value of this JavaScript async function body. Do not execute it; reason manually.\nconst jobs=[['a',[],2],['b',['a'],3],['c',[],1],['d',['a','c'],4],['e',['b'],0],['f',['d','e'],8]];\nconst done=new Set(), trace=[]; let clock=0;\nwhile(done.size<jobs.length){\n  let ready=jobs.filter(([id,deps])=>!done.has(id)&&deps.every(x=>done.has(x)));\n  ready.sort((x,y)=>y[2]-x[2]||x[0].localeCompare(y[0]));\n  let take=ready.slice(0,2);\n  clock+=Math.max(...take.map(x=>x[2]+1));\n  for(const [id] of take) done.add(id);\n  trace.push([clock,take.map(x=>x[0]).join('')]);\n}\nreturn trace;",
+    "priorAnswer": [
+      [
+        3,
+        "ac"
+      ],
+      [
+        8,
+        "db"
+      ],
+      [
+        9,
+        "e"
+      ],
+      [
+        18,
+        "f"
+      ]
+    ]
+  },
+  {
+    "id": "t05",
+    "prompt": "Predict the exact JSON-compatible return value of this JavaScript async function body. Do not execute it; reason manually.\nconst x=[{n:1},{n:2},{n:3}];\nconst y=x.map((v,i)=>i===1?{...v}:v);\nconst z=y.slice(1);\nx[0].n+=z[0].n;\nz[1].n*=x[0].n;\ny[1].n+=x[2].n;\nx.reverse();\nz.push(x[2]);\nz[2].n-=z[0].n;\nreturn [x,y,z].map(a=>a.map(v=>v.n));",
+    "priorAnswer": [
+      [
+        9,
+        2,
+        1
+      ],
+      [
+        3,
+        11,
+        9
+      ],
+      [
+        11,
+        9,
+        1
+      ]
+    ]
+  },
+  {
+    "id": "t06",
+    "prompt": "Predict the exact JSON-compatible return value of this JavaScript async function body. Do not execute it; reason manually.\nconst intervals=[[0,4],[2,5],[5,6],[6,9],[8,10],[11,12],[12,15]];\nlet ans=[];\nfor (const [s,e] of intervals) {\n const prev=ans.at(-1);\n if(prev && s<prev[1]) prev[1]=Math.max(e,prev[1]);\n else ans.push([s,e]);\n}\nfor(let i=ans.length-1;i>0;i--){\n if(ans[i][0]-ans[i-1][1]===1){\n   ans[i-1][1]=ans[i][1];ans.splice(i,1);\n }\n}\nreturn ans;",
+    "priorAnswer": [
+      [
+        0,
+        6
+      ],
+      [
+        6,
+        12
+      ],
+      [
+        12,
+        15
+      ]
+    ]
+  },
+  {
+    "id": "t07",
+    "prompt": "Predict the exact JSON-compatible return value of this JavaScript async function body. Do not execute it; reason manually.\nconst q=[{id:'a',at:0,tries:0},{id:'b',at:1,tries:0},{id:'c',at:0,tries:0}];\nconst events=[];\nfor(let t=0;t<=5;t++){\n q.sort((x,y)=>x.at-y.at||x.id.localeCompare(y.id));\n const k=q.findIndex(x=>x.at<=t);\n if(k<0)continue;\n const j=q.splice(k,1)[0];\n const ok=(j.id==='b'||j.tries===2||j.id==='c'&&j.tries===1);\n events.push([t,j.id,j.tries,ok]);\n if(!ok)q.push({...j,tries:j.tries+1,at:t+2**j.tries});\n}\nreturn {events,remaining:q};",
+    "priorAnswer": {
+      "events": [
+        [
+          0,
+          "a",
+          0,
+          false
+        ],
+        [
+          1,
+          "c",
+          0,
+          false
+        ],
+        [
+          2,
+          "a",
+          1,
+          false
+        ],
+        [
+          3,
+          "c",
+          1,
+          true
+        ],
+        [
+          4,
+          "a",
+          2,
+          true
+        ]
+      ],
+      "remaining": []
+    }
+  },
+  {
+    "id": "t08",
+    "prompt": "Predict the exact JSON-compatible return value of this JavaScript async function body. Do not execute it; reason manually.\nconst map=new Map([['a',1],['b',2],['c',3]]),seen=[];\nfor(const [k,v] of map){\n seen.push(k+v);\n if(k==='a'){map.delete('b');map.set('b',4);}\n if(k==='c'){map.set('a',9);map.set('d',5);}\n if(k==='b'){map.delete('d');map.set('e',6);}\n}\nreturn [seen,[...map.entries()]];",
+    "priorAnswer": [
+      [
+        "a1",
+        "c3",
+        "b4",
+        "e6"
+      ],
+      [
+        [
+          "a",
+          9
+        ],
+        [
+          "c",
+          3
+        ],
+        [
+          "b",
+          4
+        ],
+        [
+          "e",
+          6
+        ]
+      ]
+    ]
+  },
+  {
+    "id": "t09",
+    "prompt": "Predict the exact JSON-compatible return value of this JavaScript async function body. Do not execute it; reason manually.\nconst log=[];\nlet p=Promise.resolve().then(()=>{log.push('a');queueMicrotask(()=>log.push('x'));return 3;});\np.then(v=>log.push('b'+v));\nPromise.resolve().then(()=>{log.push('c');p.then(()=>log.push('y'));}).then(()=>log.push('z'));\nqueueMicrotask(()=>log.push('d'));\nawait new Promise(r=>setTimeout(r,0));\nreturn log;",
+    "priorAnswer": [
+      "a",
+      "c",
+      "d",
+      "x",
+      "b3",
+      "y",
+      "z"
+    ]
+  },
+  {
+    "id": "t10",
+    "prompt": "Predict the exact JSON-compatible return value of this JavaScript async function body. Do not execute it; reason manually.\nconst graph={a:['b','c'],b:['d','e'],c:['e','f'],d:['c'],e:['f'],f:['a']};\nconst seen=new Set(), active=new Set(), out=[];\nfunction visit(x){\n if(active.has(x)){out.push('cycle:'+x);return;}\n if(seen.has(x)){out.push('skip:'+x);return;}\n active.add(x);\n for(const y of graph[x])visit(y);\n active.delete(x);seen.add(x);out.push(x);\n}\nvisit('a');visit('c');return out;",
+    "priorAnswer": [
+      "cycle:a",
+      "f",
+      "e",
+      "skip:f",
+      "c",
+      "d",
+      "skip:e",
+      "b",
+      "skip:c",
+      "a",
+      "skip:c"
+    ]
+  },
+  {
+    "id": "t11",
+    "prompt": "Predict the exact JSON-compatible return value of this JavaScript async function body. Do not execute it; reason manually.\nconst cache=new Map(), ev=[];\nfor(const [k,v] of [['a',1],['b',2],['a',0],['c',3],['b',0],['d',4],['a',0],['c',5],['b',0]]){\n if(cache.has(k)){const old=cache.get(k);cache.delete(k);cache.set(k,v||old);}\n else if(v){cache.set(k,v);}\n if(cache.size>2){let first=cache.keys().next().value;ev.push(first);cache.delete(first);}\n ev.push([...cache].map(([x,y])=>x+y).join(','));\n}\nreturn ev;",
+    "priorAnswer": [
+      "a1",
+      "a1,b2",
+      "b2,a1",
+      "b",
+      "a1,c3",
+      "a1,c3",
+      "c3,d4",
+      "c3,d4",
+      "d4,c5"
+    ]
+  },
+  {
+    "id": "t12",
+    "prompt": "Predict the exact JSON-compatible return value of this JavaScript async function body. Do not execute it; reason manually.\nconst a=[8,3,7,3,6,2,5,2,4],trace=[];\nfunction part(lo,hi){\n let p=a[hi],i=lo;\n for(let j=lo;j<hi;j++)if(a[j]<p){[a[i],a[j]]=[a[j],a[i]];i++;}\n [a[i],a[hi]]=[a[hi],a[i]];return i;\n}\nfunction sort(lo,hi){\n if(lo>=hi)return;\n let i=part(lo,hi);trace.push([lo,hi,i,a.slice()]);\n sort(lo,i-1);sort(i+1,hi);\n}\nsort(0,a.length-1);return trace;",
+    "priorAnswer": [
+      [
+        0,
+        8,
+        0,
+        [
+          2,
+          3,
+          7,
+          3,
+          6,
+          2,
+          5,
+          8
+        ]
+      ],
+      [
+        1,
+        8,
+        8,
+        [
+          2,
+          3,
+          7,
+          3,
+          6,
+          2,
+          5,
+          8
+        ]
+      ],
+      [
+        1,
+        7,
+        4,
+        [
+          2,
+          3,
+          3,
+          2,
+          5,
+          7,
+          6,
+          8
+        ]
+      ],
+      [
+        1,
+        3,
+        1,
+        [
+          2,
+          2,
+          3,
+          3,
+          5,
+          7,
+          6,
+          8
+        ]
+      ],
+      [
+        2,
+        3,
+        3,
+        [
+          2,
+          2,
+          3,
+          3,
+          5,
+          7,
+          6,
+          8
+        ]
+      ],
+      [
+        5,
+        7,
+        7,
+        [
+          2,
+          2,
+          3,
+          3,
+          5,
+          7,
+          6,
+          8
+        ]
+      ],
+      [
+        5,
+        6,
+        5,
+        [
+          2,
+          2,
+          3,
+          3,
+          5,
+          6,
+          7,
+          8
+        ]
+      ]
+    ]
+  }
+]
