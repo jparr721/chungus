@@ -3,7 +3,7 @@
 This directory adapts the existing Chungus benchmark runner; it does not
 change implementation code or make model requests on its own.
 
-**Current state:** 8 offline preparation/preflight and grader-interface tests pass. The actual
+**Current state:** 9 offline preparation, grader-interface and result-analysis tests pass. The actual
 LiveCodeBench and SWE-bench graders, provider requests, and budget accounting
 on live receipts have not been tested in this environment. The local dependency
 install failed with npm DNS resolution, and Docker access was denied.
@@ -161,10 +161,21 @@ grading index from model inputs and freezes model/implementation/evaluator
 identity with the existing benchmark runner. The nominal cost ceiling
 is an estimate based on settled per-attempt limits, not a hard spend cap.
 
+For the final benchmark report, run:
+
+```sh
+node research/round2/benchmark/analyze.mjs /path/to/runs/report.json
+```
+
+This compares the same tasks and repetitions, resamples tasks rather than
+individual repeated answers, reports ungraded outcomes separately and
+includes the possible range due to missing grades. Cost ratios remain
+unknown when the native runner cannot account for actual usage.
+
 ## Offline verification
 
 ```sh
-node --experimental-strip-types --test research/round2/benchmark/prepare.test.ts
+node --experimental-strip-types --test research/round2/benchmark/prepare.test.ts research/round2/benchmark/analyze.test.mjs
 ```
 
 The tests validate public field projection, private label exclusion,
