@@ -102,6 +102,33 @@ measured. Each condition was run once, batched across its twelve items.
   **both** sides of inference, but the one-hop end-to-end saving is smaller
   than the note reduction; reuse may amplify it.
 
+### Follow-up: cost interpretation (28 November 2026)
+
+In the 12/12 full + retrieval and combined decision arms, worker output is
+identical (352 chars); the decision model additionally reads 50,709 chars
+and produces 1,520 chars. The worker saves 35,430 input chars. In a simplified
+common-tokenization character-price model, let `w_i` denote worker input price
+and `d_i, d_o` decision-model input and output prices. Break-even requires:
+
+```
+50,709 × d_i + 1,520 × d_o < 35,430 × w_i
+```
+
+Ignoring the decision model's output, its input must be priced below 69.9%
+of the worker's. If its input and output prices scale by the same fraction
+of the respective worker rates and output costs four times input, that
+threshold is about 62.4%. These are hypothetical sensitivities; hidden
+reasoning, tokenization, caching and actual prices were not measured.
+
+[GVS5H Table 2](https://arxiv.org/html/2608.26480v2#S3.SS2) reports DeepSeek's
+manager-arm input as about 2.9% of total inference spend ($0.45 of $15.43).
+At that cost mix, a 28.5% increase in input spend with unchanged output
+would increase the total bill only 0.83%; a free ranker reducing input spend
+by 66.1% would save about 1.93% overall if output is unchanged. Neither
+calculation predicts Chungus's real costs. Reducing active context may also
+improve quality or reduce reasoning/output consumption, which requires
+separate experiments.
+
 ### Recommendation
 
 Default to recoverable lexical selection/retrieval, preserve recent/raw useful
