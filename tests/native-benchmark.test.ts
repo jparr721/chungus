@@ -6,7 +6,7 @@ import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import chungus from "../extensions/index.ts";
 import { benchmarkAssets, LCB_SMOKE, preparationEnvironment, validatePreparedSmoke } from "../extensions/native-benchmark.ts";
-import type { NativeBenchmarkHandle } from "../extensions/native-benchmark.ts";
+import type { NativeBenchmarkHandle, SweRebenchControlHandle } from "../extensions/native-benchmark.ts";
 import { prepare } from "../research/round2/benchmark/prepare.ts";
 import { sha256 } from "../src/storage/runs.ts";
 
@@ -141,4 +141,37 @@ test("approved command uses selected model, shows progress, blocks concurrent st
   await result;
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(fake.entries.length, 1);
+});
+
+test("Harbor controls have one confirmation, independent progress and cancellation, and no model calls", async () => {
+  const declined = fakePi(false);
+  chungus(declined.pi, { startControls: () => { throw new Error("must not start without consent"); } });
+  await declined.handlers.get("chungus")!("benchmark swe-rebench controls", declined.ctx);
+  assert.equal(declined.confirmations.length, 1);
+  assert.match(declined.confirmations[0]!, /No paid model calls/);
+
+  const fake = fakePi(true);
+  let starts = 0, cancelled = 0;
+  let finish!: (value: Awaited<SweRebenchControlHandle["result"]>) => void;
+  const result = new Promise<Awaited<SweRebenchControlHandle["result"]>>(resolve => { finish = resolve; });
+  chungus(fake.pi, { startBenchmark: () => { throw new Error("must not start inference"); },
+    startControls: options => {
+      starts++;
+      options.onStage("1/48 · fixture · baseline · settled");
+      return { directory: "/fixture/controls", result, cancel: () => { cancelled++; } };
+    } });
+  await fake.handlers.get("chungus")!("benchmark swe-rebench controls", fake.ctx);
+  await fake.handlers.get("chungus-benchmark")!("swe-rebench controls", fake.ctx);
+  assert.equal(starts, 1);
+  assert.ok(fake.widgets.some(lines => lines.some(line => line.includes("1/48"))));
+  await fake.handlers.get("chungus-cancel")!("", fake.ctx);
+  assert.equal(cancelled, 1);
+  finish({ cancelled: true, interrupted: true, audit: {
+    dataset: "ibragim-badertdinov/swe-rebench-07-2026", revision: "2026-07-r4", sourceTreeSha256: "a".repeat(64),
+    scopeSha256: "b".repeat(64), complete: false, controlTasks: 24, receipts: 1, validTasks: 0, tasks: [], liveReady: false,
+  } });
+  await result;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.match(fake.notifications.at(-1)!, /Partial control run; No inference started/);
+  assert.equal(fake.entries.length, 0);
 });

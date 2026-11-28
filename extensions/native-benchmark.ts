@@ -10,12 +10,12 @@ import { VERSION } from "@earendil-works/pi-coding-agent";
 import { launch } from "../src/application.ts";
 import { runBenchmark } from "../src/benchmark.ts";
 import type { BenchmarkProgress } from "../src/benchmark.ts";
-import { sha256 } from "../src/storage/runs.ts";
+import { atomicWrite, sha256 } from "../src/storage/runs.ts";
 import type { PiSession } from "../src/pi/session.ts";
 import { waitForRun } from "../src/run.ts";
 import { preflight } from "../research/round2/benchmark/run.ts";
 import type { IndependentGrader } from "../research/round2/benchmark/run.ts";
-import { bindSweRebenchProvenance } from "../research/round2/benchmark/swe-rebench-review.ts";
+import { auditSweRebenchControls, bindSweRebenchProvenance, SWEREBENCH_CONTROL_COHORT_SHA256 } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 export const LCB_SMOKE = Object.freeze({ tasks: 5, repetitions: 1, conditions: 4, attempts: 20, maxCostUsd: 0.5, nominalUsd: 10 });
 const expectedModes = ["single", "single-budgeted", "gvs5h-v2", "task-driven-raw"];
@@ -252,4 +252,72 @@ export function startNativeSmokeBenchmark(host: PiSession, options: {
     return { output, report, cancelled: signal.aborted };
   })();
   return { directory, result, cancel: () => controller.abort(new DOMException("Benchmark cancelled", "AbortError")) };
+}
+
+export interface SweRebenchControlHandle {
+  readonly directory: string;
+  readonly result: Promise<{ audit: Awaited<ReturnType<typeof auditSweRebenchControls>>; cancelled: boolean; interrupted: boolean }>;
+  cancel(): void;
+}
+
+/** Run only the fixed, reviewed no-model Harbor controls. No inference keys,
+ * model selection or arbitrary task/agent configuration are accepted here. */
+export function startSweRebenchControls(options: { onStage: (line: string) => void }): SweRebenchControlHandle {
+  const helper = "research/round2/benchmark/run_swe_rebench_controls.py";
+  const scope = "research/round2/benchmark/swe-rebench-control-cohort.json";
+  const root = benchmarkRoot(import.meta.dirname, [helper, scope, "research/round2/benchmark/inspect_swe_rebench.py"]);
+  const dataRoot = join(homedir(), ".cache", "chungus", "benchmarks");
+  const directory = join(dataRoot, "swe-rebench-july-2026", "controls", randomUUID());
+  const controller = new AbortController();
+  const result = (async () => {
+    const scopeBytes = await readFile(join(root, scope));
+    if (sha256(scopeBytes) !== SWEREBENCH_CONTROL_COHORT_SHA256) throw new Error("Installed control cohort changed");
+    const python = await harborPython();
+    controller.signal.throwIfAborted();
+    const exit = await new Promise<number | null>((resolvePromise, reject) => {
+      const child = spawn(python, ["-B", join(root, helper), join(dataRoot, "swe-rebench-07-2026"), directory, join(root, scope)],
+        { cwd: root, env: preparationEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let buffer = "", stderr = "", launchError: Error | undefined;
+      child.stdout.on("data", (chunk: Buffer) => {
+        const lines = (buffer + chunk.toString("utf8")).split("\n");
+        buffer = lines.pop()!.slice(-4096);
+        for (const line of lines) {
+          if (!line.startsWith("CHUNGUS_CONTROL ")) continue;
+          try {
+            const row = obj(JSON.parse(line.slice("CHUNGUS_CONTROL ".length)), "control progress");
+            if (Number.isInteger(row.done) && row.total === 48 && typeof row.task === "string" &&
+                typeof row.kind === "string" && typeof row.state === "string") {
+              options.onStage(textLine(`${row.done}/48 · ${row.task} · ${row.kind} · ${row.state}`));
+            }
+          } catch { /* Ignore malformed or private grader output. */ }
+        }
+      });
+      child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-4096); });
+      const cancel = () => {
+        child.kill("SIGTERM");
+        timer = setTimeout(() => child.kill("SIGKILL"), 35000).unref();
+      };
+      controller.signal.addEventListener("abort", cancel, { once: true });
+      if (controller.signal.aborted) cancel();
+      child.once("error", error => { launchError = error; });
+      child.once("close", code => {
+        controller.signal.removeEventListener("abort", cancel);
+        if (timer) clearTimeout(timer);
+        if (launchError) { reject(new Error("Could not start Harbor control validation")); return; }
+        if (stderr.includes("Docker is not accessible to the Pi process")) {
+          reject(new Error("Docker is not accessible to Pi. No trials or paid calls started.")); return;
+        }
+        resolvePromise(code);
+      });
+    });
+    if (!existsSync(join(directory, "control-index.json"))) {
+      if (controller.signal.aborted) throw controller.signal.reason;
+      throw new Error("Harbor controls stopped before a result was recorded");
+    }
+    const audit = await auditSweRebenchControls(directory, scopeBytes);
+    await atomicWrite(join(directory, "control-audit.json"), JSON.stringify(audit, null, 2) + "\n");
+    return { audit, cancelled: controller.signal.aborted, interrupted: exit !== 0 || !audit.complete };
+  })();
+  return { directory, result, cancel: () => controller.abort(new DOMException("Harbor controls cancelled", "AbortError")) };
 }
