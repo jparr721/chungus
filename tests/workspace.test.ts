@@ -6,6 +6,8 @@ import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
 import { openRepository, resolveRepository } from "../src/pi/workspace.ts";
+import { reviewedWorkspaceProfileByTask, reviewedWorkspaceProfile } from "../src/pi/workspace-profile.ts";
+import { runOci } from "../src/verification/oci.ts";
 
 const binary = Buffer.from([0x00, 0xff, 0x01, 0x7f]);
 
@@ -89,7 +91,7 @@ test("checkpoint restoration preserves exact patches, modes, directory changes, 
   assert.equal(git("status", "--porcelain"), "");
 });
 
-test("clean source verification and patch freezing handle multiple bounded blob batches", async t => {
+test("clean source verification and patch freezing stream multiple large blobs", async t => {
   const root = await mkdtemp(join(tmpdir(), "chungus-workspace-batches-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const source = join(root, "source");
@@ -109,4 +111,31 @@ test("clean source verification and patch freezing handle multiple bounded blob 
   assert.equal(git("status", "--porcelain"), "");
   await writeFile(join(source, "value.txt"), "dirty\n");
   await assert.rejects(resolveRepository(source), /clean tracked files/);
+});
+
+test("immutable disk backing remains private and preserves original checkout bytes", async t => {
+  const { source, workspace } = await fixture(t);
+  assert.ok(!(await workspace.list()).some(path => path.startsWith(".git")));
+  await assert.rejects(workspace.read(".git/chungus-objects/secret"), /without traversal or Git metadata/);
+  const before = await workspace.archive();
+  await writeFile(join(source, "src", "value.txt"), "outside changes\n");
+  assert.equal(await workspace.read("src/value.txt"), "original\n");
+  assert.deepEqual(await workspace.archive(), before);
+  await workspace.write("src/value.txt", "candidate\n");
+  assert.match((await workspace.patch()).text, /\+candidate/);
+  assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "outside changes\n");
+});
+
+test("large ordinary benchmark profiles bind to exact upstream Git trees, not arbitrary user input", async () => {
+  const profile = reviewedWorkspaceProfileByTask("mikro-orm__mikro-orm-7799", "184cfde5c581e31379b69a391c3af80baeb2428e")!;
+  assert.equal(profile.bytes, 208683821);
+  assert.equal(profile.maxBlobBytes, 73562934);
+  assert.equal(reviewedWorkspaceProfile(profile.baseCommit, profile.baseTree), profile);
+  assert.equal(reviewedWorkspaceProfile(profile.baseCommit, "0".repeat(40)), undefined);
+  assert.equal(reviewedWorkspaceProfile("0".repeat(40), profile.baseTree), undefined);
+  // A manually constructed archive cannot obtain the reviewed capacity.
+  const archive = { kind: "reviewed-repository-archive" as const, profile, byteLength: 40 * 1024 * 1024,
+    async *chunks() { throw new Error("must not consume an unverified stream"); } };
+  await assert.rejects(runOci({ image: profile.image }, { entrypoint: "python3", args: [], stdin: archive, timeoutMs: 1000 },
+    new AbortController().signal), /outside the reviewed source capacity/);
 });

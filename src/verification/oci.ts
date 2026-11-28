@@ -1,5 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { isReviewedRepositoryArchive, type ReviewedRepositoryArchive } from "../pi/workspace.ts";
+import { reviewedWorkspaceProfile, type ReviewedWorkspaceProfile } from "../pi/workspace-profile.ts";
 
 const CONTROL_TIMEOUT_MS = 5_000;
 const MAX_OUTPUT_BYTES = 1_048_576;
@@ -16,7 +20,7 @@ export interface OciOptions {
 export interface OciRequest {
   entrypoint: string;
   args: readonly string[];
-  stdin: string | Buffer;
+  stdin: string | Buffer | ReviewedRepositoryArchive;
   timeoutMs: number;
   cpuSeconds?: number;
 }
@@ -55,7 +59,7 @@ function runtimeEnvironment(): NodeJS.ProcessEnv {
 function runCommand(
   runtime: string,
   args: readonly string[],
-  stdin: string | Buffer,
+  stdin: string | Buffer | AsyncIterable<Buffer>,
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<CommandResult> {
@@ -77,6 +81,7 @@ function runCommand(
     let available = MAX_OUTPUT_BYTES;
     let stopped: "timeout" | "output_limit" | "aborted" | undefined;
     let launchError: Error | undefined;
+    let inputSettlement = Promise.resolve();
 
     function stop(reason: NonNullable<typeof stopped>) {
       if (stopped) return;
@@ -105,7 +110,8 @@ function runCommand(
     child.stdin.on("error", () => {
       // The runtime may close stdin before consuming the entire pipe. Its exit status owns the result.
     });
-    child.on("close", (code, exitSignal) => {
+    child.on("close", async (code, exitSignal) => {
+      await inputSettlement;
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
       const output = { stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) };
@@ -116,7 +122,13 @@ function runCommand(
       else resolve({ status: "launch_error", error: new Error(`Runtime exited on ${exitSignal}`) });
     });
     if (signal?.aborted) abort();
-    child.stdin.end(stdin);
+    if (typeof stdin === "string" || Buffer.isBuffer(stdin)) child.stdin.end(stdin);
+    else inputSettlement = pipeline(Readable.from(stdin), child.stdin).catch(error => {
+      if (!stopped) {
+        launchError = error instanceof Error ? error : new Error("Repository data transfer failed");
+        child.kill("SIGKILL");
+      }
+    });
   });
 }
 
@@ -169,16 +181,19 @@ async function inspectImage(runtime: string, image: string, signal: AbortSignal)
   return data.Id;
 }
 
-function creationArgs(name: string, image: string, request: OciRequest): string[] {
+function creationArgs(name: string, image: string, request: OciRequest, profile?: ReviewedWorkspaceProfile): string[] {
   const proxies = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "FTP_PROXY", "ALL_PROXY"];
   const cpuSeconds = request.cpuSeconds ?? Math.ceil(request.timeoutMs / 1_000) + 1;
+  const memory = profile?.memoryMb ?? 256;
+  const storage = profile?.storageMb ?? 16;
+  const tmpfs = profile ? Math.min(memory, storage) : 16;
   return [
     "container", "create", "--name", name,
     "--pull=never", "--network=none", "--ipc=none", "--cgroupns=private",
-    "--read-only", "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=16m,mode=1777",
+    "--read-only", `--tmpfs=/tmp:rw,exec,nosuid,nodev,size=${tmpfs}m,mode=1777`,
     "--user=65532:65532", "--cap-drop=ALL", "--security-opt=no-new-privileges=true",
-    "--pids-limit=32", "--memory=256m", "--memory-swap=256m", "--cpus=1",
-    `--ulimit=cpu=${cpuSeconds}:${cpuSeconds}`, "--ulimit=fsize=16777216:16777216", "--ulimit=core=0:0", "--ulimit=nofile=64:64",
+    "--pids-limit=32", `--memory=${memory}m`, `--memory-swap=${memory}m`, "--cpus=1",
+    `--ulimit=cpu=${cpuSeconds}:${cpuSeconds}`, `--ulimit=fsize=${storage * 1024 * 1024}:${storage * 1024 * 1024}`, "--ulimit=core=0:0", "--ulimit=nofile=64:64",
     "--log-driver=none", "--no-healthcheck", "--init=false", "--restart=no", "--hostname=chungus-sandbox",
     "--workdir=/tmp", "--interactive",
     "--env=HOME=/tmp", "--env=PATH=/usr/local/bin:/usr/bin:/bin", "--env=LANG=C.UTF-8", "--env=LC_ALL=C.UTF-8",
@@ -221,8 +236,33 @@ export async function runOci(options: OciOptions, request: OciRequest, signal: A
   if (request.cpuSeconds !== undefined && (request.cpuSeconds <= 0 || !Number.isSafeInteger(request.cpuSeconds))) {
     throw new OciInfrastructureError("The OCI request requires a valid CPU limit in seconds");
   }
-  if (Buffer.byteLength(request.stdin) > MAX_INPUT_BYTES) {
-    throw new OciInfrastructureError("The OCI input exceeds the sandbox transfer limit");
+  let profile: ReviewedWorkspaceProfile | undefined;
+  let input: string | Buffer | AsyncIterable<Buffer>;
+  if (typeof request.stdin === "string" || Buffer.isBuffer(request.stdin)) {
+    if (Buffer.byteLength(request.stdin) > MAX_INPUT_BYTES)
+      throw new OciInfrastructureError("The OCI input exceeds the ordinary sandbox transfer limit");
+    input = request.stdin;
+  } else {
+    const archive = request.stdin;
+    // Larger streams are available only to the exact reviewed ordinary task
+    // identities, not an arbitrary input or user-selected resource profile.
+    profile = reviewedWorkspaceProfile(archive.profile.baseCommit, archive.profile.baseTree);
+    if (archive.kind !== "reviewed-repository-archive" || !isReviewedRepositoryArchive(archive) || !profile ||
+        profile.taskId !== archive.profile.taskId || options.image !== profile.image || !Number.isSafeInteger(archive.byteLength) ||
+        archive.byteLength < 1024 ||
+        archive.byteLength > profile.bytes + 16 * 1024 * 1024 + (profile.files + 4096) * 4096 + 1024)
+      throw new OciInfrastructureError("Repository archive is outside the reviewed source capacity");
+    async function* verifiedChunks() {
+      let bytes = 0;
+      for await (const chunk of archive.chunks()) {
+        signal.throwIfAborted();
+        bytes += chunk.length;
+        if (bytes > archive.byteLength) throw new Error("Repository archive exceeded its declared length");
+        yield chunk;
+      }
+      if (bytes !== archive.byteLength) throw new Error("Repository archive transfer was incomplete");
+    }
+    input = verifiedChunks();
   }
 
   const runtime = options.runtime ?? "docker";
@@ -231,7 +271,7 @@ export async function runOci(options: OciOptions, request: OciRequest, signal: A
   let id: string | undefined;
   signal.throwIfAborted();
   try {
-    const result = await runCommand(runtime, creationArgs(name, image, request), "", CONTROL_TIMEOUT_MS, signal);
+    const result = await runCommand(runtime, creationArgs(name, image, request, profile), "", CONTROL_TIMEOUT_MS, signal);
     const created = controlOutput(result, "create the restricted container", signal);
     if (!CONTAINER_ID.test(created)) {
       throw new OciInfrastructureError("The OCI runtime did not return a container ID");
@@ -243,7 +283,7 @@ export async function runOci(options: OciOptions, request: OciRequest, signal: A
 
     const args = ["container", "start", "--attach", "--interactive", id];
     const attached = runtimeResult(
-      await runCommand(runtime, args, request.stdin, request.timeoutMs, signal),
+      await runCommand(runtime, args, input, request.timeoutMs, signal),
       "execute the isolated program",
       signal,
     );

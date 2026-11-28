@@ -21,7 +21,9 @@
       "files": 3993,
       "bytes": 36084043,
       "nonregular": 0,
-      "oversize": 0
+      "oversize": 0,
+      "rootTree": "a68066895e3801dba4834566d9980f28a0a32d0f",
+      "maxBlobBytes": 708440
     },
     {
       "id": "astral-sh__ruff-25414",
@@ -165,7 +167,9 @@
       "files": 636,
       "bytes": 4625849,
       "nonregular": 0,
-      "oversize": 0
+      "oversize": 0,
+      "rootTree": "679434da0ed30b0b78ac3a54402e8c74ad5a7366",
+      "maxBlobBytes": 144686
     },
     {
       "id": "ludo-technologies__pyscn-548",
@@ -237,7 +241,9 @@
       "files": 2663,
       "bytes": 208683821,
       "nonregular": 0,
-      "oversize": 4
+      "oversize": 4,
+      "rootTree": "bc2adb81d6b71e4b471534a683eacf6494e0d8a0",
+      "maxBlobBytes": 73562934
     },
     {
       "id": "mui__base-ui-4903",
@@ -249,7 +255,9 @@
       "files": 2515,
       "bytes": 13087663,
       "nonregular": 0,
-      "oversize": 0
+      "oversize": 0,
+      "rootTree": "6dbfa47b61f506a9d1ed6810d97b92c5e8a7c809",
+      "maxBlobBytes": 735487
     },
     {
       "id": "openrewrite__rewrite-7784",
@@ -261,7 +269,9 @@
       "files": 4568,
       "bytes": 70026976,
       "nonregular": 0,
-      "oversize": 2
+      "oversize": 2,
+      "rootTree": "f15f8615ea2e3387e6a7fbd8be4a0dd2e3e08417",
+      "maxBlobBytes": 11176191
     },
     {
       "id": "oxc-project__oxc-22623",
@@ -333,7 +343,9 @@
       "files": 703,
       "bytes": 6163935,
       "nonregular": 0,
-      "oversize": 0
+      "oversize": 0,
+      "rootTree": "fca907eb476178a4419f233133cd8cea3bf4241d",
+      "maxBlobBytes": 267800
     },
     {
       "id": "withcoral__coral-1143",

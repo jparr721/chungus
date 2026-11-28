@@ -199,7 +199,7 @@ test("Git tree metadata checks the actual workspace limits without expanding the
   assert.throws(validate, /not compatible/);
 });
 
-test("actual pinned source metadata gives only three of 24 control candidates compatible with repository limits", async () => {
+test("actual pinned source metadata recognizes six regular-file control candidates at their audited capacities", async () => {
   const scopeBytes = await readFile(new URL("../research/round2/benchmark/swe-rebench-control-cohort.json", import.meta.url));
   const auditBytes = await readFile(new URL("../research/round2/benchmark/swe-rebench-workspace-audit.json", import.meta.url));
   const audit = JSON.parse(auditBytes.toString()) as { dataset: string; revision: string; sourceTreeSha256: string;
@@ -211,8 +211,8 @@ test("actual pinned source metadata gives only three of 24 control candidates co
   const source = { dataset: audit.dataset, revision: audit.revision, sourceTreeSha256: audit.sourceTreeSha256,
     tasks: audit.tasks.map(t => ({ ...byId.get(t.id), id: t.id, repository: t.repository, baseCommit: t.baseCommit })) };
   const result = bindSweRebenchWorkspaceAudit(source, auditBytes, scopeBytes);
-  assert.deepEqual(result.summary, { controlCandidates: 24, metadataCompatible: 3, incompatible: 21, unknown: 0,
-    additionalCompatible: 1, compatibleRepositories: 3, audited: 30 });
+  assert.deepEqual(result.summary, { controlCandidates: 24, metadataCompatible: 6, incompatible: 18, unknown: 0,
+    additionalCompatible: 1, compatibleRepositories: 6, audited: 30 });
   assert.throws(() => bindSweRebenchWorkspaceAudit(source, Buffer.from("{}"), scopeBytes), /changed/);
   source.tasks[0]!.baseCommit = "0".repeat(40);
   assert.throws(() => bindSweRebenchWorkspaceAudit(source, auditBytes, scopeBytes), /base commit differs/);

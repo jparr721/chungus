@@ -1,4 +1,5 @@
 import type { CheckSpec } from "../config.ts";
+import type { RepositoryArchive } from "../pi/workspace.ts";
 import { OciInfrastructureError, runOci, type OciOptions } from "./oci.ts";
 
 const READY = "CHUNGUS_REPOSITORY_CHECK_STARTED\n";
@@ -57,7 +58,7 @@ type CheckOutcome =
 export type RepoCheckResult = CheckOutcome & { id: string; elapsedMs: number; output: string };
 
 export function createRepositoryChecker(options: OciOptions) {
-  return async function checkRepository(archive: Buffer, check: CheckSpec, signal: AbortSignal): Promise<RepoCheckResult> {
+  return async function checkRepository(archive: RepositoryArchive, check: CheckSpec, signal: AbortSignal): Promise<RepoCheckResult> {
     const start = performance.now();
     const record = (outcome: CheckOutcome, output: string): RepoCheckResult => ({
       ...outcome, id: check.id, elapsedMs: Math.round(performance.now() - start), output,

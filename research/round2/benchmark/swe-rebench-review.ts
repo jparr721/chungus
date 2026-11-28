@@ -3,10 +3,11 @@ import { join, resolve } from "node:path";
 import { record, requiredText } from "../../../src/config.ts";
 import { sha256 } from "../../../src/storage/runs.ts";
 import { REPOSITORY_WORKSPACE_LIMITS } from "../../../src/pi/workspace.ts";
+import { reviewedWorkspaceProfile } from "../../../src/pi/workspace-profile.ts";
 
 export const SWEREBENCH_SNAPSHOT = "ibragim-badertdinov/swe-rebench-07-2026";
 export const SWEREBENCH_PUBLISHED_TASKS = 111;
-export const SWEREBENCH_WORKSPACE_AUDIT_SHA256 = "68fa22e92fa73ff8ec81e015550534c3a4a1a2a47cd78955e3f0fc71a33af952";
+export const SWEREBENCH_WORKSPACE_AUDIT_SHA256 = "0005e4597e2730157a2991332c846425f5be1a347c18ab826d1d38dd2cfd23f2";
 export const SWEREBENCH_CONTROL_COHORT_SHA256 = "e5896a29596d4ce412fa22a8aaf057a9ceeab64d29d448fd3c401277b8adaf8d";
 // Model identity and cutoff are research inputs, not a reasoning-level policy.
 // Only identities with independently established cutoffs may be used for
@@ -142,11 +143,18 @@ export function classifyWorkspaceMetadata(raw: unknown) {
   const bytes = number(row.bytes, "tracked bytes", 0, Number.MAX_SAFE_INTEGER, true);
   const nonregular = number(row.nonregular, "nonregular entries", 0, files, true);
   const oversize = number(row.oversize, "oversized files", 0, files, true);
+  // Exact reviewed, all-regular source trees no longer fail the generic
+  // size ceilings. The profile uses the verified source's actual capacity.
+  const profile = typeof row.baseCommit === "string" && typeof row.rootTree === "string"
+    ? reviewedWorkspaceProfile(row.baseCommit, row.rootTree) : undefined;
+  if (profile && (row.id !== profile.taskId || files !== profile.files || bytes !== profile.bytes ||
+      row.maxBlobBytes !== profile.maxBlobBytes || nonregular !== 0))
+    throw new Error("Workspace profile differs from its exact audited source");
   const reasons = [];
-  if (files > limits.maxFiles) reasons.push("file_count");
-  if (bytes > limits.maxTreeBytes) reasons.push("tree_bytes");
+  if (!profile && files > limits.maxFiles) reasons.push("file_count");
+  if (!profile && bytes > limits.maxTreeBytes) reasons.push("tree_bytes");
   if (nonregular > 0) reasons.push("nonregular_git_entry");
-  if (oversize > 0) reasons.push("file_bytes");
+  if (!profile && oversize > 0) reasons.push("file_bytes");
   return { status: reasons.length ? "incompatible" as const : "metadata-compatible" as const, reasons };
 }
 
