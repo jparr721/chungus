@@ -128,6 +128,10 @@ async function project(stage: "prepare" | "project") {
     if (stage === "project" || !(name.startsWith("decision") || name === "summary")) save("prompt-" + name, tasks);
     metrics[name] = rows;
   }
+  // Preserve the original per-case relevance-then-compaction batch order
+  // even when additional ablation conditions reuse those same decisions.
+  jobs.sort((a, b) => a.id.slice(0, 3).localeCompare(b.id.slice(0, 3)) ||
+    b.purpose.localeCompare(a.purpose));
   save("rank-jobs", jobs);
   save("summary-jobs", cases.map(c => ({ id: c.id, question: c.question,
     observations: historyOf(c).filter(m => m.role === "toolResult").map(m => m.content[0]?.text) })));
