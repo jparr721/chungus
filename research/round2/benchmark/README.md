@@ -3,7 +3,7 @@
 This directory adapts the existing Chungus benchmark runner; it does not
 change implementation code or make model requests on its own.
 
-**Current state:** 6 offline preparation/preflight and grader-interface tests pass. The actual
+**Current state:** 8 offline preparation/preflight and grader-interface tests pass. The actual
 LiveCodeBench and SWE-bench graders, provider requests, and budget accounting
 on live receipts have not been tested in this environment. The local dependency
 install failed with npm DNS resolution, and Docker access was denied.
@@ -95,6 +95,53 @@ grader's per-instance results. For SWE, use its official isolated evaluator
 and match the `instance_id` to the frozen patch. Neither evaluator module
 has been live-smoke-tested here. Do not substitute model judgment, expected
 artifact hashes, or public-test success for independent grading.
+
+The LCB adapter `lcb-oci.ts` and `lcb_grade.py` implement the single-case
+official-evaluator protocol. Prepare a pinned image containing the corrected
+official evaluator and `/grader/lcb_grade.py`, with a private
+`/grader/lcb-samples.json` containing the exact dataset revision and
+`samples` mapping question IDs to the evaluator's official
+`{"input_output":"..."}` records. Keep that data out of the repository
+and agent workspaces. The adapter uses Chungus's existing network-isolated,
+resource-limited OCI runner. For example, an operator-owned trusted local
+grading module can export the factory result:
+
+```ts
+import { createLcbGrader } from "/path/to/chungus/research/round2/benchmark/lcb-oci.ts";
+export const { graderId, grade } = createLcbGrader({
+  image: "<reviewed evaluator image>@sha256:<digest>",
+  datasetRevision: "<exact pinned dataset revision>",
+  graderId: "<exact pinned independent grader identity>",
+  timeoutMs: 120000
+});
+```
+
+This image has not been built or run here. Validate the official evaluator
+and the resource limits on known-good and known-bad tasks first.
+
+For SWE-bench, `swe-grader.ts` calls an operator-prepared pinned official
+harness via its documented CLI. Provide an absolute interpreter in its
+trusted virtual environment, a pinned private local dataset JSON file
+and digest, a private existing evaluation directory, and a test timeout:
+
+```ts
+import { createSweGrader } from "/path/to/chungus/research/round2/benchmark/swe-grader.ts";
+export const { graderId, grade } = await createSweGrader({
+  python: "/path/to/pinned-swe-env/bin/python",
+  datasetFile: "/private/pinned-verified.json",
+  datasetSha256: "<sha256 of pinned private JSON>",
+  datasetRevision: "<exact dataset revision>",
+  evaluationDirectory: "/private/evaluator-runs",
+  graderId: "<exact pinned independent grader identity>",
+  timeoutSeconds: 1800
+});
+```
+
+The adapter retains official logs and per-instance reports and does not
+run candidate code on the host. Prebuild and review the task images,
+ensure the evaluator is isolated and has no model credentials, and
+smoke-test the actual pinned harness/report format. Docker access and
+official SWE grading are untested in this environment.
 
 ## 4. Run only after a live smoke test
 

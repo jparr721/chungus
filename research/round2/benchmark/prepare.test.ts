@@ -8,6 +8,8 @@ import { conditionConfig, prepare, projectLcb, projectSwe } from "./prepare.ts";
 import { loadBenchmarkManifest, runBenchmark } from "../../../src/benchmark.ts";
 import { sha256 } from "../../../src/storage/runs.ts";
 import { preflight } from "./run.ts";
+import { createLcbGrader } from "./lcb-oci.ts";
+import { createSweGrader } from "./swe-grader.ts";
 
 const base = { maxCalls: 20, maxTokens: 20000, maxCostUsd: 1,
   sandbox: { image: "fixture@sha256:" + "a".repeat(64) } };
@@ -31,6 +33,29 @@ test("SWE projection does not reveal gold patches, tests or grading labels", () 
     patch: "gold", test_patch: "hidden", FAIL_TO_PASS: ["hidden"] }),
   { task: "Fix the formatting.", baseCommit: "f".repeat(40) });
   assert.throws(() => projectSwe({ problem_statement: "Fix", base_commit: "main" }), /exact base/);
+});
+
+test("LCB isolated evaluator rejects a mismatched dataset before container execution", async () => {
+  const grader = createLcbGrader({ ...base.sandbox, graderId: "fixture-lcb",
+    datasetRevision: "pinned", timeoutMs: 120000 });
+  await assert.rejects(grader.grade({ kind: "lcb", dataset: "fixture", datasetRevision: "wrong",
+    vendorId: "fixture", candidate: { path: "unused", sha256: "a".repeat(64) } }, new AbortController().signal),
+  /dataset identity mismatch/);
+});
+
+test("SWE adapter checks the private dataset digest and instance identity before evaluator execution", async t => {
+  const root = await mkdtemp(join(tmpdir(), "chungus-swe-grader-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const datasetFile = join(root, "private.json");
+  const contents = JSON.stringify([{ instance_id: "fixture", test_patch: "PRIVATE" }]);
+  await writeFile(datasetFile, contents);
+  const options = { graderId: "fixture-swe", datasetRevision: "pinned", datasetFile,
+    datasetSha256: sha256(contents), python: "/trusted/python", evaluationDirectory: root, timeoutSeconds: 60 };
+  await assert.rejects(createSweGrader({ ...options, datasetSha256: "a".repeat(64) }), /digest mismatch/);
+  const grader = await createSweGrader(options);
+  await assert.rejects(grader.grade({ kind: "swe", dataset: "fixture", datasetRevision: "pinned",
+    vendorId: "../wrong", candidate: { path: "unused", sha256: "a".repeat(64) } }, new AbortController().signal),
+  /instance identity mismatch/);
 });
 
 test("matched controls require explicit budgets, sandbox, same model and appropriate repo policy", () => {
