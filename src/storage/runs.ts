@@ -1,0 +1,165 @@
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { resolve, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { Mode } from "../config.ts";
+
+export type RunState = "running" | "completed" | "cancelled" | "budget_exhausted" | "infra_error" | "unsupported";
+
+export interface RunStatus {
+  readonly id: string;
+  readonly mode: Mode;
+  readonly state: RunState;
+  readonly role: string | null;
+  readonly calls: number;
+  readonly startedAt: string;
+  readonly updatedAt: string;
+  readonly message?: string;
+}
+
+export function sha256(data: string | Buffer): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+export function defaultRepositoryOutput(): string {
+  return join(homedir(), ".cache", "chungus", "runs");
+}
+
+export async function atomicWrite(path: string, contents: string | Buffer): Promise<void> {
+  const part = `${path}.${randomUUID()}.tmp`;
+  await writeFile(part, contents, { flag: "wx", mode: 0o600, flush: true });
+  await rename(part, path);
+}
+
+function json(value: unknown): string {
+  return JSON.stringify(value, null, 2) + "\n";
+}
+
+function runPath(output: string, id: string): string {
+  if (!/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(id)) throw new Error("Invalid run ID");
+  return resolve(output, id);
+}
+
+export class RunStore {
+  readonly #db: DatabaseSync;
+  readonly #start = performance.now();
+  readonly directory: string;
+  readonly attempt: string;
+  status: RunStatus;
+
+  private constructor(directory: string, id: string, mode: Mode) {
+    this.directory = directory;
+    this.attempt = join(directory, "attempts", "initial");
+    const now = new Date().toISOString();
+    this.status = { id, mode, state: "running", role: null, calls: 0, startedAt: now, updatedAt: now };
+    this.#db = new DatabaseSync(join(directory, "events.sqlite"));
+    this.#db.exec(`
+      PRAGMA synchronous=FULL;
+      CREATE TABLE events(seq INTEGER PRIMARY KEY, event TEXT NOT NULL);
+      CREATE TABLE dispatches(id TEXT PRIMARY KEY, status TEXT NOT NULL);
+    `);
+  }
+
+  static async create(output: string, mode: Mode, effectiveConfig: unknown): Promise<RunStore> {
+    const id = randomUUID();
+    const directory = runPath(output, id);
+    await mkdir(resolve(output), { recursive: true, mode: 0o700 });
+    await mkdir(directory, { mode: 0o700 });
+    const store = new RunStore(directory, id, mode);
+    await mkdir(join(store.attempt, "ledger"), { recursive: true, mode: 0o700 });
+    await mkdir(join(store.attempt, "candidate"), { recursive: true, mode: 0o700 });
+    await mkdir(join(store.attempt, "snapshots"), { recursive: true, mode: 0o700 });
+    const config = json(effectiveConfig);
+    await atomicWrite(join(directory, "config.resolved.json"), config);
+    await atomicWrite(join(directory, "manifest.json"), json({ schemaVersion: 1, id, mode,
+      conditionId: sha256(config), startedAt: store.status.startedAt }));
+    await store.update({});
+    store.event("run_start", { mode });
+    return store;
+  }
+
+  event(type: string, fields: Record<string, unknown> = {}): void {
+    this.#db.prepare("INSERT INTO events(event) VALUES (?)").run(JSON.stringify({ ...fields, schemaVersion: 1,
+      type, at: new Date().toISOString(), elapsedMs: performance.now() - this.#start }));
+  }
+
+  async update(fields: Partial<Pick<RunStatus, "state" | "calls" | "role" | "message">>): Promise<void> {
+    this.status = { ...this.status, ...fields, updatedAt: new Date().toISOString() };
+    await atomicWrite(join(this.directory, "status.json"), json(this.status));
+  }
+
+  beginDispatch(role: string): string {
+    const id = randomUUID();
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      this.#db.prepare("INSERT INTO dispatches(id, status) VALUES (?, 'in_flight')").run(id);
+      this.event("inference_start", { id, role });
+      this.#db.exec("COMMIT");
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
+    return id;
+  }
+
+  endDispatch(id: string, result: Record<string, unknown>, settled: boolean): void {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      this.#db.prepare("UPDATE dispatches SET status = ? WHERE id = ? AND status = 'in_flight'")
+        .run(settled ? "answered" : "ambiguous", id);
+      this.event("inference_end", { id, ...result });
+      this.#db.exec("COMMIT");
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  async finish(state: Exclude<RunState, "running">, result: unknown, message?: string): Promise<void> {
+    this.event("run_end", { state, calls: this.status.calls });
+    try {
+      await atomicWrite(join(this.attempt, "outcome.json"), json(result));
+      const events = this.#db.prepare("SELECT seq, event FROM events ORDER BY seq").all();
+      await atomicWrite(join(this.directory, "events.jsonl"), events.map(({ seq, event }) =>
+        JSON.stringify({ seq, ...JSON.parse(String(event)) })).join("\n") + "\n");
+      await this.update({ state, ...(message ? { message } : {}) });
+    } finally {
+      this.#db.close();
+    }
+  }
+
+  get cancelRequested(): boolean {
+    return existsSync(join(this.directory, "cancel"));
+  }
+}
+
+export async function readStatus(output: string, id: string): Promise<RunStatus> {
+  return JSON.parse(await readFile(join(runPath(output, id), "status.json"), "utf8")) as RunStatus;
+}
+
+export async function inspectRun(output: string, id: string): Promise<unknown> {
+  const status = await readStatus(output, id);
+  const directory = runPath(output, id);
+  const attempt = join(directory, "attempts", "initial");
+  const plan = await readFile(join(attempt, "ledger", "plan.md"), "utf8").catch(ignoreMissing);
+  const notes = await readFile(join(attempt, "ledger", "notes.md"), "utf8").catch(ignoreMissing);
+  const tasks = await readFile(join(attempt, "ledger", "tasks.json"), "utf8").catch(ignoreMissing);
+  const outcome = await readFile(join(attempt, "outcome.json"), "utf8").catch(ignoreMissing);
+  return { status, directory, ...(plan ? { plan } : {}), ...(notes ? { notes } : {}), ...(tasks ? { tasks } : {}),
+    ...(outcome ? { outcome: JSON.parse(outcome) } : {}) };
+}
+
+function ignoreMissing(error: NodeJS.ErrnoException): undefined {
+  if (error.code === "ENOENT") return undefined;
+  throw error;
+}
+
+export async function cancelRun(output: string, id: string): Promise<RunStatus> {
+  const status = await readStatus(output, id);
+  if (status.state === "running") {
+    await atomicWrite(join(runPath(output, id), "cancel"), "cancelled\n");
+  }
+  return status;
+}
