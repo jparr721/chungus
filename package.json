@@ -12,6 +12,8 @@
     "dist/extensions",
     "dist/research/round2/benchmark",
     "research/round2/benchmark/prepare_lcb_smoke.py",
+    "research/round2/benchmark/inspect_swe_rebench.py",
+    "research/round2/benchmark/swe-rebench-2026-07-r4-provenance.json",
     "configs",
     "README.md",
     "THIRD_PARTY_NOTICES.md"

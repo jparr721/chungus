@@ -13,7 +13,7 @@ const modes = ["pi-standard", "pi-single-budgeted", "pi-gvs5h", "pi-task-driven"
 const digestPattern = /^[a-f0-9]{64}$/;
 const idPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,199}$/;
 const exclusions = new Set(["pre_cutoff", "unknown_provenance", "nonordinary_or_security", "unsupported_workspace",
-  "missing_public_checks", "unverified_judge", "license_unclear"]);
+  "missing_public_checks", "unverified_judge", "license_unclear", "offline_incompatible"]);
 
 function digest(value: unknown, label: string): string {
   if (typeof value !== "string" || !digestPattern.test(value)) throw new Error(`Invalid ${label} digest`);
@@ -52,15 +52,66 @@ function sourceUrl(value: unknown, repository: string, kind: "issues" | "pull"):
 /** Parse the official Harbor trial receipt, not a console message or an agent's
  * claimed result. Unknown/failed infrastructure is never a negative test result.
  * A verified binary reward is only a receipt; it does not establish provenance. */
-export function readHarborBinaryReward(raw: unknown): "pass" | "fail" {
+export function readHarborBinaryReward(raw: unknown, expected?: {
+  taskName: string; taskChecksum: string; agent: "nop" | "oracle";
+}): "pass" | "fail" {
   const row = record(raw, "Harbor trial result");
-  if (!Object.hasOwn(row, "exception_info") || row.exception_info !== null)
-    throw new Error("Harbor trial did not establish an exception-free evaluation");
+  // Harbor 0.27's native TrialResult includes identity, completion time and
+  // reward_valid. The latter also covers recorded exceptions in multi-step trials.
+  if (row.schema_version !== 1 || row.exception_info !== null || row.reward_valid !== true ||
+      (row.step_results != null && (!Array.isArray(row.step_results) || row.step_results.length !== 0)))
+    throw new Error("Harbor trial did not establish an exception-free, single-step evaluation with a valid reward");
+  if (typeof row.id !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(row.id) ||
+      typeof row.started_at !== "string" || typeof row.finished_at !== "string" ||
+      !Number.isFinite(Date.parse(row.started_at)) || !Number.isFinite(Date.parse(row.finished_at)) ||
+      Date.parse(row.finished_at) < Date.parse(row.started_at))
+    throw new Error("Harbor trial has no valid completed trial identity");
+  const taskName = requiredText(row.task_name, "Harbor task name");
+  const taskChecksum = digest(row.task_checksum, "Harbor task checksum");
+  const agent = requiredText(record(row.agent_info, "Harbor agent info").name, "Harbor agent name");
+  if (expected && (taskName !== expected.taskName || taskChecksum !== expected.taskChecksum || agent !== expected.agent))
+    throw new Error("Harbor receipt task or control-agent identity differs from the reviewed task");
   const verifier = record(row.verifier_result, "Harbor verifier result");
   const rewards = record(verifier.rewards, "Harbor rewards");
   if (Object.keys(rewards).length !== 1 || (rewards.reward !== 0 && rewards.reward !== 1))
     throw new Error("Expected the complete binary Harbor reward");
   return rewards.reward === 1 ? "pass" : "fail";
+}
+
+/** Bind independently retrieved original-issue dates to the exact downloaded
+ * tree. The input contains provenance only, not private tests or task prompts. */
+export function bindSweRebenchProvenance(rawSnapshot: unknown, rawProvenance: unknown) {
+  const snapshot = record(rawSnapshot, "Harbor inventory");
+  const provenance = record(rawProvenance, "source issue provenance");
+  if (snapshot.schemaVersion !== 1 || provenance.schemaVersion !== 1 ||
+      snapshot.dataset !== SWEREBENCH_SNAPSHOT || provenance.dataset !== snapshot.dataset ||
+      snapshot.revision !== "2026-07-r4" || provenance.revision !== snapshot.revision ||
+      provenance.sourceTreeSha256 !== snapshot.sourceTreeSha256 ||
+      !Array.isArray(snapshot.tasks) || !Array.isArray(provenance.tasks) ||
+      snapshot.tasks.length !== SWEREBENCH_PUBLISHED_TASKS || provenance.tasks.length !== snapshot.tasks.length)
+    throw new Error("Verified issue provenance does not match the inspected release");
+  digest(snapshot.sourceTreeSha256, "inspected release tree");
+  date(provenance.verifiedOn, "source verification");
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const value of provenance.tasks) {
+    const row = record(value, "source issue");
+    const id = safeId(row.id);
+    if (byId.has(id)) throw new Error("Duplicate source issue provenance");
+    byId.set(id, row);
+  }
+  const seen = new Set<string>();
+  const tasks: (Record<string, unknown> & { issuePublished: string | null })[] = snapshot.tasks.map(value => {
+    const task = record(value, "inspected task");
+    const id = safeId(task.id), source = byId.get(id);
+    if (!source || seen.has(id) || source.issueUrl !== task.issueUrl || source.solutionUrl !== task.solutionUrl ||
+        source.solutionPublished !== task.solutionPublished) throw new Error("Source issue identity differs from inspected task");
+    seen.add(id);
+    return { ...task, issuePublished: source.issuePublished === null ? null : date(source.issuePublished, "verified issue publication") };
+  });
+  const dateEligible = Object.fromEntries(Object.entries(cutoffs).map(([model, cutoff]) => [model,
+    tasks.filter(task => task.offlineDeclared === true && typeof task.issuePublished === "string" && task.issuePublished > cutoff &&
+      typeof task.solutionPublished === "string" && task.solutionPublished > cutoff && task.issuePublished <= task.solutionPublished).length]));
+  return { snapshot: { ...snapshot, tasks }, dateEligible };
 }
 
 /** Operator-reviewed snapshot inventory and dispositions. This is deliberately
@@ -80,9 +131,9 @@ export function validateSweRebenchReview(snapshotBytes: Buffer, reviewBytes: Buf
   if (review.schemaVersion !== 1 || review.snapshotSha256 !== snapshotHash)
     throw new Error("Review is not bound to this exact snapshot inventory");
   const revision = requiredText(snapshot.revision, "immutable upstream revision");
-  if (["latest", "head", "main", "master"].includes(revision.toLowerCase()))
-    throw new Error("Use an immutable upstream revision, not a moving alias");
-  const archiveSha256 = digest(snapshot.archiveSha256, "snapshot archive");
+  if (revision !== "2026-07-r4" || snapshot.harborVersion !== "0.27.0")
+    throw new Error("Use the inspected immutable July r4 release and Harbor 0.27.0");
+  const sourceTreeSha256 = digest(snapshot.sourceTreeSha256, "downloaded release tree");
   if (selectedModel.provider !== "openai" || !cutoffs[selectedModel.id] || selectedModel.thinkingLevel !== "medium" ||
       review.modelProvider !== selectedModel.provider || review.modelId !== selectedModel.id || review.thinkingLevel !== selectedModel.thinkingLevel ||
       review.cutoff !== cutoffs[selectedModel.id])
@@ -121,11 +172,16 @@ export function validateSweRebenchReview(snapshotBytes: Buffer, reviewBytes: Buf
     if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) throw new Error("Invalid upstream repository identity");
     const issueUrl = sourceUrl(decision.issueUrl, repository, "issues"), solutionUrl = sourceUrl(decision.solutionUrl, repository, "pull");
     const issuePublished = date(decision.issuePublished, "issue publication"), solutionPublished = date(decision.solutionPublished, "solution publication");
+    if (task.offlineDeclared !== true || task.issueUrl !== issueUrl || task.solutionUrl !== solutionUrl ||
+        task.solutionPublished !== solutionPublished || task.issuePublished !== issuePublished)
+      throw new Error("Included task does not match the inspected source metadata or declared offline support");
     if (issuePublished <= cutoff || solutionPublished <= cutoff || solutionPublished < issuePublished ||
         solutionPublished < "2026-05-15" || solutionPublished > "2026-07-01" || solutionPublished > reviewedAt)
       throw new Error("Included issue/solution is outside the reviewed post-cutoff publication window");
     if (typeof task.baseCommit !== "string" || !/^[a-f0-9]{40}$/.test(task.baseCommit))
       throw new Error("Missing exact upstream base commit");
+    const harborTaskName = requiredText(task.harborTaskName, "Harbor task name");
+    const harborTaskChecksum = digest(task.harborTaskChecksum, "Harbor task checksum");
     const taskSha256 = digest(task.taskSha256, "official task package");
     const verifierSha256 = digest(task.verifierSha256, "official verifier");
     const statementSha256 = digest(task.statementSha256, "public instruction");
@@ -135,14 +191,15 @@ export function validateSweRebenchReview(snapshotBytes: Buffer, reviewBytes: Buf
       throw new Error("Use the exact reviewed evaluator image digest");
     if (decision.taskSha256 !== taskSha256 || decision.verifierSha256 !== verifierSha256 ||
         decision.statementSha256 !== statementSha256 || decision.image !== image ||
-        decision.baseCommit !== task.baseCommit)
+        decision.baseCommit !== task.baseCommit || decision.harborTaskName !== harborTaskName ||
+        decision.harborTaskChecksum !== harborTaskChecksum)
       throw new Error("Task or verifier differs from the reviewed identity");
     const baselineReceiptSha256 = digest(decision.baselineReceiptSha256, "baseline receipt");
     const referenceReceiptSha256 = digest(decision.referenceReceiptSha256, "official reference receipt");
     if (baselineReceiptSha256 === referenceReceiptSha256)
       throw new Error("Distinct baseline and reference receipts are required");
     eligible.push({ id, repository, issueUrl, solutionUrl, issuePublished, solutionPublished, baseCommit: task.baseCommit,
-      taskSha256, statementSha256, verifierSha256, publicChecksSha256, image, baselineReceiptSha256, referenceReceiptSha256 });
+      harborTaskName, harborTaskChecksum, taskSha256, statementSha256, verifierSha256, publicChecksSha256, image, baselineReceiptSha256, referenceReceiptSha256 });
   }
   const settings = record(review.study, "preregistered study");
   const minimumTasks = number(settings.minimumTasks, "minimum distinct task count", 2, SWEREBENCH_PUBLISHED_TASKS, true);
@@ -162,7 +219,7 @@ export function validateSweRebenchReview(snapshotBytes: Buffer, reviewBytes: Buf
   if (eligible.length < minimumTasks) blockers.push(`Eligible tasks (${eligible.length}) below preregistered minimum (${minimumTasks})`);
   if (nominalUsd > approvedNominalUsd + 1e-9) blockers.push("Planned nominal spend exceeds the preregistered approval");
   if (attempts > 10_000) blockers.push("Planned study exceeds the 10,000-attempt limit");
-  return { dataset: SWEREBENCH_SNAPSHOT, revision, archiveSha256, snapshotSha256: snapshotHash, reviewSha256: sha256(reviewBytes),
+  return { dataset: SWEREBENCH_SNAPSHOT, revision, sourceTreeSha256, snapshotSha256: snapshotHash, reviewSha256: sha256(reviewBytes),
     selectedModel: { ...selectedModel, cutoff }, reviewedBy, reviewedAt, publishedTasks: snapshot.tasks.length,
     eligible, excluded, modes, repetitions, budgets: { maxCalls, maxTokens, costCeilingsUsd },
     minimumTasks, attempts, nominalUsd, approvedNominalUsd, blockers };
@@ -178,16 +235,28 @@ async function readBounded(directory: string, relative: string, maximum: number)
 
 /** Read-only local preflight. It never imports executable grader code, installs
  * packages, downloads models/data, or starts a trial. */
-export async function reviewSweRebenchDirectory(path: string, model: { provider: string; id: string; thinkingLevel: string }) {
+export async function reviewSweRebenchDirectory(path: string, model: { provider: string; id: string; thinkingLevel: string },
+  inspectedSnapshot: Buffer) {
+  // Snapshot bytes come from the installed Harbor's read-only package
+  // inspection, not a separate, hand-authored local inventory.
   const root = await realpath(resolve(path));
-  const snapshot = await readBounded(root, "snapshot.json", 2 * 1024 * 1024);
   const review = await readBounded(root, "review.json", 2 * 1024 * 1024);
-  const result = validateSweRebenchReview(snapshot, review, model);
+  const result = validateSweRebenchReview(inspectedSnapshot, review, model);
+  const trialIds = new Set<string>();
+  const taskNames = new Set<string>();
   for (const task of result.eligible) {
-    for (const [kind, expected, grade] of [["baseline", task.baselineReceiptSha256, "fail"], ["reference", task.referenceReceiptSha256, "pass"]] as const) {
+    if (taskNames.has(task.harborTaskName)) throw new Error("Duplicate Harbor task name in the reviewed cohort");
+    taskNames.add(task.harborTaskName);
+    for (const [kind, expected, grade, agent] of [["baseline", task.baselineReceiptSha256, "fail", "nop"],
+      ["reference", task.referenceReceiptSha256, "pass", "oracle"]] as const) {
       const receipt = await readBounded(root, `controls/${task.id}/${kind}.json`, 2 * 1024 * 1024);
-      if (sha256(receipt) !== expected || readHarborBinaryReward(JSON.parse(receipt.toString("utf8"))) !== grade)
-        throw new Error(`Official control receipt differs from the reviewed result for ${task.id}`);
+      if (sha256(receipt) !== expected) throw new Error(`Official control receipt differs from the reviewed result for ${task.id}`);
+      const raw = record(JSON.parse(receipt.toString("utf8")), "Harbor control receipt");
+      if (readHarborBinaryReward(raw, { taskName: task.harborTaskName, taskChecksum: task.harborTaskChecksum, agent }) !== grade)
+        throw new Error(`Unexpected official control grade for ${task.id}`);
+      const id = requiredText(raw.id, "Harbor trial ID");
+      if (trialIds.has(id)) throw new Error("A Harbor control trial cannot be reused");
+      trialIds.add(id);
     }
   }
   return { ...result, controlReceiptsChecked: result.eligible.length * 2,

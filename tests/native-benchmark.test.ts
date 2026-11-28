@@ -85,7 +85,10 @@ test("SWE-rebench command only checks reviewed readiness; missing corpus cannot 
   const fake = fakePi(true);
   let reviewed = 0;
   chungus(fake.pi, { startBenchmark: () => { throw new Error("must not run the old benchmark"); },
-    reviewSweRebench: async (_directory, selected) => {
+    inspectSweRebench: async () => ({ bytes: Buffer.from("fixture"), revision: "2026-07-r4", tasks: 111,
+      sourceTreeSha256: "a".repeat(64), offlineDeclared: 108, dateEligible: { "gpt-6-luna": 74 } }),
+    reviewSweRebench: async (_directory, selected, snapshot) => {
+      assert.equal(snapshot.toString(), "fixture");
       reviewed++;
       assert.equal(selected.id, "fixture-luna");
       throw Object.assign(new Error("missing inventory"), { code: "ENOENT" });

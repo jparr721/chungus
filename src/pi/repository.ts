@@ -2,7 +2,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { record } from "../config.ts";
+import { ModelProtocolError, modelReplyRecord } from "../model-protocol.ts";
 import type { Config, Mode, RepoPolicy } from "../config.ts";
 import { activeContextQuery, compactObservations, contextArtifact, retrieveContext } from "../context.ts";
 import type { ContextArtifact } from "../context.ts";
@@ -53,19 +53,19 @@ async function repositoryOutput(config: Config, repo: string): Promise<string> {
 function parseReply(text: string, role: string): Record<string, unknown> {
   let value: unknown;
   try { value = JSON.parse(text.trim()) as unknown; }
-  catch { throw new Error(`${role} returned invalid JSON`); }
-  return record(value, `${role} reply`);
+  catch { throw new ModelProtocolError(`${role} returned invalid JSON`); }
+  return modelReplyRecord(value, `${role} reply`);
 }
 
 function field(reply: Record<string, unknown>, name: string): string {
   const value = reply[name];
-  if (typeof value !== "string") throw new Error(`Role reply requires a ${name} string`);
+  if (typeof value !== "string") throw new ModelProtocolError(`Role reply requires a ${name} string`);
   return value;
 }
 
 function tasksOf(reply: Record<string, unknown>): string[] {
   if (!Array.isArray(reply.tasks) || reply.tasks.length > 12 || reply.tasks.some((task) => typeof task !== "string" || !task.trim())) {
-    throw new Error("Role reply requires up to twelve nonempty task strings");
+    throw new ModelProtocolError("Role reply requires up to twelve nonempty task strings");
   }
   return reply.tasks.map((task: string) => bounded(task, 500));
 }
@@ -122,6 +122,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   let checkedDigest: string | undefined;
   let lastPublicValidDigest: string | undefined;
   let slotToolCalls = 0;
+  let lastModelReply: { role: string; replySha256: string } | undefined;
 
   async function retain(artifact: ContextArtifact, role: string, origin?: Record<string, unknown>) {
     if (artifacts.has(artifact.id)) return;
@@ -254,6 +255,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
       } : undefined;
       const reply = await runRole({ role, cwd: workspace.directory, prompt, instructions, tools, signal, systemPrompt, projectContext, thinkingLevel });
       signal.throwIfAborted();
+      lastModelReply = { role, replySha256: sha256(reply) };
       return reply;
     } catch (error) {
       if (!context.signal.aborted && signal.aborted && signal.reason instanceof DOMException && signal.reason.name === "TimeoutError") {
@@ -284,7 +286,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     let termination = "round_limit";
     for (;;) {
       const next = parseReply(await call("manager", `${modelContext()}\nReturn {"action":"continue" or "done","next":"one concrete task, or empty if done","tasks":["remaining task"]}. Read only.`, false, host), "manager");
-      if (next.action !== "continue" && next.action !== "done") throw new Error("Invalid manager action");
+      if (next.action !== "continue" && next.action !== "done") throw new ModelProtocolError("Invalid manager action");
       tasks = tasksOf(next);
       const assignment = field(next, "next").trim();
       await ledger("manager");
@@ -384,6 +386,20 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     const partial = await workspace.patch().catch(() => undefined);
     if (partial && partial.digest !== committed?.digest && (partial.text || committed)) {
       await atomicWrite(join(candidateDirectory, "partial.patch"), partial.text);
+    }
+    if (error instanceof ModelProtocolError && lastModelReply && !context.signal.aborted) {
+      const protocolError = { ...lastModelReply, reason: error.message };
+      context.store.event("model_protocol_error", protocolError);
+      // Do not admit edits from the malformed role. Grade only the candidate
+      // already accepted before it, as in the raw-code protocol failure policy.
+      const candidate = committed;
+      const changedFiles = candidate?.files ?? [];
+      if (candidate && changedFiles.length) await atomicWrite(join(candidateDirectory, "change.patch"), candidate.text);
+      return { baseCommit: source.base, candidateSha256: candidate && changedFiles.length ? candidate.digest : null,
+        changedFiles, rounds, termination: "protocol_error", protocolError,
+        verification: candidate?.digest === checkedDigest ? gateStatus(evidence) : "unverified",
+        status: changedFiles.length ? "incomplete" : "no_candidate",
+        baseline: baseline.map(({ id, status }) => ({ id, status })) };
     }
     if (!isBudgetStop(error, context.signal)) throw error;
     const message = error instanceof Error ? error.message : "Budget exhausted";

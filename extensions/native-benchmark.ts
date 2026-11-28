@@ -1,9 +1,10 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, realpath } from "node:fs/promises";
+import { constants, existsSync } from "node:fs";
+import { access, mkdir, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { delimiter, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import { launch } from "../src/application.ts";
@@ -14,6 +15,7 @@ import type { PiSession } from "../src/pi/session.ts";
 import { waitForRun } from "../src/run.ts";
 import { preflight } from "../research/round2/benchmark/run.ts";
 import type { IndependentGrader } from "../research/round2/benchmark/run.ts";
+import { bindSweRebenchProvenance } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 export const LCB_SMOKE = Object.freeze({ tasks: 5, repetitions: 1, conditions: 4, attempts: 20, maxCostUsd: 0.5, nominalUsd: 10 });
 const expectedModes = ["single", "single-budgeted", "gvs5h-v2", "task-driven-raw"];
@@ -30,14 +32,58 @@ export interface NativeBenchmarkHandle {
 interface PreparePaths { root: string; helper: string; preparer: string; oci: string; }
 
 // Resolve assets relative to this installed extension, never the model's or user's current directory.
+function benchmarkRoot(moduleDirectory: string, files: readonly string[]) {
+  const root = [resolve(moduleDirectory, "../.."), resolve(moduleDirectory, "..")]
+    .find(candidate => files.every(file => existsSync(join(candidate, file))));
+  if (!root) throw new Error("Benchmark preparation assets are missing. Rebuild the installed Chungus research plugin.");
+  return root;
+}
+
 export function benchmarkAssets(moduleDirectory = import.meta.dirname): PreparePaths {
-  for (const root of [resolve(moduleDirectory, "../.."), resolve(moduleDirectory, "..")]) {
-    const helper = join(root, "research/round2/benchmark/prepare_lcb_smoke.py");
-    const preparer = join(root, "dist/research/round2/benchmark/prepare.js");
-    const oci = join(root, "dist/src/verification/oci.js");
-    if ([helper, preparer, oci].every(existsSync)) return { root, helper, preparer, oci };
+  const files = ["research/round2/benchmark/prepare_lcb_smoke.py", "dist/research/round2/benchmark/prepare.js", "dist/src/verification/oci.js"];
+  const root = benchmarkRoot(moduleDirectory, files);
+  return { root, helper: join(root, files[0]!), preparer: join(root, files[1]!), oci: join(root, files[2]!) };
+}
+
+/** Discover the Python environment backing the user's already installed Harbor CLI.
+ * Do not create another environment or download packages from the plugin. */
+async function harborPython() {
+  for (const directory of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
+    const launcher = join(directory, "harbor");
+    try { await access(launcher, constants.X_OK); } catch { continue; }
+    const target = await realpath(launcher);
+    const info = await stat(target);
+    if (!info.isFile() || info.size > 64 * 1024) throw new Error("Installed Harbor launcher is not a Python console script");
+    const first = (await readFile(target, "utf8")).split("\n", 1)[0] ?? "";
+    const interpreter = first.startsWith("#!") ? first.slice(2).trim() : "";
+    if (!isAbsolute(interpreter) || !/\/python(?:\d+(?:\.\d+)*)?$/.test(interpreter))
+      throw new Error("Cannot identify the Python environment of the installed Harbor 0.27.0 CLI");
+    await access(interpreter, constants.X_OK);
+    return interpreter;
   }
-  throw new Error("LiveCodeBench preparation assets are missing. Rebuild the installed Chungus research plugin.");
+  throw new Error("Harbor is not installed on Pi's PATH");
+}
+
+/** Read the actual downloaded release, with no Docker, network or inference. */
+export async function inspectSweRebenchInventory(directory: string) {
+  const relativeHelper = "research/round2/benchmark/inspect_swe_rebench.py";
+  const provenanceFile = "research/round2/benchmark/swe-rebench-2026-07-r4-provenance.json";
+  const root = benchmarkRoot(import.meta.dirname, [relativeHelper, provenanceFile]);
+  const helper = join(root, relativeHelper);
+  const python = await harborPython();
+  const { stdout } = await promisify(execFile)(python, ["-B", helper, directory], {
+    env: preparationEnvironment(), timeout: 60_000, maxBuffer: 2 * 1024 * 1024, encoding: "utf8",
+  });
+  const snapshot = obj(JSON.parse(stdout), "Harbor inventory");
+  if (snapshot.dataset !== "ibragim-badertdinov/swe-rebench-07-2026" || snapshot.revision !== "2026-07-r4" ||
+      snapshot.harborVersion !== "0.27.0" || !Array.isArray(snapshot.tasks) || snapshot.tasks.length !== 111 ||
+      typeof snapshot.sourceTreeSha256 !== "string" || !/^[a-f0-9]{64}$/.test(snapshot.sourceTreeSha256))
+    throw new Error("Unexpected inspected SWE-rebench release identity");
+
+  const bound = bindSweRebenchProvenance(snapshot, JSON.parse(await readFile(join(root, provenanceFile), "utf8")));
+  return { bytes: Buffer.from(JSON.stringify(bound.snapshot), "utf8"), revision: snapshot.revision, tasks: snapshot.tasks.length,
+    sourceTreeSha256: snapshot.sourceTreeSha256, dateEligible: bound.dateEligible,
+    offlineDeclared: snapshot.tasks.filter(task => obj(task, "Harbor task").offlineDeclared === true).length };
 }
 
 /** Pass no model keys, authentication material or arbitrary environment secrets to the preparation child. */

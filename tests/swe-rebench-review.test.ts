@@ -4,30 +4,43 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { sha256 } from "../src/storage/runs.ts";
-import { readHarborBinaryReward, reviewSweRebenchDirectory, validateSweRebenchReview,
+import { bindSweRebenchProvenance, readHarborBinaryReward, reviewSweRebenchDirectory, validateSweRebenchReview,
   SWEREBENCH_SNAPSHOT, SWEREBENCH_PUBLISHED_TASKS } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 const json = (value: unknown) => Buffer.from(JSON.stringify(value));
 const model = { provider: "openai", id: "gpt-6-luna", thinkingLevel: "medium" };
-const receipt = (reward: number, extra = {}) => ({ exception_info: null, verifier_result: { rewards: { reward } }, ...extra });
-const baseline = json(receipt(0)), reference = json(receipt(1));
+function identity(index: number) {
+  const harborTaskName = `fixture-${index}`;
+  return { harborTaskName, harborTaskChecksum: sha256(harborTaskName) };
+}
+const receipt = (reward: number, extra = {}, index = 0) => ({
+  schema_version: 1, id: "00000000-0000-4000-8000-" + String(index * 2 + (reward === 1 ? 1 : 0)).padStart(12, "0"),
+  task_name: identity(index).harborTaskName, task_checksum: identity(index).harborTaskChecksum,
+  agent_info: { name: reward === 1 ? "oracle" : "nop" },
+  started_at: "2026-11-27T09:00:00Z", finished_at: "2026-11-27T09:00:01Z",
+  exception_info: null, reward_valid: true, step_results: null, verifier_result: { rewards: { reward } }, ...extra,
+});
+const control = (reward: number, index = 0) => json(receipt(reward, {}, index));
 const digests = { taskSha256: "b".repeat(64), statementSha256: "c".repeat(64), verifierSha256: "d".repeat(64),
   baseCommit: "a".repeat(40), image: `example@sha256:${"e".repeat(64)}` };
 
 function fixture() {
   // Unit fixtures only. These are not the real release, tasks or judge executions.
   const tasks = Array.from({ length: SWEREBENCH_PUBLISHED_TASKS }, (_, i) =>
-    ({ id: `fixture-${i}`, repository: "example/fixture", ...digests }));
-  const snapshot = { schemaVersion: 1, dataset: SWEREBENCH_SNAPSHOT, revision: "fixture-immutable-version",
-    archiveSha256: "a".repeat(64), tasks };
+    ({ id: `fixture-${i}`, repository: "example/fixture", ...digests, ...identity(i),
+      issueUrl: `https://github.com/example/fixture/issues/${i + 1}`,
+      solutionUrl: `https://github.com/example/fixture/pull/${i + 10}`,
+      issuePublished: "2026-06-01", solutionPublished: "2026-06-15", offlineDeclared: true }));
+  const snapshot = { schemaVersion: 1, dataset: SWEREBENCH_SNAPSHOT, revision: "2026-07-r4", harborVersion: "0.27.0",
+    sourceTreeSha256: "a".repeat(64), tasks };
   const dispositions = tasks.map((task, index): Record<string, unknown> => index >= 2 ?
     { id: task.id, decision: "exclude", reason: "unsupported_workspace" } : {
       id: task.id, decision: "include", ordinaryNonSecurity: true, licenseReviewed: true, workspaceCompatible: true,
-      publicChecksReviewed: true, independentJudgeReviewed: true, ...digests,
+      publicChecksReviewed: true, independentJudgeReviewed: true, ...digests, ...identity(index),
       issueUrl: `https://github.com/example/fixture/issues/${index + 1}`,
       solutionUrl: `https://github.com/example/fixture/pull/${index + 10}`,
       issuePublished: "2026-06-01", solutionPublished: "2026-06-15", publicChecksSha256: "f".repeat(64),
-      baselineReceiptSha256: sha256(baseline), referenceReceiptSha256: sha256(reference),
+      baselineReceiptSha256: sha256(control(0, index)), referenceReceiptSha256: sha256(control(1, index)),
     });
   const review = { schemaVersion: 1, snapshotSha256: sha256(json(snapshot)), modelProvider: model.provider,
     modelId: model.id, thinkingLevel: model.thinkingLevel, cutoff: "2026-05-18", reviewedBy: "fixture reviewer",
@@ -42,9 +55,26 @@ test("Harbor grading receipts require a complete exception-free binary verifier 
   assert.equal(readHarborBinaryReward(receipt(1)), "pass");
   assert.equal(readHarborBinaryReward(receipt(0)), "fail");
   for (const invalid of [receipt(0, { exception_info: { message: "fixture timeout" } }), { verifier_result: { rewards: { reward: 0 } } },
-    { exception_info: null, verifier_result: null }, receipt(0.5),
-    { exception_info: null, verifier_result: { rewards: { reward: 1, other: 1 } } }])
+    receipt(0, { verifier_result: null }), receipt(0.5), receipt(1, { reward_valid: false }), receipt(1, { finished_at: null }),
+    receipt(1, { step_results: [{ step_name: "unsupported" }] }),
+    receipt(1, { verifier_result: { rewards: { reward: 1, other: 1 } } })])
     assert.throws(() => readHarborBinaryReward(invalid));
+  const expected = { taskName: identity(0).harborTaskName, taskChecksum: identity(0).harborTaskChecksum, agent: "nop" as const };
+  assert.equal(readHarborBinaryReward(receipt(0), expected), "fail");
+  assert.throws(() => readHarborBinaryReward(receipt(0, {}, 1), expected), /identity/);
+  assert.throws(() => readHarborBinaryReward(receipt(1), expected), /identity/);
+});
+
+test("source dates bind to the inspected release, not a hand-authored review", () => {
+  const { snapshot } = fixture();
+  const provenance = { schemaVersion: 1, dataset: snapshot.dataset, revision: snapshot.revision,
+    sourceTreeSha256: snapshot.sourceTreeSha256, verifiedOn: "2026-11-28",
+    tasks: snapshot.tasks.map(({ id, issueUrl, solutionUrl, solutionPublished, issuePublished }, index) =>
+      ({ id, issueUrl, solutionUrl, solutionPublished, issuePublished: index === 0 ? null : issuePublished })) };
+  const bound = bindSweRebenchProvenance(snapshot, provenance);
+  assert.equal(bound.dateEligible["gpt-6-luna"], 110);
+  assert.equal(bound.snapshot.tasks[0]!.issuePublished, null);
+  assert.throws(() => bindSweRebenchProvenance(snapshot, { ...provenance, sourceTreeSha256: "0".repeat(64) }), /does not match/);
 });
 
 test("cohort review accounts for the complete release, dates, all dispositions and actual study ceilings", () => {
@@ -60,14 +90,18 @@ test("cohort review accounts for the complete release, dates, all dispositions a
 });
 
 test("old or unknown issue dates are not repaired by a new PR or benchmark release", () => {
-  const { review, validate } = fixture();
+  const { snapshot, review, validate } = fixture();
+  snapshot.tasks[0]!.issuePublished = "2026-05-18";
+  review.snapshotSha256 = sha256(json(snapshot));
   review.dispositions[0]!.issuePublished = "2026-05-18";
   assert.throws(validate, /post-cutoff/);
   delete review.dispositions[0]!.issuePublished;
   assert.throws(validate, /publication/);
   review.dispositions[0]!.issuePublished = "2026-06-01";
+  snapshot.tasks[0]!.issuePublished = "2026-06-01";
+  review.snapshotSha256 = sha256(json(snapshot));
   review.dispositions[0]!.solutionPublished = "2026-07-02";
-  assert.throws(validate, /post-cutoff/);
+  assert.throws(validate, /source metadata/);
 });
 
 test("missing review, nonordinary scope, moving revision, and changed identity fail closed", () => {
@@ -83,7 +117,7 @@ test("missing review, nonordinary scope, moving revision, and changed identity f
   const moving = fixture();
   moving.snapshot.revision = "latest";
   moving.review.snapshotSha256 = sha256(json(moving.snapshot));
-  assert.throws(moving.validate, /moving alias/);
+  assert.throws(moving.validate, /immutable July r4/);
   const duplicate = fixture();
   duplicate.review.dispositions[1]!.id = duplicate.review.dispositions[0]!.id;
   assert.throws(duplicate.validate, /Duplicate/);
@@ -102,17 +136,22 @@ test("local reviewed control artifacts are checked, but cannot make the unverifi
   const directory = await realpath(await mkdtemp(join(tmpdir(), "chungus-swerebench-review-")));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const { snapshot, review } = fixture();
-  await writeFile(join(directory, "snapshot.json"), json(snapshot));
   await writeFile(join(directory, "review.json"), json(review));
-  for (const id of ["fixture-0", "fixture-1"]) {
-    const controls = join(directory, "controls", id);
+  for (const index of [0, 1]) {
+    const controls = join(directory, "controls", `fixture-${index}`);
     await mkdir(controls, { recursive: true });
-    await writeFile(join(controls, "baseline.json"), baseline);
-    await writeFile(join(controls, "reference.json"), reference);
+    await writeFile(join(controls, "baseline.json"), control(0, index));
+    await writeFile(join(controls, "reference.json"), control(1, index));
   }
-  const report = await reviewSweRebenchDirectory(directory, model);
+  const report = await reviewSweRebenchDirectory(directory, model, json(snapshot));
   assert.equal(report.controlReceiptsChecked, 4);
   assert.equal(report.liveReady, false);
-  await writeFile(join(directory, "controls", "fixture-0", "baseline.json"), reference);
-  await assert.rejects(reviewSweRebenchDirectory(directory, model), /control receipt differs/);
+  await writeFile(join(directory, "controls", "fixture-0", "baseline.json"), control(1));
+  await assert.rejects(reviewSweRebenchDirectory(directory, model, json(snapshot)), /control receipt differs/);
+  // Even a rehashed receipt from the wrong task must be rejected.
+  const wrongTask = control(0, 1);
+  review.dispositions[0]!.baselineReceiptSha256 = sha256(wrongTask);
+  await writeFile(join(directory, "review.json"), json(review));
+  await writeFile(join(directory, "controls", "fixture-0", "baseline.json"), wrongTask);
+  await assert.rejects(reviewSweRebenchDirectory(directory, model, json(snapshot)), /identity differs/);
 });

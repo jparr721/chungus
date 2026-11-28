@@ -144,6 +144,38 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal(await readFile(original, "utf8"), "before\n");
   assert.equal(git("status", "--porcelain"), "");
 
+  // Invalid model metadata is a measured failed attempt, not an evaluator outage.
+  // A malformed second worker may not replace the last previously accepted patch.
+  const protocolConfig = parseConfig({ output, maxCalls: 12, repo: { allowedPaths: ["src"] } });
+  faux.setResponses([fauxAssistantMessage("not json")]);
+  const invalidPlanner = await startRepository("pi-task-driven", protocolConfig,
+    { repo: source, task: "Update the value", pi: host });
+  const invalidPlannerResult = await invalidPlanner.result;
+  assert.equal(invalidPlannerResult.state, "completed");
+  assert.equal((invalidPlannerResult.summary as { termination: string }).termination, "protocol_error");
+  assert.equal((invalidPlannerResult.summary as { candidateSha256: string | null }).candidateSha256, null);
+  assert.equal((invalidPlannerResult.summary as { protocolError: { role: string } }).protocolError.role, "planner");
+
+  faux.setResponses([
+    fauxAssistantMessage(JSON.stringify({ plan: "Update value", tasks: [{ id: "first", description: "Update value", dependsOn: [] },
+      { id: "second", description: "Review value", dependsOn: ["first"] }] })),
+    fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "accepted\n" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(JSON.stringify({ status: "done", notes: "Updated", summary: "First edit" })),
+    fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "unaccepted\n" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(JSON.stringify({ status: "unknown" })),
+  ]);
+  const badWorker = await startRepository("pi-task-driven", protocolConfig,
+    { repo: source, task: "Update the value", pi: host });
+  const badWorkerResult = await badWorker.result;
+  assert.equal(badWorkerResult.state, "completed", JSON.stringify(badWorkerResult.summary));
+  assert.equal((badWorkerResult.summary as { termination: string }).termination, "protocol_error");
+  assert.equal((badWorkerResult.summary as { protocolError: { role: string } }).protocolError.role, "worker:2");
+  const protocolCandidate = await readFile(join(badWorkerResult.directory, "attempts", "initial", "candidate", "change.patch"), "utf8");
+  assert.match(protocolCandidate, /\+accepted/);
+  assert.doesNotMatch(protocolCandidate, /\+unaccepted/);
+  assert.equal((badWorkerResult.summary as { candidateSha256: string }).candidateSha256, sha256(protocolCandidate));
+  assert.equal(await readFile(original, "utf8"), "before\n");
+
   // A plain Pi agent interrupted after a settled tool batch must submit its candidate too.
   faux.setResponses([fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "budgeted\n" }), { stopReason: "toolUse" })]);
   const cappedRepo = await startRepository("pi-standard", parseConfig({ output, maxCalls: 1, repo: { allowedPaths: ["src"] } }),

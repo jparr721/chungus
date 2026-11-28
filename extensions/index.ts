@@ -7,7 +7,7 @@ import { launch, locateRun } from "../src/application.ts";
 import type { RunHandle } from "../src/run.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import { cancelRun, inspectRun, readStatus } from "../src/storage/runs.ts";
-import { startNativeSmokeBenchmark, LCB_SMOKE } from "./native-benchmark.ts";
+import { inspectSweRebenchInventory, startNativeSmokeBenchmark, LCB_SMOKE } from "./native-benchmark.ts";
 import type { NativeBenchmarkHandle } from "./native-benchmark.ts";
 import type { BenchmarkProgress } from "../src/benchmark.ts";
 import { readActiveBenchmarkUsage } from "../src/benchmark-telemetry.ts";
@@ -32,6 +32,7 @@ function argumentsOf(input: string): { args: string[]; task?: string } {
 }
 
 export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark?: typeof startNativeSmokeBenchmark;
+  inspectSweRebench?: typeof inspectSweRebenchInventory;
   reviewSweRebench?: typeof reviewSweRebenchDirectory } = {}): void {
   const beginBenchmark = dependencies.startBenchmark ?? startNativeSmokeBenchmark;
   let active: RunHandle | undefined;
@@ -85,17 +86,21 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
     if (raw.trim() === "swe-rebench") {
       if (!ctx.hasUI || !ctx.model) { ctx.ui.notify("Select the study model in Pi first.", "warning"); return; }
       starting = true;
-      const directory = join(homedir(), ".cache", "chungus", "benchmarks", "swe-rebench-july-2026", "reviewed");
+      const dataRoot = join(homedir(), ".cache", "chungus", "benchmarks");
+      const directory = join(dataRoot, "swe-rebench-july-2026", "reviewed");
+      let inspected: Awaited<ReturnType<typeof inspectSweRebenchInventory>> | undefined;
       try {
+        inspected = await (dependencies.inspectSweRebench ?? inspectSweRebenchInventory)(join(dataRoot, "swe-rebench-07-2026"));
+        if (shutdown) return;
         const result = await (dependencies.reviewSweRebench ?? reviewSweRebenchDirectory)(directory, {
           provider: ctx.model.provider, id: ctx.model.id, thinkingLevel: ctx.thinkingLevel ?? pi.getThinkingLevel(),
-        });
-        ctx.ui.notify(`SWE-rebench cohort review: ${result.eligible.length}/${result.publishedTasks} eligible, ${result.attempts} planned attempts, nominal $${result.nominalUsd.toFixed(2)}.\n` +
+        }, inspected.bytes);
+        ctx.ui.notify(`SWE-rebench ${inspected.revision}: ${result.eligible.length}/${result.publishedTasks} eligible, ${result.attempts} planned attempts, nominal ${result.nominalUsd.toFixed(2)}.\n` +
           (result.blockers.length ? result.blockers.join("\n") + "\n" : "") +
-          "Readiness review only: actual release and independent evaluator integration must be verified before live execution. No paid attempts started.", "warning");
+          "Readiness review only: independent evaluator integration must be verified before live execution. No paid attempts started.", "warning");
       } catch (error) {
-        const reason = (error as NodeJS.ErrnoException).code === "ENOENT"
-          ? `Reviewed July 2026 snapshot and official control receipts are missing at ${directory}`
+        const reason = inspected && (error as NodeJS.ErrnoException).code === "ENOENT"
+          ? `Inspected ${inspected.tasks} real tasks (${inspected.offlineDeclared} declared offline-compatible, ${inspected.dateEligible[ctx.model.id] ?? "unknown"} date-eligible for this model) in ${inspected.revision}; reviewed issue provenance and official control receipts are still missing`
           : error instanceof Error ? error.message : "Review failed";
         ctx.ui.notify(`SWE-rebench blocked: ${reason}. No paid attempts started.`, "warning");
       } finally { starting = false; }
