@@ -243,7 +243,9 @@ export function startNativeSmokeBenchmark(host: PiSession, options: {
     signal.throwIfAborted();
     try { options.onStage("Preflight passed. Starting native model attempts."); } catch { /* UI observation is advisory. */ }
     const report = await runBenchmark({ manifestFile: prepared.manifestFile, output, runnerIdentity: identity,
-      graderId: prepared.grader.graderId, signal, onProgress: options.onProgress, stopOnInfrastructureError: true,
+      // This fixed, tool-free diagnostic can retain independent subsequent observations. A transport
+      // error remains ungraded and cannot establish a research verdict.
+      graderId: prepared.grader.graderId, signal, onProgress: options.onProgress,
       async execute(input, attemptSignal) {
         attemptSignal.throwIfAborted();
         const handle = await launch(["--mode", input.condition.mode, "--config", input.condition.configFile,

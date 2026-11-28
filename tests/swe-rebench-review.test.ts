@@ -73,7 +73,7 @@ test("source dates bind to the inspected release, not a hand-authored review", (
     tasks: snapshot.tasks.map(({ id, issueUrl, solutionUrl, solutionPublished, issuePublished }, index) =>
       ({ id, issueUrl, solutionUrl, solutionPublished, issuePublished: index === 0 ? null : issuePublished })) };
   const bound = bindSweRebenchProvenance(snapshot, provenance);
-  assert.equal(bound.dateEligible["gpt-6-luna"], 110);
+  assert.equal(bound.dateEligible["openai/gpt-6-luna"], 110);
   assert.equal(bound.snapshot.tasks[0]!.issuePublished, null);
   assert.throws(() => bindSweRebenchProvenance(snapshot, { ...provenance, sourceTreeSha256: "0".repeat(64) }), /does not match/);
 });
@@ -216,4 +216,13 @@ test("actual pinned source metadata gives only three of 24 control candidates co
   assert.throws(() => bindSweRebenchWorkspaceAudit(source, Buffer.from("{}"), scopeBytes), /changed/);
   source.tasks[0]!.baseCommit = "0".repeat(40);
   assert.throws(() => bindSweRebenchWorkspaceAudit(source, auditBytes, scopeBytes), /base commit differs/);
+});
+
+test("review follows the selected Pi reasoning level, not a hardcoded medium setting", () => {
+  const { snapshot, review } = fixture();
+  const selected = { ...model, thinkingLevel: "high" };
+  review.thinkingLevel = selected.thinkingLevel;
+  assert.equal(validateSweRebenchReview(json(snapshot), json(review), selected).selectedModel.thinkingLevel, "high");
+  assert.throws(() => validateSweRebenchReview(json(snapshot), json(review), model), /selected reasoning level/);
+  assert.throws(() => validateSweRebenchReview(json(snapshot), json(review), { ...selected, provider: "other" }), /No independently reviewed training cutoff/);
 });

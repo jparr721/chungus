@@ -86,7 +86,7 @@ test("SWE-rebench command only checks reviewed readiness; missing corpus cannot 
   let reviewed = 0;
   chungus(fake.pi, { startBenchmark: () => { throw new Error("must not run the old benchmark"); },
     inspectSweRebench: async () => ({ bytes: Buffer.from("fixture"), revision: "2026-07-r4", tasks: 111,
-      sourceTreeSha256: "a".repeat(64), offlineDeclared: 108, dateEligible: { "gpt-6-luna": 74 },
+      sourceTreeSha256: "a".repeat(64), offlineDeclared: 108, dateEligible: { "openai/gpt-6-luna": 74 },
       workspace: { controlCandidates: 24, metadataCompatible: 24, incompatible: 0, unknown: 0, additionalCompatible: 0, compatibleRepositories: 15, audited: 24 } }),
     reviewSweRebench: async (_directory, selected, snapshot) => {
       assert.equal(snapshot.toString(), "fixture");
@@ -177,16 +177,18 @@ test("Harbor controls have one confirmation, independent progress and cancellati
   assert.equal(fake.entries.length, 0);
 });
 
-test("readiness reports actual workspace incompatibility before a review or paid run can start", async () => {
+test("readiness reports incompatible tasks without preventing assessment of a preregistered compatible subset", async () => {
   const fake = fakePi(true);
+  let reviews = 0;
   chungus(fake.pi, {
     startBenchmark: () => { throw new Error("must not start inference"); },
-    reviewSweRebench: async () => { throw new Error("incompatible cohort must stop before review"); },
+    reviewSweRebench: async () => { reviews++; throw Object.assign(new Error("no review"), { code: "ENOENT" }); },
     inspectSweRebench: async () => ({ bytes: Buffer.from("fixture"), revision: "2026-07-r4", tasks: 111,
-      sourceTreeSha256: "a".repeat(64), offlineDeclared: 108, dateEligible: { "gpt-6-luna": 74 },
+      sourceTreeSha256: "a".repeat(64), offlineDeclared: 108, dateEligible: { "openai/gpt-6-luna": 74 },
       workspace: { controlCandidates: 24, metadataCompatible: 3, incompatible: 21, unknown: 0, additionalCompatible: 1, compatibleRepositories: 3, audited: 30 } }),
   });
   await fake.handlers.get("chungus")!("benchmark swe-rebench", fake.ctx);
-  assert.match(fake.notifications.at(-1)!, /3\/24 reviewed tasks/);
+  assert.equal(reviews, 1);
+  assert.match(fake.notifications.at(-1)!, /3\/24 control tasks/);
   assert.equal(fake.confirmations.length, 0);
 });

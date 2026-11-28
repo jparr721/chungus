@@ -8,10 +8,16 @@ export const SWEREBENCH_SNAPSHOT = "ibragim-badertdinov/swe-rebench-07-2026";
 export const SWEREBENCH_PUBLISHED_TASKS = 111;
 export const SWEREBENCH_WORKSPACE_AUDIT_SHA256 = "68fa22e92fa73ff8ec81e015550534c3a4a1a2a47cd78955e3f0fc71a33af952";
 export const SWEREBENCH_CONTROL_COHORT_SHA256 = "e5896a29596d4ce412fa22a8aaf057a9ceeab64d29d448fd3c401277b8adaf8d";
-const cutoffs: Readonly<Record<string, string>> = {
-  "gpt-6-luna": "2026-05-18",
-  "gpt-5.6-luna": "2026-02-16",
-};
+// Model identity and cutoff are research inputs, not a reasoning-level policy.
+// Only identities with independently established cutoffs may be used for
+// confirmatory claims. Additional reviewed model identities can be added here.
+const modelCutoffs: Readonly<Record<string, string>> = Object.freeze({
+  "openai/gpt-6-luna": "2026-05-18",
+  "openai/gpt-5.6-luna": "2026-02-16",
+});
+function modelIdentity(model: { provider: string; id: string }) {
+  return `${model.provider}/${model.id}`;
+}
 const modes = ["pi-standard", "pi-single-budgeted", "pi-gvs5h", "pi-task-driven"] as const;
 const digestPattern = /^[a-f0-9]{64}$/;
 const idPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,199}$/;
@@ -111,7 +117,7 @@ export function bindSweRebenchProvenance(rawSnapshot: unknown, rawProvenance: un
     seen.add(id);
     return { ...task, issuePublished: source.issuePublished === null ? null : date(source.issuePublished, "verified issue publication") };
   });
-  const dateEligible = Object.fromEntries(Object.entries(cutoffs).map(([model, cutoff]) => [model,
+  const dateEligible = Object.fromEntries(Object.entries(modelCutoffs).map(([model, cutoff]) => [model,
     tasks.filter(task => task.offlineDeclared === true && typeof task.issuePublished === "string" && task.issuePublished > cutoff &&
       typeof task.solutionPublished === "string" && task.solutionPublished > cutoff && task.issuePublished <= task.solutionPublished).length]));
   return { snapshot: { ...snapshot, tasks }, dateEligible };
@@ -222,11 +228,13 @@ export function validateSweRebenchReview(snapshotBytes: Buffer, reviewBytes: Buf
   const sourceTreeSha256 = digest(snapshot.sourceTreeSha256, "downloaded release tree");
   if (snapshot.workspaceAuditSha256 !== SWEREBENCH_WORKSPACE_AUDIT_SHA256)
     throw new Error("Review must use the verified workspace audit");
-  if (selectedModel.provider !== "openai" || !cutoffs[selectedModel.id] || selectedModel.thinkingLevel !== "medium" ||
-      review.modelProvider !== selectedModel.provider || review.modelId !== selectedModel.id || review.thinkingLevel !== selectedModel.thinkingLevel ||
-      review.cutoff !== cutoffs[selectedModel.id])
-    throw new Error("Review must match the exact selected Luna model, documented cutoff, and medium reasoning");
-  const cutoff = cutoffs[selectedModel.id]!;
+  const selectedIdentity = modelIdentity(selectedModel);
+  const cutoff = modelCutoffs[selectedIdentity];
+  if (!cutoff) throw new Error(`No independently reviewed training cutoff for the selected model ${selectedIdentity}`);
+  requiredText(selectedModel.thinkingLevel, "selected Pi reasoning level");
+  if (review.modelProvider !== selectedModel.provider || review.modelId !== selectedModel.id ||
+      review.thinkingLevel !== selectedModel.thinkingLevel || review.cutoff !== cutoff)
+    throw new Error("Review must match the exact selected Pi model, its documented cutoff, and selected reasoning level");
   const reviewedBy = requiredText(review.reviewedBy, "reviewer");
   const reviewedAt = date(review.reviewedAt, "review");
   if (!Array.isArray(review.dispositions) || review.dispositions.length !== snapshot.tasks.length)

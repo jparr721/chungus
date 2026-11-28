@@ -2,6 +2,8 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { RepoPolicy } from "../config.ts";
 
@@ -40,7 +42,7 @@ interface Entry {
   readonly bytes: Buffer;
 }
 
-function git(directory: string, args: readonly string[], input: Buffer = EMPTY, index?: string): Promise<Buffer> {
+function git(directory: string, args: readonly string[], input: Buffer | Iterable<Buffer> = EMPTY, index?: string): Promise<Buffer> {
   return new Promise((resolveOutput, reject) => {
     const child = execFile("git", [
       "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
@@ -68,8 +70,17 @@ function git(directory: string, args: readonly string[], input: Buffer = EMPTY, 
       if (error) reject(new Error("Git could not " + args[0] + " the repository snapshot", { cause: error }));
       else resolveOutput(stdout);
     });
-    child.stdin?.on("error", () => undefined);
-    child.stdin?.end(input);
+    if (Buffer.isBuffer(input)) {
+      child.stdin?.on("error", () => undefined);
+      child.stdin?.end(input);
+    } else if (child.stdin) {
+      // The import stream writes existing immutable chunks; never concatenate
+      // two complete repository snapshots into a second giant allocation.
+      void pipeline(Readable.from(input), child.stdin).catch(error => {
+        child.kill();
+        reject(new Error("Git snapshot input stream failed", { cause: error }));
+      });
+    }
   });
 }
 
@@ -124,7 +135,7 @@ function gitPathRows(data: Buffer): string[] {
   return lines;
 }
 
-async function sourceSnapshot(path: string): Promise<{
+async function sourceSnapshot(path: string, retain = true): Promise<{
   readonly source: RepositorySource;
   readonly files: ReadonlyMap<string, Entry>;
   readonly baseTree: string;
@@ -165,32 +176,48 @@ async function sourceSnapshot(path: string): Promise<{
   })) {
     throw new Error("Repository checkout must have a clean index and no untracked files");
   }
-  const objects = await git(root, ["cat-file", "--batch"], Buffer.from(
-    [...manifest.values()].map(({ oid }) => oid + "\n").join(""),
-  ));
+  // Bind each returned blob to the exact base object and clean local file.
+  // Chunking keeps the transport buffer independent of total repository size.
+  // resolveRepository verifies the same bytes but does not retain them.
   const files = new Map<string, Entry>();
-  let offset = 0;
-  for (const [name, entry] of manifest) {
-    const header = Buffer.from(entry.oid + " blob " + entry.size + "\n");
-    const end = offset + header.length + entry.size;
-    if (!objects.subarray(offset, offset + header.length).equals(header) || objects[end] !== 10) {
-      throw new Error("Git blob could not be read at the base revision");
+  type ManifestRow = [string, { mode: FileMode; oid: string; size: number }];
+  let batch: ManifestRow[] = [];
+  let batchBytes = 0;
+  const batchTarget = 8 * 1024 * 1024;
+  async function flushBatch() {
+    if (!batch.length) return;
+    const objects = await git(root, ["cat-file", "--batch"], Buffer.from(batch.map(([, { oid }]) => oid + "\n").join("")));
+    let offset = 0;
+    for (const [name, entry] of batch) {
+      const header = Buffer.from(entry.oid + " blob " + entry.size + "\n");
+      const end = offset + header.length + entry.size;
+      if (!objects.subarray(offset, offset + header.length).equals(header) || objects[end] !== 10)
+        throw new Error("Git blob could not be read at the base revision");
+      const bytes = objects.subarray(offset + header.length, end);
+      offset = end + 1;
+      const file = join(root, name);
+      const checkout = await lstat(file).catch(() => undefined);
+      if (!checkout?.isFile() || checkout.size !== entry.size || Boolean(checkout.mode & 0o100) !== (entry.mode === "100755")
+          || (await realpath(file)).normalize() !== file.normalize() || !(await readFile(file)).equals(bytes))
+        throw new Error("Repository checkout must have clean tracked files at the base revision");
+      if (retain) files.set(name, { mode: entry.mode, bytes });
     }
-    const bytes = objects.subarray(offset + header.length, end);
-    offset = end + 1;
-    const file = join(root, name);
-    const checkout = await lstat(file).catch(() => undefined);
-    if (!checkout?.isFile() || checkout.size !== entry.size || Boolean(checkout.mode & 0o100) !== (entry.mode === "100755")
-      || (await realpath(file)).normalize() !== file.normalize() || !(await readFile(file)).equals(bytes)) {
-      throw new Error("Repository checkout must have clean tracked files at the base revision");
-    }
-    files.set(name, { mode: entry.mode, bytes });
+    if (offset !== objects.length) throw new Error("Git returned unexpected data after the snapshot batch");
+    batch = [];
+    batchBytes = 0;
   }
+  for (const row of manifest.entries()) {
+    const size = row[1].size + 128; // Git's object header and trailing LF.
+    if (batch.length && batchBytes + size > batchTarget) await flushBatch();
+    batch.push(row);
+    batchBytes += size;
+  }
+  await flushBatch();
   return { source: { root, base }, files, baseTree };
 }
 
 export async function resolveRepository(path: string): Promise<RepositorySource> {
-  return (await sourceSnapshot(path)).source;
+  return (await sourceSnapshot(path, false)).source;
 }
 
 function absent(error: unknown): boolean {
@@ -290,9 +317,11 @@ async function freezePatch(
   const privateGit = await mkdtemp(join(tmpdir(), "chungus-patch-"));
   try {
     await git(privateGit, ["init", "--bare", "--template=", "--object-format=" + (baseTree.length === 40 ? "sha1" : "sha256")]);
-    await git(privateGit, ["fast-import", "--quiet"], Buffer.concat([
-      ...gitTree("base", before), ...gitTree("candidate", after),
-    ]));
+    function* trees() {
+      yield* gitTree("base", before);
+      yield* gitTree("candidate", after);
+    }
+    await git(privateGit, ["fast-import", "--quiet"], trees());
     const from = "refs/heads/base^{tree}";
     const to = "refs/heads/candidate^{tree}";
     const imported = utf8.decode(await git(privateGit, ["rev-parse", "--verify", from])).trim();

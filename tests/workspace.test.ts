@@ -88,3 +88,25 @@ test("checkpoint restoration preserves exact patches, modes, directory changes, 
   assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "original\n");
   assert.equal(git("status", "--porcelain"), "");
 });
+
+test("clean source verification and patch freezing handle multiple bounded blob batches", async t => {
+  const root = await mkdtemp(join(tmpdir(), "chungus-workspace-batches-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, "source");
+  await mkdir(source);
+  for (const name of ["a", "b", "c"]) await writeFile(join(source, name + ".bin"), Buffer.alloc(3 * 1024 * 1024, name.charCodeAt(0)));
+  await writeFile(join(source, "value.txt"), "original\n");
+  const git = (...args: string[]) => execFileSync("git", ["-C", source, "-c", "core.hooksPath=/dev/null",
+    "-c", "commit.gpgsign=false", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+  git("init", "--template=");
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Multi-batch fixture");
+  const resolved = await resolveRepository(source);
+  const workspace = await openRepository(resolved, join(root, "workspace"), { allowedPaths: ["value.txt"], protectedPaths: [] });
+  await workspace.write("value.txt", "changed\n");
+  assert.deepEqual((await workspace.patch()).files, ["value.txt"]);
+  assert.equal(git("status", "--porcelain"), "");
+  await writeFile(join(source, "value.txt"), "dirty\n");
+  await assert.rejects(resolveRepository(source), /clean tracked files/);
+});

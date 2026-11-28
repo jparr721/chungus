@@ -131,19 +131,16 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       try {
         inspected = await (dependencies.inspectSweRebench ?? inspectSweRebenchInventory)(join(dataRoot, "swe-rebench-07-2026"));
         if (shutdown) return;
-        if (inspected.workspace.metadataCompatible !== inspected.workspace.controlCandidates) {
-          ctx.ui.notify(`SWE-rebench blocked: ${inspected.workspace.metadataCompatible}/${inspected.workspace.controlCandidates} reviewed tasks pass even the Git tree metadata limits (${inspected.workspace.incompatible} incompatible, ${inspected.workspace.unknown} unknown). Only ${inspected.workspace.compatibleRepositories} distinct repositories remain. The fixed cohort cannot run with the current workspace. No paid attempts started.`, "warning");
-          return;
-        }
         const result = await (dependencies.reviewSweRebench ?? reviewSweRebenchDirectory)(directory, {
           provider: ctx.model.provider, id: ctx.model.id, thinkingLevel: ctx.thinkingLevel ?? pi.getThinkingLevel(),
         }, inspected.bytes);
         ctx.ui.notify(`SWE-rebench ${inspected.revision}: ${result.eligible.length}/${result.publishedTasks} eligible, ${result.attempts} planned attempts, nominal ${result.nominalUsd.toFixed(2)}.\n` +
+          `${inspected.workspace.metadataCompatible}/${inspected.workspace.controlCandidates} control tasks pass workspace metadata checks.\n` +
           (result.blockers.length ? result.blockers.join("\n") + "\n" : "") +
           "Readiness review only: independent evaluator integration must be verified before live execution. No paid attempts started.", "warning");
       } catch (error) {
         const reason = inspected && (error as NodeJS.ErrnoException).code === "ENOENT"
-          ? `Inspected ${inspected.tasks} real tasks (${inspected.offlineDeclared} declared offline-compatible, ${inspected.dateEligible[ctx.model.id] ?? "unknown"} date-eligible for this model) in ${inspected.revision}; reviewed issue provenance and official control receipts are still missing`
+          ? `Inspected ${inspected.tasks} real tasks (${inspected.offlineDeclared} declared offline-compatible, ${inspected.dateEligible[`${ctx.model.provider}/${ctx.model.id}`] ?? "unknown"} date-eligible for this model) in ${inspected.revision}; ${inspected.workspace.metadataCompatible}/${inspected.workspace.controlCandidates} control tasks pass workspace metadata checks (${inspected.workspace.compatibleRepositories} distinct repositories). A bound cohort review and official control receipts are still missing`
           : error instanceof Error ? error.message : "Review failed";
         ctx.ui.notify(`SWE-rebench blocked: ${reason}. No paid attempts started.`, "warning");
       } finally { starting = false; }
