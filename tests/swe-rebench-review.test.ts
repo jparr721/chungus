@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { sha256 } from "../src/storage/runs.ts";
-import { auditSweRebenchControls, bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit, classifyWorkspaceMetadata, readHarborBinaryReward, reviewSweRebenchDirectory, validateSweRebenchReview,
+import { auditSweRebenchCandidate, auditSweRebenchControls, bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit, classifyWorkspaceMetadata, readHarborBinaryReward, reviewSweRebenchDirectory, validateSweRebenchReview,
   SWEREBENCH_SNAPSHOT, SWEREBENCH_PUBLISHED_TASKS, SWEREBENCH_WORKSPACE_AUDIT_SHA256 } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 const json = (value: unknown) => Buffer.from(JSON.stringify(value));
@@ -225,4 +225,22 @@ test("review follows the selected Pi reasoning level, not a hardcoded medium set
   assert.equal(validateSweRebenchReview(json(snapshot), json(review), selected).selectedModel.thinkingLevel, "high");
   assert.throws(() => validateSweRebenchReview(json(snapshot), json(review), model), /selected reasoning level/);
   assert.throws(() => validateSweRebenchReview(json(snapshot), json(review), { ...selected, provider: "other" }), /No independently reviewed training cutoff/);
+});
+
+test("candidate receipt cannot be replaced by an official passing reference control", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chungus-candidate-audit-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const scopeBytes = await readFile(new URL("../research/round2/benchmark/swe-rebench-control-cohort.json", import.meta.url));
+  const scope = JSON.parse(scopeBytes.toString());
+  const task = scope.tasks[0];
+  const expected = { taskId: task.id, baseCommit: "a".repeat(40), candidateSha256: "b".repeat(64) };
+  const index = { schemaVersion: 1, kind: "frozen-candidate", dataset: scope.dataset, revision: scope.revision,
+    sourceTreeSha256: scope.sourceTreeSha256, scopeSha256: sha256(scopeBytes), ...expected,
+    harborTaskName: task.harborTaskName, offlineTaskChecksum: task.offlineTaskChecksum, offlineTaskSha256: task.offlineTaskSha256,
+    verifierSha256: task.verifierSha256, derivedTaskChecksum: task.offlineTaskChecksum,
+    derivedTaskSha256: "c".repeat(64) };
+  await writeFile(join(root, "candidate-index.json"), json(index));
+  await assert.rejects(auditSweRebenchCandidate(root, scopeBytes, expected), /reference control is not a candidate/);
+  await assert.rejects(auditSweRebenchCandidate(root, scopeBytes, { ...expected, candidateSha256: "d".repeat(64) }), /not bound/);
+  await assert.rejects(auditSweRebenchCandidate(root, scopeBytes, { ...expected, taskId: "outside-scope" }), /outside the reviewed cohort/);
 });

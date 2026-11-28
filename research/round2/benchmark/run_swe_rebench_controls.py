@@ -44,6 +44,7 @@ def validate_source(root, scope):
                 raise ValueError("Control task differs from reviewed package")
         if not source["offlineDeclared"]:
             raise ValueError("Control task must be declared offline-compatible")
+    return by_id
 
 
 def materialize_control(root, destination, task):

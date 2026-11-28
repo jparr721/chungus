@@ -15,7 +15,7 @@ import type { PiSession } from "../src/pi/session.ts";
 import { waitForRun } from "../src/run.ts";
 import { preflight } from "../research/round2/benchmark/run.ts";
 import type { IndependentGrader } from "../research/round2/benchmark/run.ts";
-import { auditSweRebenchControls, bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit, SWEREBENCH_CONTROL_COHORT_SHA256 } from "../research/round2/benchmark/swe-rebench-review.ts";
+import { auditSweRebenchCandidate, auditSweRebenchControls, bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit, SWEREBENCH_CONTROL_COHORT_SHA256 } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 export const LCB_SMOKE = Object.freeze({ tasks: 5, repetitions: 1, conditions: 4, attempts: 20, maxCostUsd: 0.5, nominalUsd: 10 });
 const expectedModes = ["single", "single-budgeted", "gvs5h-v2", "task-driven-raw"];
@@ -326,4 +326,53 @@ export function startSweRebenchControls(options: { onStage: (line: string) => vo
     return { audit, cancelled: controller.signal.aborted, interrupted: exit !== 0 || !audit.complete };
   })();
   return { directory, result, cancel: () => controller.abort(new DOMException("Harbor controls cancelled", "AbortError")) };
+}
+
+/** Independently grade an existing frozen candidate for a reviewed ordinary
+ * SWE-rebench task. This does not generate model requests, grant repository
+ * tools, inspect the candidate's hidden test results, or launch a study. */
+export async function gradeSweRebenchCandidate(task: { id: string; baseCommit: string },
+  candidate: { path: string; sha256: string }, signal: AbortSignal) {
+  const helper = "research/round2/benchmark/grade_swe_rebench_candidate.py";
+  const scope = "research/round2/benchmark/swe-rebench-control-cohort.json";
+  const root = benchmarkRoot(import.meta.dirname, [helper, scope, "research/round2/benchmark/run_swe_rebench_controls.py"]);
+  const scopeBytes = await readFile(join(root, scope));
+  if (sha256(scopeBytes) !== SWEREBENCH_CONTROL_COHORT_SHA256) throw new Error("Installed control cohort changed");
+  const manifest = obj(JSON.parse(scopeBytes.toString("utf8")), "control cohort");
+  if (!Array.isArray(manifest.tasks) || !manifest.tasks.some(row => obj(row, "control task").id === task.id))
+    throw new Error("Candidate task outside the frozen ordinary-engineering cohort");
+  const candidateInfo = await stat(candidate.path);
+  if (!/^[a-f0-9]{40}$/.test(task.baseCommit) || !/^[a-f0-9]{64}$/.test(candidate.sha256) ||
+      !candidateInfo.isFile() || candidateInfo.size > 4 * 1024 * 1024 || await realpath(candidate.path) !== resolve(candidate.path) ||
+      sha256(await readFile(candidate.path)) !== candidate.sha256) throw new Error("Candidate identity or frozen digest changed");
+  const dataRoot = join(homedir(), ".cache", "chungus", "benchmarks");
+  const directory = join(dataRoot, "swe-rebench-july-2026", "candidate-grades", randomUUID());
+  const python = await harborPython();
+  signal.throwIfAborted();
+  await new Promise<void>((resolvePromise, reject) => {
+    const child = spawn(python, ["-B", join(root, helper), join(dataRoot, "swe-rebench-07-2026"),
+      join(root, scope), task.id, candidate.path, candidate.sha256, directory],
+      { cwd: root, env: preparationEnvironment(), stdio: ["ignore", "ignore", "ignore"] });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cancel = () => {
+      child.kill("SIGTERM");
+      timer = setTimeout(() => child.kill("SIGKILL"), 35000).unref();
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    if (signal.aborted) cancel();
+    child.once("error", () => reject(new Error("Could not launch independent Harbor candidate grader")));
+    child.once("close", code => {
+      if (timer) clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+      if (signal.aborted) reject(signal.reason);
+      else if (code !== 0) reject(new Error(`Harbor candidate grader did not settle. Artifacts: ${directory}`));
+      else resolvePromise();
+    });
+  });
+  const receipt = await auditSweRebenchCandidate(directory, scopeBytes, {
+    taskId: task.id, baseCommit: task.baseCommit, candidateSha256: candidate.sha256,
+  });
+  if (sha256(await readFile(candidate.path)) !== candidate.sha256) throw new Error("Frozen candidate changed during grading");
+  await atomicWrite(join(directory, "candidate-audit.json"), JSON.stringify(receipt, null, 2) + "\n");
+  return { ...receipt, directory };
 }
