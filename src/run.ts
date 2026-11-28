@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { Mode, Config } from "./config.ts";
 import { atomicWrite, RunStore, sha256 } from "./storage/runs.ts";
 import type { RunState } from "./storage/runs.ts";
+import { normalizeUsage } from "./usage.ts";
 
 export interface CandidateSubmission {
   readonly candidateSha256: string;
@@ -41,6 +42,16 @@ export interface RunHandle {
   cancel(): void;
 }
 
+/** Await the acknowledged run and propagate benchmark cancellation to it. */
+export async function waitForRun(start: RunHandle | Promise<RunHandle>, signal: AbortSignal): Promise<RunOutcome> {
+  const handle = await start;
+  const cancel = () => handle.cancel();
+  signal.addEventListener("abort", cancel, { once: true });
+  if (signal.aborted) cancel();
+  try { return await handle.result; }
+  finally { signal.removeEventListener("abort", cancel); }
+}
+
 export interface RunContext {
   readonly signal: AbortSignal;
   readonly store: RunStore;
@@ -48,10 +59,6 @@ export interface RunContext {
   dispatch<T>(role: string, invoke: () => Promise<T>, receipt: (reply: T) => Record<string, unknown>): Promise<T>;
   artifact(text: string): Promise<string>;
   ledger(files: Readonly<Record<string, string>>, metadata: Record<string, unknown>): Promise<void>;
-}
-
-function measured(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 export async function startRun(
@@ -69,10 +76,7 @@ export async function startRun(
   let tokens = 0, billedUsd = 0, estimatedUsd = 0, unknownTokens = 0, unknownCost = 0;
 
   function settleUsage(receipt: Record<string, unknown>) {
-    const usage = receipt.usage && typeof receipt.usage === "object" ? receipt.usage as Record<string, unknown> : {};
-    const parts = [usage.inputTokens, usage.outputTokens, usage.cacheReadTokens, usage.cacheWriteTokens].map(measured);
-    const total = measured(usage.totalTokens) ?? (parts.every((part) => part !== null) ? parts.reduce<number>((sum, part) => sum + (part ?? 0), 0) : null);
-    const billed = measured(usage.billedUsd), estimated = measured(usage.estimatedUsd);
+    const { tokens: { totalTokens: total }, billedUsd: billed, estimatedUsd: estimated } = normalizeUsage(receipt.usage);
     if (total === null) unknownTokens++; else tokens += total;
     if (billed !== null) billedUsd += billed;
     else if (estimated !== null) estimatedUsd += estimated;

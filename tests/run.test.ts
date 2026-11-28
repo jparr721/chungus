@@ -4,8 +4,29 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { parseConfig } from "../src/config.ts";
-import { BudgetExhausted, startRun } from "../src/run.ts";
+import { BudgetExhausted, startRun, waitForRun } from "../src/run.ts";
+import type { RunHandle, RunOutcome } from "../src/run.ts";
 import { sha256 } from "../src/storage/runs.ts";
+
+test("benchmark wait helper propagates an early cancellation and removes settled listeners", async () => {
+  let cancelled = 0;
+  const outcome: RunOutcome = { state: "completed", id: "fixture", mode: "single", directory: "/fixture", summary: {} };
+  const handle: RunHandle = { id: "fixture", directory: "/fixture", output: "/fixture",
+    result: Promise.resolve(outcome), cancel() { cancelled++; } };
+  const controller = new AbortController();
+  let acknowledge!: (value: RunHandle) => void;
+  const pending = new Promise<RunHandle>(resolve => { acknowledge = resolve; });
+  const awaited = waitForRun(pending, controller.signal);
+  controller.abort();
+  acknowledge(handle);
+  assert.equal(await awaited, outcome);
+  assert.equal(cancelled, 1);
+
+  const live = new AbortController();
+  assert.equal(await waitForRun(handle, live.signal), outcome);
+  live.abort();
+  assert.equal(cancelled, 1); // no listener retained after settlement
+});
 
 test("ledger snapshots preserve replaced contents without duplicating identical artifacts", async (t) => {
   const output = await mkdtemp(join(tmpdir(), "chungus-ledger-test-"));

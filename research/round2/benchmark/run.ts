@@ -11,7 +11,7 @@ import { loadBenchmarkManifest, runBenchmark } from "../../../src/benchmark.ts";
 import type { FrozenCandidate } from "../../../src/benchmark.ts";
 import { parseConfig, record, requiredText } from "../../../src/config.ts";
 import { sha256 } from "../../../src/storage/runs.ts";
-import type { RunHandle } from "../../../src/run.ts";
+import { waitForRun } from "../../../src/run.ts";
 import type { Config } from "../../../src/config.ts";
 
 export interface GradeRequest {
@@ -97,15 +97,6 @@ async function fingerprint(root: string) {
   }
   await walk(root);
   return sha256(JSON.stringify(entries));
-}
-
-async function waitForRun(start: Promise<RunHandle>, signal: AbortSignal) {
-  const handle = await start;
-  const cancel = () => handle.cancel();
-  signal.addEventListener("abort", cancel, { once: true });
-  if (signal.aborted) cancel();
-  try { return await handle.result; }
-  finally { signal.removeEventListener("abort", cancel); }
 }
 
 const help = `Run a prepared external benchmark (research branch only)

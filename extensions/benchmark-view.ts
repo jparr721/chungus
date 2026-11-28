@@ -2,12 +2,12 @@ import { join } from "node:path";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { BenchmarkProgress } from "../src/benchmark.ts";
 import type { LiveRunUsage } from "../src/benchmark-telemetry.ts";
+import { tokenMetrics } from "../src/usage.ts";
+import type { TokenMetric } from "../src/usage.ts";
 
 // A pure view over native runner receipts. No model, grader, benchmark, or IO
 // operations belong here: progress rendering must never cause another dispatch.
 const widgetKey = "chungus-benchmark";
-const tokenMetrics = ["inputTokens", "outputTokens", "reasoningTokens", "cacheReadTokens", "cacheWriteTokens", "totalTokens"] as const;
-type TokenMetric = typeof tokenMetrics[number];
 type TokenSubtotal = { known: number; missingAttempts: number; missingReceipts: number };
 type ObservedUsage = {
   calls: number;

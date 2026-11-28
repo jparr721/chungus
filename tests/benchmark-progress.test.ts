@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { runBenchmark } from "../src/benchmark.ts";
+import { runBenchmark, usageFromEvents } from "../src/benchmark.ts";
 import type { BenchmarkProgress } from "../src/benchmark.ts";
 import { liveUsageFromEvents, readActiveBenchmarkUsage } from "../src/benchmark-telemetry.ts";
 import { RunStore, sha256 } from "../src/storage/runs.ts";
@@ -51,6 +51,39 @@ test("live usage separates known settled usage, unknown receipts, and pending ca
   assert.equal(liveUsageFromEvents([...events, { type: "run_end", calls: 3 }], "jsonl"), null);
   assert.equal(liveUsageFromEvents([...events, events[1]], "sqlite"), null);
   assert.equal(liveUsageFromEvents([], "sqlite"), null);
+});
+
+test("live and final accounting use the same receipts and distinguish unresolved dispatches", () => {
+  const events = [
+    { type: "run_start" },
+    { type: "inference_start", id: "worker", role: "worker" },
+    { type: "inference_end", id: "worker", usage },
+    { type: "inference_start", id: "decision", role: "decision:context_relevance" },
+    { type: "inference_end", id: "decision", usage: { ...usage, billedUsd: null, estimatedUsd: 0.2, totalTokens: 18 } },
+    { type: "inference_start", id: "pending", role: "worker" },
+  ];
+  const completed = [...events, { type: "inference_end", id: "pending", usage },
+    { type: "run_end", calls: 3, state: "completed" }];
+  const live = liveUsageFromEvents(completed, "jsonl");
+  assert.ok(live);
+  const final = usageFromEvents(completed);
+  assert.equal(final.calls, live.callsStarted);
+  assert.equal(final.billedSubtotalUsd, live.billedSubtotalUsd);
+  assert.equal(final.estimatedSubtotalUsd, live.estimatedSubtotalUsd);
+  assert.equal(final.decisionCalls, live.decisionCallsStarted);
+  assert.equal(final.decisionCostUsd, 0.2);
+  assert.equal(final.tokens.totalTokens, live.tokens.totalTokens.known);
+
+  const unresolved = [...events, { type: "run_end", calls: 3, state: "infra_error" }];
+  assert.equal(usageFromEvents(unresolved).unknownCostCalls, 1);
+  assert.equal(usageFromEvents(unresolved).totalCostUsd, null);
+  assert.equal(usageFromEvents(unresolved).tokens.totalTokens, null);
+  assert.equal(liveUsageFromEvents(unresolved, "jsonl")?.callsPending, 1);
+  assert.equal(usageFromEvents(events).calls, null);
+  assert.equal(liveUsageFromEvents(events, "sqlite")?.callsStarted, 3);
+  const malformed = [...events, events[1]];
+  assert.equal(liveUsageFromEvents(malformed, "sqlite"), null);
+  assert.equal(usageFromEvents(malformed).calls, null);
 });
 
 test("read-only telemetry reads active SQLite transactions and final JSONL export", async t => {

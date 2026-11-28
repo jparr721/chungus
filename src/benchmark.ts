@@ -5,6 +5,8 @@ import type { Mode } from "./config.ts";
 import { resolveRepository } from "./pi/workspace.ts";
 import type { RunOutcome } from "./run.ts";
 import { atomicWrite, sha256 } from "./storage/runs.ts";
+import { accountInferenceEvents, tokenMetrics } from "./usage.ts";
+import type { TokenMetric } from "./usage.ts";
 
 export interface BenchmarkTask {
   readonly id: string;
@@ -46,9 +48,6 @@ export interface FrozenCandidate {
 }
 
 type Grade = "pass" | "fail" | "ungraded";
-const tokenMetrics = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens", "totalTokens"] as const;
-type TokenMetric = typeof tokenMetrics[number];
-
 export interface Usage {
   readonly calls: number | null;
   readonly billedSubtotalUsd: number;
@@ -169,10 +168,6 @@ export async function loadBenchmarkManifest(path: string): Promise<BenchmarkMani
   return parseBenchmarkManifest(JSON.parse(await readFile(path, "utf8")) as unknown);
 }
 
-function metric(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
-}
-
 function sum(values: readonly (number | null)[]): number | null {
   return values.some((value) => value === null) ? null : values.reduce<number>((total, value) => total + (value ?? 0), 0);
 }
@@ -183,41 +178,23 @@ function unknownUsage(): Usage {
     tokens: { inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null, totalTokens: null } };
 }
 
-/** Count every dispatch; an absent receipt is not a zero-cost call. */
+/** Final totals require a valid terminal event and all corresponding receipts. */
 export function usageFromEvents(events: readonly unknown[]): Usage {
-  const starts = new Map<string, string | undefined>();
-  const receipts = new Map<string, Record<string, unknown> | undefined>();
-  let runEnd: number | null = null;
-  for (const value of events) {
-    if (!value || typeof value !== "object") return unknownUsage();
-    const event = value as Record<string, unknown>;
-    if (runEnd !== null && (event.type === "run_end" || event.type === "inference_start" || event.type === "inference_end")) return unknownUsage();
-    if (event.type === "run_end") runEnd = metric(event.calls);
-    if (event.type === "inference_start" && typeof event.id === "string" && !starts.has(event.id)) {
-      starts.set(event.id, typeof event.role === "string" ? event.role : undefined);
-    }
-    else if (event.type === "inference_end" && typeof event.id === "string" && starts.has(event.id) && !receipts.has(event.id)) {
-      receipts.set(event.id, event.usage && typeof event.usage === "object" ? event.usage as Record<string, unknown> : undefined);
-    } else if (event.type === "inference_start" || event.type === "inference_end") return unknownUsage();
-  }
-  const complete = runEnd !== null && Number.isInteger(runEnd) && runEnd === starts.size;
-  const usages = [...starts.keys()].map((id) => receipts.get(id));
-  const decisions = [...starts].filter(([, role]) => role?.startsWith("decision:")).map(([id]) => receipts.get(id));
-  const rolesKnown = complete && [...starts.values()].every((role) => role !== undefined);
-  const cost = (usage?: Record<string, unknown>) => metric(usage?.billedUsd) ?? metric(usage?.estimatedUsd);
-  const tokens = (usage: Record<string, unknown> | undefined, key: TokenMetric) => metric(usage?.[key]) ?? (key === "totalTokens"
-    ? sum(["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"].map((part) => metric(usage?.[part]))) : null);
-  let billedSubtotalUsd = 0, estimatedSubtotalUsd = 0, billedCalls = 0, estimatedCalls = 0;
-  for (const usage of usages) {
-    const billed = metric(usage?.billedUsd), estimated = metric(usage?.estimatedUsd);
-    if (billed !== null) { billedSubtotalUsd += billed; billedCalls++; }
-    else if (estimated !== null) { estimatedSubtotalUsd += estimated; estimatedCalls++; }
-  }
-  const unknownCostCalls = complete ? usages.length - billedCalls - estimatedCalls : null;
-  return { calls: complete ? usages.length : null, billedSubtotalUsd, estimatedSubtotalUsd, billedCalls, estimatedCalls, unknownCostCalls,
+  const usage = accountInferenceEvents(events);
+  if (!usage) return unknownUsage();
+  const { runEndValid, callsStarted, callsPending, billedSubtotalUsd, estimatedSubtotalUsd, billedCalls,
+    estimatedCalls, unknownCostReceipts, decisionCallsStarted, unknownRoleCalls, decisionCostUsd } = usage;
+  const unknownCostCalls = runEndValid ? callsPending + unknownCostReceipts : null;
+  const rolesKnown = runEndValid && unknownRoleCalls === 0;
+  return {
+    calls: runEndValid ? callsStarted : null,
+    billedSubtotalUsd, estimatedSubtotalUsd, billedCalls, estimatedCalls, unknownCostCalls,
     totalCostUsd: unknownCostCalls === 0 ? billedSubtotalUsd + estimatedSubtotalUsd : null,
-    decisionCalls: rolesKnown ? decisions.length : null, decisionCostUsd: rolesKnown ? sum(decisions.map(cost)) : null,
-    tokens: Object.fromEntries(tokenMetrics.map((key) => [key, complete ? sum(usages.map((usage) => tokens(usage, key))) : null])) as Record<TokenMetric, number | null> };
+    decisionCalls: rolesKnown ? decisionCallsStarted : null,
+    decisionCostUsd: rolesKnown ? decisionCostUsd : null,
+    tokens: Object.fromEntries(tokenMetrics.map(key => [key,
+      runEndValid && callsPending === 0 && usage.tokens[key].unknown === 0 ? usage.tokens[key].known : null])) as Record<TokenMetric, number | null>,
+  };
 }
 
 async function readUsage(directory: string): Promise<Usage> {

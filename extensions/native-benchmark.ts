@@ -11,7 +11,7 @@ import { runBenchmark } from "../src/benchmark.ts";
 import type { BenchmarkProgress } from "../src/benchmark.ts";
 import { sha256 } from "../src/storage/runs.ts";
 import type { PiSession } from "../src/pi/session.ts";
-import type { RunHandle } from "../src/run.ts";
+import { waitForRun } from "../src/run.ts";
 import { preflight } from "../research/round2/benchmark/run.ts";
 import type { IndependentGrader } from "../research/round2/benchmark/run.ts";
 
@@ -166,14 +166,6 @@ async function fingerprint(paths: PreparePaths) {
   for (const dir of ["dist/src", "dist/extensions", "dist/research/round2/benchmark"]) await walk(join(paths.root, dir));
   entries.push([relative(paths.root, paths.helper), sha256(await readFile(paths.helper))]);
   return sha256(JSON.stringify(entries));
-}
-
-async function waitForRun(handle: RunHandle, signal: AbortSignal) {
-  const cancel = () => handle.cancel();
-  signal.addEventListener("abort", cancel, { once: true });
-  if (signal.aborted) cancel();
-  try { return await handle.result; }
-  finally { signal.removeEventListener("abort", cancel); }
 }
 
 /** Only the fixed non-repository LiveCodeBench smoke cohort can be started here. */

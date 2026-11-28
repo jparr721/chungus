@@ -1,16 +1,12 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { accountInferenceEvents, asRecord, tokenMetrics } from "./usage.ts";
+import type { TokenMetric, UsageMetric } from "./usage.ts";
 
-export const liveTokenMetrics = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens", "totalTokens"] as const;
-export type LiveTokenMetric = typeof liveTokenMetrics[number];
-
-export interface LiveMetric {
-  /** Subtotal from known receipts only. Zero is not a claim about missing receipts. */
-  readonly known: number;
-  /** Number of ended calls for which the metric was unknown. Excludes pending calls. */
-  readonly unknown: number;
-}
+export const liveTokenMetrics = tokenMetrics;
+export type LiveTokenMetric = TokenMetric;
+export type LiveMetric = UsageMetric;
 
 export interface LiveRunUsage {
   readonly source: "sqlite" | "jsonl";
@@ -33,14 +29,6 @@ export interface LiveRunUsage {
   readonly elapsedMs: number | null;
 }
 
-function object(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
-}
-
-function metric(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
-}
-
 function roleText(value: unknown): string | undefined {
   // Status is plain text, never interpret an event field as terminal markup.
   return typeof value === "string" && value.length > 0 ? value.replace(/[\p{Cc}\p{Cf}]/gu, "").slice(0, 150) : undefined;
@@ -50,77 +38,25 @@ function stateText(value: unknown): string | undefined {
   return typeof value === "string" && ["running", "completed", "cancelled", "budget_exhausted", "infra_error", "unsupported"].includes(value) ? value : undefined;
 }
 
-function tokensFromReceipt(usage: Record<string, unknown> | undefined, key: LiveTokenMetric): number | null {
-  const value = metric(usage?.[key]);
-  if (value !== null || key !== "totalTokens") return value;
-  const parts = [usage?.inputTokens, usage?.outputTokens, usage?.cacheReadTokens, usage?.cacheWriteTokens].map(metric);
-  return parts.every(part => part !== null) ? parts.reduce<number>((total, part) => total + (part ?? 0), 0) : null;
-}
-
-/** Parse a single observed event snapshot without altering final usage accounting. */
+/** Render a shared accounting snapshot with advisory status metadata. */
 export function liveUsageFromEvents(events: readonly unknown[], source: LiveRunUsage["source"], statusValue?: unknown): LiveRunUsage | null {
-  if (!events.length) return null;
-  const starts = new Map<string, string | undefined>();
-  const ended = new Map<string, Record<string, unknown> | undefined>();
-  let runEnded = false;
-  let role: string | null = null;
-  let state: string | null = null;
-  let elapsedMs: number | null = null;
-  for (const value of events) {
-    const event = object(value);
-    if (!event || typeof event.type !== "string") return null;
-    const eventElapsed = metric(event.elapsedMs);
-    if (eventElapsed !== null) elapsedMs = Math.max(elapsedMs ?? 0, eventElapsed);
-    if (runEnded && ["run_start", "role", "inference_start", "inference_end", "run_end"].includes(event.type)) return null;
-    if (event.type === "run_start") state = "running";
-    if (event.type === "role") role = roleText(event.role) ?? role;
-    if (event.type === "inference_start") {
-      if (typeof event.id !== "string" || starts.has(event.id)) return null;
-      const startRole = roleText(event.role);
-      starts.set(event.id, startRole);
-      role = startRole ?? role;
-    }
-    if (event.type === "inference_end") {
-      if (typeof event.id !== "string" || !starts.has(event.id) || ended.has(event.id)) return null;
-      ended.set(event.id, object(event.usage));
-    }
-    if (event.type === "run_end") {
-      // A mismatch means the snapshot cannot account for the run. Do not fabricate totals.
-      if (!Number.isSafeInteger(event.calls) || event.calls !== starts.size) return null;
-      runEnded = true;
-      state = stateText(event.state) ?? null;
-    }
-  }
+  const usage = accountInferenceEvents(events);
+  if (!usage || (usage.runEnded && !usage.runEndValid)) return null;
+  const { runEndValid: _valid, decisionCostUsd: _decisionCost, role: observedRole, state: observedState,
+    elapsedMs: observedElapsed, ...totals } = usage;
+  let role = roleText(observedRole) ?? null;
+  let state = stateText(observedState) ?? null;
+  let elapsedMs = observedElapsed;
 
-  const tokens = Object.fromEntries(liveTokenMetrics.map(key => [key, { known: 0, unknown: 0 }])) as Record<LiveTokenMetric, { known: number; unknown: number }>;
-  let billedSubtotalUsd = 0, estimatedSubtotalUsd = 0, billedCalls = 0, estimatedCalls = 0, unknownCostReceipts = 0;
-  for (const usage of ended.values()) {
-    const billed = metric(usage?.billedUsd), estimated = metric(usage?.estimatedUsd);
-    if (billed !== null) { billedCalls++; billedSubtotalUsd += billed; }
-    else if (estimated !== null) { estimatedCalls++; estimatedSubtotalUsd += estimated; }
-    else unknownCostReceipts++;
-    for (const key of liveTokenMetrics) {
-      const value = tokensFromReceipt(usage, key);
-      if (value === null) tokens[key].unknown++;
-      else tokens[key].known += value;
-    }
-  }
-
-  // status.json is an atomically replaced, advisory snapshot. Calls and usage
-  // come exclusively from the observed event transactions, not from status.
-  const status = object(statusValue);
-  if (!runEnded) {
+  // This status is advisory. Dispatches and receipts come only from the events.
+  const status = asRecord(statusValue);
+  if (!totals.runEnded) {
     state = stateText(status?.state) ?? state;
     role = roleText(status?.role) ?? role;
     const startedAt = typeof status?.startedAt === "string" ? Date.parse(status.startedAt) : NaN;
     if (Number.isFinite(startedAt)) elapsedMs = Math.max(elapsedMs ?? 0, Date.now() - startedAt);
   }
-  const roles = [...starts.values()];
-  return { source, callsStarted: starts.size, callsSettled: ended.size, callsPending: starts.size - ended.size,
-    tokens, billedSubtotalUsd, estimatedSubtotalUsd, billedCalls, estimatedCalls, unknownCostReceipts,
-    decisionCallsStarted: roles.filter(value => value?.startsWith("decision:")).length,
-    unknownRoleCalls: roles.filter(value => value === undefined).length,
-    role, state, runEnded, elapsedMs };
+  return { source, ...totals, role, state, elapsedMs };
 }
 
 /** Read committed local events while a native run is active, then its exported JSONL.
