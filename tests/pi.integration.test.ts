@@ -15,7 +15,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   for (const dependency of ["@earendil-works/pi-ai", "@earendil-works/pi-agent-core", "@earendil-works/pi-coding-agent"]) {
     try { import.meta.resolve(dependency); }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ERR_MODULE_NOT_FOUND") throw error;
+      if ((error as NodeJS.ErrnoException).code !== "ERR_MODULE_NOT_FOUND" || process.env.CI) throw error;
       t.skip(`Pinned Pi packages are not installed (${dependency})`);
       return;
     }
