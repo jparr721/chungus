@@ -131,6 +131,8 @@ class ChungusPi(Pi):
             env[self.decision_key_env] = key
         await self.exec_as_agent(environment, command=". ~/.nvm/nvm.sh; " + shlex.join(args), cwd=repo, env=env)
         patch = shlex.quote(f"{log_dir}/chungus-candidate.patch")
+        # Working tree only, as standalone Pi's edits are: the verifier's `git ls-files --error-unmatch`
+        # reads the index to decide whether a file at a new test path is deleted before the test patch.
         await self.exec_as_agent(environment, cwd=repo, command=(
             f"test \"$(git rev-parse --verify HEAD)\" = {self.base_commit} && "
             f"if test -s {patch}; then git apply --check -- {patch} && git apply -- {patch}; fi"

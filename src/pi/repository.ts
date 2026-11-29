@@ -90,10 +90,9 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
 async function runRepository(mode: RepositoryMode, context: RunContext, source: RepositorySource, config: Config,
   policy: RepoPolicy, task: string, checker: RepositoryChecker | undefined, pi: PiSession, runRole: RunRole, rank?: DecisionRanker,
   harbor?: boolean) {
-  const workspace = harbor
-    ? await openHarborWorkspace(source, join(context.store.attempt, "workspace"), policy)
-    : await openRepository(source, join(context.store.attempt, "workspace"), policy);
-  if (source.prepared?.length) context.store.event("harbor_checkout_prepared", { paths: source.prepared });
+  const harborWorkspace = harbor ? await openHarborWorkspace(source, join(context.store.attempt, "workspace"), policy) : undefined;
+  const workspace = harborWorkspace ?? await openRepository(source, join(context.store.attempt, "workspace"), policy);
+  if (harborWorkspace?.prepared.paths.length) context.store.event("harbor_checkout_prepared", { ...harborWorkspace.prepared });
   const rollbackEnabled = (mode === "pi-task-driven" || mode === "pi-single-budgeted") && config.research?.rollback !== false;
   const research = mode === "pi-task-driven" ? config.research : undefined;
   const contextPolicy = research?.context;

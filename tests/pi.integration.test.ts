@@ -192,7 +192,10 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal(await readFile(original, "utf8"), "before\n");
   const harborEvents = (await readFile(join(harborResult.directory, "events.jsonl"), "utf8")).trim().split("\n")
     .map((line) => JSON.parse(line) as Record<string, unknown>);
-  assert.deepEqual(harborEvents.filter(({ type }) => type === "harbor_checkout_prepared").map(({ paths }) => paths), [["src/setup.txt"]]);
+  const prepared = harborEvents.filter(({ type }) => type === "harbor_checkout_prepared");
+  const setup = { mode: "100644", oid: git("hash-object", "--", "src/setup.txt").trim() };
+  assert.deepEqual(prepared.map(({ paths, entries }) => ({ paths, entries })), [{ paths: ["src/setup.txt"], entries: { "src/setup.txt": setup } }]);
+  assert.equal(git("ls-tree", String(prepared[0]!.startTree), "--", "src/setup.txt"), `100644 blob ${setup.oid}\tsrc/setup.txt\n`);
   git("checkout", "--", "src/setup.txt");
 
   // Invalid model metadata is a measured failed attempt, not an evaluator outage.
