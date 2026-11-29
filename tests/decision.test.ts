@@ -7,7 +7,7 @@ import type { TestContext } from "node:test";
 import type { AssistantMessage, ClassifierContext, ClassifierResult, Context, ModelsClassifierOptions, ModelsSimpleStreamOptions, Usage } from "@earendil-works/pi-ai";
 import type { DecisionPolicy } from "../src/config.ts";
 import { parseConfig } from "../src/config.ts";
-import { createDecisionRanker, describePiReply, describeUsage } from "../src/decision.ts";
+import { chooseEffort, createDecisionRanker, describePiReply, describeUsage, prefers } from "../src/decision.ts";
 import { contextArtifact, lexicalScores, selectContext } from "../src/context.ts";
 import type { PiSession } from "../src/pi/session.ts";
 import type { RunContext } from "../src/run.ts";
@@ -331,4 +331,27 @@ test("a transient decision failure is retried like standalone Pi, and a persiste
   });
   assert.equal(stopped.result.state, "infra_error");
   assert.equal(persistent, 4, "one request and three retries");
+});
+
+test("a decision prefers one option only at or above the threshold and strictly above the other", () => {
+  assert.equal(prefers({ stop: 0.7, continue: 0.2 }, "stop", "continue", 0.6), true);
+  assert.equal(prefers({ stop: 0.6, continue: 0.2 }, "stop", "continue", 0.6), true, "the threshold itself is enough");
+  assert.equal(prefers({ stop: 0.5, continue: 0.2 }, "stop", "continue", 0.6), false);
+  assert.equal(prefers({ stop: 0.7, continue: 0.7 }, "stop", "continue", 0.6), false, "a tie is not a preference");
+  assert.equal(prefers({ continue: 0.2 }, "stop", "continue", 0.6), false, "a missing score is never preferred");
+  assert.equal(prefers({ stop: 0.7 }, "stop", "continue", 0.6), true, "a missing alternative never wins");
+});
+
+test("adaptive effort picks a level only when the decision model is clearly confident", async () => {
+  const levels = ["low", "medium", "high"] as const;
+  const asked: unknown[] = [];
+  const ranker = (scores: Record<string, number>) => (async (purpose: string, query: string, candidates: readonly { id: string; text: string }[]) => {
+    asked.push({ purpose, query, candidates }); return scores; }) as never;
+  assert.equal(await chooseEffort(ranker({ low: 0.1, medium: 0.8, high: 0.3 }), levels, "task", 0.6, signal), "medium");
+  assert.deepEqual(asked[0], { purpose: "reasoning_effort", query: "task", candidates: levels.map(id => ({ id, text: `${id} reasoning effort` })) });
+  assert.equal(await chooseEffort(ranker({ low: 0.1, medium: 0.5, high: 0.3 }), levels, "task", 0.6, signal), undefined, "below the threshold");
+  assert.equal(await chooseEffort(ranker({ low: 0.8, medium: 0.8, high: 0.3 }), levels, "task", 0.6, signal), undefined, "a tie at the top");
+  assert.equal(await chooseEffort(ranker({ low: 0, medium: 0, high: 0 }), levels, "task", 0, signal), undefined, "a zero score is never confident");
+  assert.equal(await chooseEffort(ranker({ high: 0.9 }), ["high"], "task", 0.6, signal), "high", "a single eligible level");
+  assert.equal(await chooseEffort(ranker({}), levels, "task", 0.6, signal), undefined, "no scores");
 });

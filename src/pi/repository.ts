@@ -7,7 +7,7 @@ import { DESIGN_ROUNDS } from "../config.ts";
 import type { Config, Mode, RepoPolicy } from "../config.ts";
 import { activeContextQuery, compactObservations, contextArtifact, retrieveContext } from "../context.ts";
 import type { ContextArtifact } from "../context.ts";
-import { createDecisionRanker } from "../decision.ts";
+import { chooseEffort, createDecisionRanker, prefers } from "../decision.ts";
 import type { DecisionRanker } from "../decision.ts";
 import { BudgetExhausted, isBudgetStop, startRun, UnsupportedRun } from "../run.ts";
 import type { RunContext } from "../run.ts";
@@ -242,15 +242,10 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
       if (research?.scheduler.effort === "decision" && rank && role !== "standard") {
         const selected = sessionForRole(pi, config.models, role);
         const eligible = research.scheduler.effortLevels.filter((level) => getSupportedThinkingLevels(selected.model).includes(level));
-        if (!eligible.length) throw new Error(`No configured effort level is supported by role ${role}`);
-        const scores = await rank("reasoning_effort", `${task}\nRole: ${role}\n${prompt}`,
-          eligible.map((level) => ({ id: level, text: `${level} reasoning effort` })), signal);
-        const ordered = [...eligible].sort((a, b) => (scores[b] ?? -1) - (scores[a] ?? -1));
-        const best = ordered[0]!;
-        const confident = (scores[best] ?? -1) > 0 && (scores[best] ?? -1) >= research.decision.threshold &&
-          (ordered.length === 1 || (scores[best] ?? -1) > (scores[ordered[1]!] ?? -1));
-        thinkingLevel = confident ? best : undefined;
-        context.store.event("reasoning_effort", { role, thinkingLevel: thinkingLevel ?? selected.thinkingLevel, fallback: !confident });
+        // A configuration whose effort levels the model cannot use is unsupported, as in the raw runner.
+        if (!eligible.length) throw new UnsupportedRun(`No configured effort level is supported by role ${role}`);
+        thinkingLevel = await chooseEffort(rank, eligible, `${task}\nRole: ${role}\n${prompt}`, research.decision.threshold, signal);
+        context.store.event("reasoning_effort", { role, thinkingLevel: thinkingLevel ?? selected.thinkingLevel, fallback: thinkingLevel === undefined });
       }
       const projectContext: RoleSessionInput["projectContext"] | undefined = useContext && contextPolicy ? async (request, requestSignal) => {
         for (const message of request.messages) if (message.role === "toolResult") {
@@ -356,7 +351,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
           { id: "standard", text: "A simple, localized coding task suitable for one agent" },
           { id: "task-driven", text: "A complex multi-step task requiring decomposition and coordinated workers" },
         ], context.signal);
-        if ((scores.standard ?? -1) >= research.decision.threshold && (scores.standard ?? -1) > (scores["task-driven"] ?? -1)) {
+        if (prefers(scores, "standard", "task-driven", research.decision.threshold)) {
           context.store.event("entry_route", { strategy: "pi-standard" });
           await call("standard", task, true);
           await checkCandidate("standard");

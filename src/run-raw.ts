@@ -4,6 +4,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { DESIGN_ROUNDS, record } from "./config.ts";
 import type { Config, ResearchPolicy } from "./config.ts";
 import type { ContextArtifact, ContextProjection } from "./context.ts";
+import { chooseEffort, prefers } from "./decision.ts";
 import type { DecisionRanker } from "./decision.ts";
 import { parseTaskPlan, runTaskDriven } from "./pi/task-driven.ts";
 import { extractSubmission, sampleFeedback, trimPython } from "./reference/parse.ts";
@@ -190,8 +191,7 @@ export async function runRawResearch(input: RawResearchInput, ports: RawResearch
   if (mode === "task-driven-raw" && research?.scheduler.entryRouting && ports.rank) {
     const scores = await ports.rank("entry_route", problem, [{ id: "single-budgeted", text: "A straightforward programming problem for one solver" },
       { id: "task-driven-raw", text: "A complex task benefiting from decomposition and coordinated solver roles" }], signal);
-    if ((scores["single-budgeted"] ?? -1) >= research.decision.threshold &&
-        (scores["single-budgeted"] ?? -1) > (scores["task-driven-raw"] ?? -1)) strategy = "single-budgeted";
+    if (prefers(scores, "single-budgeted", "task-driven-raw", research.decision.threshold)) strategy = "single-budgeted";
   }
 
   let termination: string;
@@ -320,12 +320,8 @@ export async function startRawResearch(mode: RawResearchMode, config: Config, op
           const selected = sessionForRole(pi, config.models, request.role);
           const eligible = research.scheduler.effortLevels.filter((level) => getSupportedThinkingLevels(selected.model).includes(level));
           if (!eligible.length) throw new UnsupportedRun(`No configured effort level is supported by role ${request.role}`);
-          const scores = await rank("reasoning_effort", `${problem}\n${request.role}\n${request.messages.map(({ content }) => content).join("\n")}`,
-            eligible.map((level) => ({ id: level, text: `${level} reasoning effort` })), signal);
-          const ranked = [...eligible].sort((a, b) => (scores[b] ?? -1) - (scores[a] ?? -1));
-          const best = ranked[0]!;
-          const score = scores[best] ?? -1;
-          if (score > 0 && score >= research.decision.threshold && (ranked.length < 2 || score > (scores[ranked[1]!] ?? -1))) thinkingLevel = best;
+          thinkingLevel = await chooseEffort(rank, eligible, `${problem}\n${request.role}\n${request.messages.map(({ content }) => content).join("\n")}`,
+            research.decision.threshold, signal);
           context.store.event("reasoning_effort", { role: request.role, thinkingLevel: thinkingLevel ?? selected.thinkingLevel });
         }
         return generateReferenceReply(pi, config, context, request, signal, thinkingLevel);

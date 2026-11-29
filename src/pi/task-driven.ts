@@ -3,6 +3,7 @@ import { ModelProtocolError, modelReplyRecord } from "../model-protocol.ts";
 import type { ResearchPolicy } from "../config.ts";
 import { contextArtifact, selectContext } from "../context.ts";
 import type { ContextArtifact, ContextProjection } from "../context.ts";
+import { prefers } from "../decision.ts";
 import type { DecisionRanker } from "../decision.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
 
@@ -180,7 +181,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     if (scheduler.earlyStop && ports.rank && valid()) {
       const scores = await ports.rank("continue", `${task}\n${JSON.stringify({ tasks: state.tasks, candidate: candidate.digest, checks: candidate.checks })}`,
         [{ id: "continue", text: "Continue with pending tasks" }, { id: "stop", text: "Stop at this public-valid checkpoint despite unfinished tasks" }], signal);
-      if ((scores.stop ?? -1) >= (research?.decision.threshold ?? 0.5) && (scores.stop ?? -1) > (scores.continue ?? -1)) return finish("early_stop");
+      if (prefers(scores, "stop", "continue", research?.decision.threshold ?? 0.5)) return finish("early_stop");
     }
     const item = await choose(eligible);
     if (!item) break;

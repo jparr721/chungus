@@ -86,6 +86,23 @@ function catalogHasPrice(cost?: ModelCost): boolean {
 }
 
 /** Unknown usage is explicit; zero catalog prices without a billing report are not assumed free. */
+/** Whether the decision model clearly prefers `a` over `b`: at or above the threshold and strictly higher. */
+export function prefers(scores: DecisionScores, a: string, b: string, threshold: number): boolean {
+  const score = scores[a] ?? -1;
+  return score >= threshold && score > (scores[b] ?? -1);
+}
+
+/** The reasoning effort the decision model picks among `eligible`, or undefined unless it is clearly
+ * confident: the best score must be positive, at least the threshold and strictly above the runner-up. */
+export async function chooseEffort<Level extends string>(rank: DecisionRanker, eligible: readonly Level[], query: string,
+  threshold: number, signal: AbortSignal): Promise<Level | undefined> {
+  const scores = await rank("reasoning_effort", query, eligible.map((level) => ({ id: level, text: `${level} reasoning effort` })), signal);
+  const ordered = [...eligible].sort((a, b) => (scores[b] ?? -1) - (scores[a] ?? -1));
+  const best = ordered[0]!;
+  const score = scores[best] ?? -1;
+  return score > 0 && score >= threshold && (ordered.length < 2 || score > (scores[ordered[1]!] ?? -1)) ? best : undefined;
+}
+
 export function describeUsage(usage?: Usage, catalogPriceKnown = true) {
   const hasUsage = [usage?.totalTokens, usage?.input, usage?.output, usage?.cacheRead, usage?.cacheWrite, usage?.reasoning]
     .some((value) => typeof value === "number" && Number.isFinite(value) && value > 0);
