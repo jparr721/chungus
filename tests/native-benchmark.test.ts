@@ -306,7 +306,7 @@ test("the full benchmark command runs with the chosen defaults, flags override t
   const plain = await launch("benchmark swe-rebench full");
   assert.equal(plain.started.length, 1);
   assert.deepEqual([plain.started[0]!.attempts, plain.started[0]!.parallel, plain.started[0]!.apiKey, plain.started[0]!.decisionKey],
-    [3, 4, "saved-login-key", "saved-typesafe-key"]);
+    [3, 12, "saved-login-key", "saved-typesafe-key"]);
   assert.match(String(plain.started[0]!.version), /^chungus-/);
   const custom = await launch("benchmark swe-rebench full --attempts 1 --parallel 8 --version baseline");
   assert.deepEqual([custom.started[0]!.attempts, custom.started[0]!.parallel, custom.started[0]!.version], [1, 8, "baseline"]);

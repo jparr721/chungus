@@ -365,7 +365,7 @@ export function startNativeHarborDiagnostic(options: {
 }
 
 /** The full benchmark's chosen defaults; `--attempts` and `--parallel` override them. */
-export const HARBOR_BENCHMARK = Object.freeze({ attempts: 3, parallel: 4 });
+export const HARBOR_BENCHMARK = Object.freeze({ attempts: 3, parallel: 12 });
 
 export interface HarborBenchmarkPlan { readonly tasks: number; readonly conditions: number; readonly attempts: number; readonly trials: number }
 export interface HarborBenchmarkResume { readonly version: string; readonly parallel: number; readonly remaining: number }

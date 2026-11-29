@@ -25,7 +25,7 @@ thinking, after logging in to OpenAI (`/login`) and TypeSafe (`/login typesafe`)
 
 It runs standalone Pi and every Chungus configuration, including the seven
 that use the TypeSafe Jev decision model, on each of the 24 reviewed tasks:
-3 attempts, 4 trials at a time. `--attempts N`, `--parallel N` and
+3 attempts, 12 trials at a time. `--attempts N`, `--parallel N` and
 `--version LABEL` override those defaults.
 Preparation makes no model calls; it then asks for confirmation with the exact
 trial count (tasks × configurations × attempts). The official no-model controls
