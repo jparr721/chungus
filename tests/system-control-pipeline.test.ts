@@ -64,3 +64,38 @@ test("the repository validates the whole base map before any inference", async t
   assert.equal(result.state, "completed", JSON.stringify(result.summary));
   assert.doesNotMatch(await readFile(join(result.directory, "events.jsonl"), "utf8"), /system_control_localized/);
 });
+
+test("task-driven localizes the first role and each worker before they see their prompts", async t => {
+  const { repo, output, map, faux, pi, provider } = await fixture(t);
+  const config = parseConfig({ output, repo: { allowedPaths: ["*"] }, research: {
+    systemControl: { map, localize: true },
+    decision: { mode: "chat-json", model: { provider, id: "model" } },
+  } });
+  const queries: string[] = [];
+  const prompts: string[] = [];
+  const rank = (winner: string): import("@earendil-works/pi-ai").FauxResponseFactory => context => {
+    const request = context.messages.find(message => message.role === "user");
+    const content = request?.content;
+    const input = JSON.parse(typeof content === "string" ? content : content?.flatMap(part => part.type === "text" ? [part.text] : []).join("") ?? "");
+    assert.equal(input.purpose, "file_relevance");
+    queries.push(input.query);
+    return fauxAssistantMessage(JSON.stringify(input.candidates.map(({ id }: { id: string }) => ({ id, score: id === winner ? 0.9 : 0.1 }))));
+  };
+  const role = (reply: unknown): import("@earendil-works/pi-ai").FauxResponseFactory => context => {
+    prompts.push(JSON.stringify(context.messages));
+    return fauxAssistantMessage(JSON.stringify(reply));
+  };
+  faux.setResponses([
+    rank("f0"), role({ plan: "Focus", tasks: [{ id: "b", description: "work on b", dependsOn: [] }] }),
+    rank("f1"), role({ status: "done", notes: "", summary: "finished" }),
+  ]);
+  const result = await (await startRepository("pi-task-driven", config, { repo, task: "top-level task", pi })).result;
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  assert.deepEqual(queries, ["top-level task", "work on b"]);
+  assert.match(prompts[0]!, /Files likely relevant to this task.*Purpose for a.ts/);
+  assert.doesNotMatch(prompts[0]!, /Purpose for b.ts/);
+  assert.match(prompts[1]!, /Files likely relevant to this task.*Purpose for b.ts/);
+  const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(events.filter(event => event.type === "system_control_localized").map(({ role, selected, requests }) => [role, selected, requests]),
+    [["planner", ["a.ts"], 1], ["worker:1", ["b.ts"], 1]]);
+});

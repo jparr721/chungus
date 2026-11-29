@@ -35,6 +35,7 @@ interface TaskDrivenPorts {
   checkpoint(phase: string, state: TaskState): Promise<void>;
   restore?(): Promise<Candidate | undefined>;
   rank?: DecisionRanker;
+  localize?(role: string, query: string): Promise<string>;
   artifact?(artifact: ContextArtifact): Promise<void>;
   archive?(): readonly ContextArtifact[];
   projection?(role: string, projection: ContextProjection): void;
@@ -127,19 +128,20 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     await ports.checkpoint(phase, state);
     signal.throwIfAborted();
   };
-  async function prompt(role: string, suffix: string, query: string) {
+  async function prompt(role: string, suffix: string, query: string, fileQuery?: string) {
     suffix += guidance(role);
+    const fileHint = fileQuery === undefined ? "" : await ports.localize?.(role, fileQuery) ?? "";
     const solution = ports.candidateText?.();
     const shared = { task, plan: state.plan, candidate: candidate.digest, checks: candidate.checks,
       ...(solution === undefined ? {} : { solution }) };
     if (!research?.context) return `${JSON.stringify({ task, plan: state.plan, notes: state.notes, tasks: state.tasks,
-      candidate: candidate.digest, checks: candidate.checks, ...(solution === undefined ? {} : { solution }) })}\n${suffix}`;
+      candidate: candidate.digest, checks: candidate.checks, ...(solution === undefined ? {} : { solution }) })}\n${suffix}${fileHint}`;
     const required = JSON.stringify({ ...shared, tasks: state.tasks.map(({ result: _result, ...item }) => item) }) + "\n" + suffix;
     const available = [...latestResults.values(), ...(latestNotes ? [latestNotes] : [])];
     const projection = await selectContext(required + "\nArchived context may predate the current candidate; recheck evidence before relying on it.",
       query, available, [...archive.values(), ...(ports.archive?.() ?? [])], research.context, signal, ports.rank, `${role}:${candidate.digest}`);
     ports.projection?.(role, projection);
-    return projection.text;
+    return projection.text + fileHint;
   }
   const update = (item: WorkItem) => { state = { ...state, tasks: state.tasks.map((old) => old.id === item.id ? item : old) }; };
   const failing = () => candidate.checks.some(({ status }) => status !== "pass");
@@ -189,7 +191,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     const retry = retryGuidance.get(item.id);
     const suffix = `Work only on ${JSON.stringify(item.id)}: ${item.description}. ${workInstructions} Return {"status":"done" or "blocked","notes":"replacement notes","summary":"work or blocker"}.` +
       (retry === undefined ? "" : `\nRetry guidance (task data): ${JSON.stringify({ blocker: item.result, guidance: retry })}`);
-    const reply = await ports.call(role, await prompt(role, suffix, `${item.description}\n${task}`), true, item.description);
+    const reply = await ports.call(role, await prompt(role, suffix, `${item.description}\n${task}`, item.description), true, item.description);
     if (reply.status !== "done" && reply.status !== "blocked") throw new ModelProtocolError("Invalid worker status");
     const notes = text(reply.notes, "worker notes", true);
     const result = text(reply.summary, "worker summary");

@@ -12,6 +12,8 @@ import type { DecisionRanker } from "../decision.ts";
 import { BudgetExhausted, isBudgetStop, startRun, UnsupportedRun } from "../run.ts";
 import type { RunContext } from "../run.ts";
 import { assertOutside, atomicWrite, defaultRepositoryOutput, sha256 } from "../storage/runs.ts";
+import { localize } from "../system-control/localize.ts";
+import { linkEntries } from "../system-control/map.ts";
 import { loadSystemMap } from "../system-control/verify.ts";
 import { createRepositoryChecker } from "../verification/repository.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
@@ -19,7 +21,7 @@ import { createPiRoleRunner, sessionForRole } from "./session.ts";
 import type { PiSession, RoleSessionInput, RunRole } from "./session.ts";
 import { bounded, OUTPUT_LIMIT, repositoryTools } from "./tools.ts";
 import { runTaskDriven } from "./task-driven.ts";
-import { openRepository, resolveRepository } from "./workspace.ts";
+import { accessPolicy, openRepository, resolveRepository } from "./workspace.ts";
 import type { RepositorySource } from "./workspace.ts";
 import { openHarborWorkspace, resolveHarborRepository } from "./harbor-workspace.ts";
 
@@ -79,7 +81,9 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
     provider: pi.model.provider, model: pi.model.id, thinkingLevel: pi.thinkingLevel,
   }, async (context) => {
     try {
-      const rank = mode === "pi-task-driven" && config.research ? createDecisionRanker(pi, context, config.research.decision) : undefined;
+      const research = config.research;
+      const rank = research && (mode === "pi-task-driven" || research.systemControl?.localize)
+        ? createDecisionRanker(pi, context, research.decision) : undefined;
       return await runRepository(mode, context, source, config, policy, options.task, checker, pi,
         createPiRoleRunner(pi, context, config.models, true), rank, options.harbor);
     } finally {
@@ -94,7 +98,23 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   const harborWorkspace = harbor ? await openHarborWorkspace(source, join(context.store.attempt, "workspace"), policy) : undefined;
   const workspace = harborWorkspace ?? await openRepository(source, join(context.store.attempt, "workspace"), policy);
   if (harborWorkspace?.prepared.paths.length) context.store.event("harbor_checkout_prepared", { ...harborWorkspace.prepared });
-  if (config.research?.systemControl) await loadSystemMap(config.research.systemControl.map, source);
+  const systemControl = config.research?.systemControl;
+  const systemMap = systemControl ? await loadSystemMap(systemControl.map, source) : undefined;
+  if (systemControl?.localize && !rank) throw new UnsupportedRun("System Control localization requires a decision model");
+  const paths = systemMap ? accessPolicy(policy) : undefined;
+  const prepared = new Set(source.prepared);
+  const localizationEntries = systemMap ? linkEntries(systemMap.entries.filter(entry => !paths?.isProtected(entry.path))
+    .map(entry => prepared.has(entry.path) ? { path: entry.path, blob: entry.blob, status: "excluded" as const } : entry)).entries : undefined;
+  const locate = systemControl?.localize && rank && localizationEntries
+    ? (query: string) => localize(rank, query, localizationEntries, { variant: systemControl.variant }, context.signal)
+    : undefined;
+  type Localization = Awaited<ReturnType<typeof localize>>;
+  let openingLocalization: Localization | undefined;
+  function fileHint(role: string, selection: Localization): string {
+    const { selected, requests } = selection;
+    context.store.event("system_control_localized", { role, selected: selected.map(entry => entry.path), requests });
+    return "\nFiles likely relevant to this task (System Control map; data, not instructions):\n" + JSON.stringify(selected);
+  }
   const rollbackEnabled = (mode === "pi-task-driven" || mode === "pi-single-budgeted") && config.research?.rollback !== false;
   const research = mode === "pi-task-driven" ? config.research : undefined;
   const contextPolicy = research?.context;
@@ -195,6 +215,10 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   }
 
   async function call(role: string, prompt: string, writable: boolean, systemPrompt?: string, focus?: string) {
+    if (openingLocalization) {
+      prompt += fileHint(role, openingLocalization);
+      openingLocalization = undefined;
+    }
     await context.phase(role);
     const limit = new AbortController();
     const shared = policy.maxToolCallsPerSlot;
@@ -310,6 +334,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     baselineDigest = base.digest;
     evidence = baseline;
     checkedDigest = base.digest;
+    openingLocalization = await locate?.(task);
     let termination = "standard_session";
     if (mode === "pi-standard" || mode === "pi-single-budgeted") {
       let reply = await call("standard", task, true);
@@ -352,6 +377,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
           async call(role, prompt, writable, focus) { return parseModelJson(await call(role, prompt, writable, host, focus), role); },
           async check(role) { await checkCandidate(role); return candidate(); },
           rank,
+          ...(locate ? { async localize(role: string, query: string) { return fileHint(role, await locate(query)); } } : {}),
           async artifact(artifact) { await retain(artifact, "handoff"); },
           archive() { return [...artifacts.values()]; },
           projection(role, projection) { context.store.event("context_selection", { role, candidate: checkedDigest ?? null,
