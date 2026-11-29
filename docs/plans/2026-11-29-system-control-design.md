@@ -1,6 +1,6 @@
 # System Control: a repository map for Jev
 
-Status: design agreed in discussion, 29 November 2026. Not implemented.
+Status: implementation and offline verification on `TJ/system-control`. The paid evaluations and benchmark are pending.
 
 ## Goal
 

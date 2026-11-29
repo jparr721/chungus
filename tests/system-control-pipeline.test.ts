@@ -146,3 +146,18 @@ test("maintenance describes only changed files and supplies the updated map to t
   const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line));
   assert.equal(events.filter(event => event.type === "inference_start" && event.role === "system-control:maintain").length, 1);
 });
+
+test("a malformed maintenance reply is an infrastructure failure, not a graded solver result", async t => {
+  const { repo, output, map, faux, pi, provider } = await fixture(t);
+  const config = parseConfig({ output, repo: { allowedPaths: ["*"] }, research: {
+    systemControl: { map, localize: false, maintain: { provider, id: "model" } },
+  } });
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("repo_write", { path: "a.ts", text: "export const a = 42;\n" }, { id: "edit" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("Done."),
+    fauxAssistantMessage("malformed maintainer reply"),
+  ]);
+  const result = await (await startRepository("pi-standard", config, { repo, task: "edit a", pi })).result;
+  assert.equal(result.state, "infra_error", JSON.stringify(result.summary));
+  assert.match(JSON.stringify(result.summary), /system-control:maintain/);
+});

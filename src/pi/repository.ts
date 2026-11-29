@@ -199,7 +199,10 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     const paths = [...new Set([...(committed?.files ?? []), ...changed])].sort();
     const revisions = await Promise.all(paths.map(async path => changed.has(path)
       ? { path, content: await workspace.readBlob(path) } : { path, known: initialEntries.get(path) }));
-    const updated = await maintainMap(maintainer, context, systemMap, revisions, join(mapDirectory, "batches"));
+    const updated = await maintainMap(maintainer, context, systemMap, revisions, join(mapDirectory, "batches")).catch(error => {
+      if (error instanceof ModelProtocolError) throw new Error(`system-control:maintain failed: ${error.message}`, { cause: error });
+      throw error;
+    });
     context.signal.throwIfAborted();
     await saveMap(candidate.digest, updated);
     systemMap = updated;

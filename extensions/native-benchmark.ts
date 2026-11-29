@@ -12,6 +12,7 @@ import { runBenchmark } from "../src/benchmark.ts";
 import type { BenchmarkProgress } from "../src/benchmark.ts";
 import type { ModelSpec } from "../src/config.ts";
 import { atomicWrite, sha256 } from "../src/storage/runs.ts";
+import { builderKey } from "../src/system-control/paths.ts";
 import type { PiSession } from "../src/pi/session.ts";
 import { waitForRun } from "../src/run.ts";
 import { preflight } from "../research/round2/benchmark/run.ts";
@@ -378,8 +379,8 @@ export interface HarborSystemControlOptions {
 function harborMapArgs(control: HarborSystemControlOptions | undefined): string[] {
   if (!control) return [];
   const { builder, variant, maintain, mapsDirectory } = control;
-  if (!/^(?:none|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/.test(builder) ||
-      (variant !== undefined && variant !== "plain" && variant !== "criticality") ||
+  builderKey(builder);
+  if ((variant !== undefined && variant !== "plain" && variant !== "criticality") ||
       (maintain !== undefined && (maintain.provider !== "openai" || !/^[A-Za-z0-9_.-]+$/.test(maintain.id))))
     throw new Error("Invalid Harbor System Control builder, variant or OpenAI maintainer");
   return ["--map-builder", builder, ...(variant === undefined ? [] : ["--map-variant", variant]),

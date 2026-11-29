@@ -9,6 +9,7 @@ import { startMapCommand } from "../extensions/system-control.ts";
 import { git } from "../src/pi/workspace.ts";
 import { sha256 } from "../src/storage/runs.ts";
 import { parseMap } from "../src/system-control/map.ts";
+import { mapPath, modelParts } from "../src/system-control/paths.ts";
 
 test("the map command can build a no-model map without any service or approval", async t => {
   const root = await mkdtemp(join(tmpdir(), "chungus-map-command-"));
@@ -90,4 +91,12 @@ test("Pi forwards explicit map settings for the paired benchmark configuration",
   await handlers.get("chungus")!("benchmark swe-rebench full --map-builder openai/sol --map-variant criticality --map-maintainer openai/luna --map-maintainer-thinking low --maps-dir maps", ctx);
   assert.deepEqual(settings, { builder: "openai/sol", variant: "criticality", maintain: { provider: "openai", id: "luna", thinkingLevel: "low" },
     mapsDirectory: "/fixture/maps" });
+});
+
+
+test("Pi catalog IDs may contain a namespaced model ID", () => {
+  assert.deepEqual(modelParts("openrouter/anthropic/claude-sonnet-5"), ["openrouter", "anthropic/claude-sonnet-5"]);
+  assert.equal(mapPath("/maps", "o/r", "a".repeat(40), "openrouter/anthropic/claude-sonnet-5"),
+    join("/maps", "o__r", "a".repeat(40), "openrouter__anthropic%2Fclaude-sonnet-5.jsonl"));
+  assert.throws(() => modelParts("openrouter/../hidden"), /provider\/model/);
 });
