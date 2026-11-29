@@ -23,10 +23,11 @@ thinking, after logging in to OpenAI (`/login`) and TypeSafe (`/login typesafe`)
 /chungus benchmark swe-rebench full
 ```
 
-It runs standalone Pi and every Chungus configuration, including the seven
+It runs standalone Pi and the check-free Chungus configurations, including six
 that use the TypeSafe Jev decision model, on each of the 24 reviewed tasks:
 3 attempts, 12 trials at a time. `--attempts N`, `--parallel N` and
-`--version LABEL` override those defaults.
+`--version LABEL` override those defaults. The queue rotates configurations
+across tasks from the start of each attempt.
 Preparation makes no model calls; it then asks for confirmation with the exact
 trial count (tasks × configurations × attempts). The official no-model controls
 run next, and only tasks that pass them get paid trials. No trial has a turn,
@@ -35,7 +36,8 @@ time or dollar limit. Completed trials are kept when resuming. Transient provide
 makes by default, in both arms and for Jev. Pi's own logins supply both keys,
 and only the paid phase receives them. Open the reported `report.html`, or
 `summary.json` beside it, for solve rate, cost and tokens per configuration,
-plus every comparison against standalone Pi.
+plus every comparison against standalone Pi. The summary records how many
+decisions used Jev, a cache, or a fallback for each decision purpose.
 
 The runner pauses the full benchmark if Docker fails two consecutive health
 checks. Use `/chungus benchmark swe-rebench resume [DIR] [--parallel N]` after
@@ -66,6 +68,13 @@ standard and task-driven Chungus with and without System Control against
 standalone Pi. `--map-variant criticality` changes Jev's scoring input and
 `--map-maintainer openai/id` enables map updates as files change. Reports show
 the one-time build cost separately from trial inference.
+
+The mapped benchmark includes a task-driven arm where Jev ranks files and
+findings together under a 4,096-token optional handoff budget. Set
+`--handoff-tokens N` to change that budget. Add `--all-conditions` with
+`--map-builder` to include the broader decision suite in the same run. Harbor
+grades after the agent finishes, so early stopping and finalizer comparisons
+require the [study with reviewed public checks](research/round2/benchmark/RUN_STUDY.md).
 
 The one-task paired diagnostic remains available, with the OpenAI API key
 from Pi's login and GPT-6 Luna selected at medium thinking:

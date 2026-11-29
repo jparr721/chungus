@@ -423,17 +423,23 @@ export interface HarborSystemControlOptions {
   readonly variant?: "plain" | "criticality";
   readonly maintain?: ModelSpec;
   readonly mapsDirectory?: string;
+  readonly handoffTokens?: number;
+  readonly allConditions?: boolean;
 }
 
 function harborMapArgs(control: HarborSystemControlOptions | undefined): string[] {
   if (!control) return [];
-  const { builder, variant, maintain, mapsDirectory } = control;
+  const { builder, variant, maintain, mapsDirectory, handoffTokens, allConditions } = control;
   builderKey(builder);
   if ((variant !== undefined && variant !== "plain" && variant !== "criticality") ||
       (maintain !== undefined && (maintain.provider !== "openai" || !/^[A-Za-z0-9_.-]+$/.test(maintain.id))))
     throw new Error("Invalid Harbor System Control builder, variant or OpenAI maintainer");
+  if (handoffTokens !== undefined && (!Number.isSafeInteger(handoffTokens) || handoffTokens < 0))
+    throw new Error("Use a nonnegative integer for --handoff-tokens");
   return ["--map-builder", builder, ...(variant === undefined ? [] : ["--map-variant", variant]),
     ...(mapsDirectory === undefined ? [] : ["--maps-dir", resolve(mapsDirectory)]),
+    ...(handoffTokens === undefined ? [] : ["--handoff-tokens", String(handoffTokens)]),
+    ...(allConditions ? ["--all-conditions"] : []),
     ...(maintain === undefined ? [] : ["--map-maintainer", `${maintain.provider}/${maintain.id}`,
       ...(maintain.thinkingLevel === undefined ? [] : ["--map-maintainer-thinking", maintain.thinkingLevel])])];
 }

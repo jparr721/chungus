@@ -233,12 +233,15 @@ test("a whole-repository write policy allows new top-level files in both workspa
 test("a Harbor trial keeps the run's event log and counts how each decision was made", async (t) => {
   const run = await mkdtemp(join(tmpdir(), "chungus-run-")), logs = await mkdtemp(join(tmpdir(), "chungus-logs-"));
   t.after(() => Promise.all([rm(run, { recursive: true, force: true }), rm(logs, { recursive: true, force: true })]));
-  const events = [{ type: "decision", reason: "model" }, { type: "decision", reason: "model" }, { type: "decision", reason: "cache" },
-    { type: "decision", reason: "context_window" }, { type: "inference_start" }];
+  const events = [{ type: "decision", reason: "model", purpose: "handoff_relevance" },
+    { type: "decision", reason: "model", purpose: "file_relevance" }, { type: "decision", reason: "cache", purpose: "handoff_relevance" },
+    { type: "decision", reason: "context_window", purpose: "context_compaction" }, { type: "inference_start" }];
   await writeFile(join(run, "events.jsonl"), events.map(event => JSON.stringify(event)).join("\n") + "\n");
   await preserveRunEvidence(run, logs);
   assert.equal(await readFile(join(logs, "chungus-events.jsonl"), "utf8"), await readFile(join(run, "events.jsonl"), "utf8"));
-  assert.deepEqual(decisionOutcomes(events), { model: 2, cache: 1, context_window: 1 });
+  assert.deepEqual(decisionOutcomes(events), { decisions: { model: 2, cache: 1, context_window: 1 },
+    decisionsByPurpose: { handoff_relevance: { model: 1, cache: 1 }, file_relevance: { model: 1 },
+      context_compaction: { context_window: 1 } } });
   const empty = await mkdtemp(join(tmpdir(), "chungus-run-"));
   t.after(() => rm(empty, { recursive: true, force: true }));
   await preserveRunEvidence(empty, logs);

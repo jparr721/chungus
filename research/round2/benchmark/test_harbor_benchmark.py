@@ -75,13 +75,15 @@ class RunnerTest(unittest.TestCase):
             names += [control_config(root, task, name).trial_name for task in plan["tasks"] for name in ("nop", "oracle")]
             self.assertEqual(len(names), len(set(name.lower() for name in names)))
 
-    def test_work_interleaves_tasks_and_skips_settled_trials(self):
+    def test_work_interleaves_tasks_and_conditions_and_skips_settled_trials(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             plan = plan_fixture(root)
             items = list(work_items(root, plan, ["task-0", "task-2"]))
             self.assertEqual(len(items), 2 * 3 * 2)
             self.assertNotEqual(items[0][0]["id"], items[1][0]["id"], "consecutive trials use different tasks")
+            self.assertNotEqual(items[0][1]["id"], items[1][1]["id"], "early trials exercise multiple conditions")
+            self.assertEqual(len({(task["id"], condition["id"], attempt) for task, condition, attempt in items}), len(items))
             first = trial_config(root, plan, *items[0])
             (first.trials_dir / first.trial_name).mkdir(parents=True)
             (first.trials_dir / first.trial_name / "result.json").write_text("{}")
@@ -308,10 +310,16 @@ class RunnerTest(unittest.TestCase):
         self.assertAlmostEqual(native["solveRate"], 0.5)
         self.assertAlmostEqual(entry["meanCostUsd"], 0.03)
         self.assertIsNone(native["decisions"], "standalone Pi makes no decisions")
+        self.assertIsNone(native["decisionsByPurpose"])
 
-        decided = [{**rows[1], "decisions": {"model": 7, "cache": 2}}, {**rows[1], "attempt": 2, "decisions": {"model": 1, "context_window": 1}}]
-        totals = summarize(plan, rows[:1] + decided)["conditions"]["entry"]["decisions"]
-        self.assertEqual(totals, {"model": 8, "cache": 2, "context_window": 1})
+        decided = [
+            {**rows[1], "decisions": {"model": 7, "cache": 2}, "decisionsByPurpose": {"entry_route": {"model": 7, "cache": 2}}},
+            {**rows[1], "attempt": 2, "decisions": {"model": 1, "context_window": 1},
+             "decisionsByPurpose": {"entry_route": {"model": 1, "context_window": 1}}},
+        ]
+        totals = summarize(plan, rows[:1] + decided)["conditions"]["entry"]
+        self.assertEqual(totals["decisions"], {"model": 8, "cache": 2, "context_window": 1})
+        self.assertEqual(totals["decisionsByPurpose"], {"entry_route": totals["decisions"]})
         comparison = summary["studies"][0]["comparisons"][0]
         self.assertEqual(comparison["pairedTrials"], 1, "only trials graded for both configurations are compared")
         self.assertAlmostEqual(comparison["solveRateDifference"], -1.0)

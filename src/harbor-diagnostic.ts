@@ -51,14 +51,20 @@ export function diagnosticUsage(events: readonly unknown[]) {
 
 /** How each decision was made (model, cache, or a recorded fallback reason), so a decision configuration
  * that mostly fell back cannot pass for one that used the decision model. */
-export function decisionOutcomes(events: readonly unknown[]): Record<string, number> {
-  const counts: Record<string, number> = {};
+export function decisionOutcomes(events: readonly unknown[]) {
+  const decisions: Record<string, number> = {};
+  const decisionsByPurpose: Record<string, Record<string, number>> = {};
   for (const event of events) {
     if (!event || typeof event !== "object") continue;
-    const { type, reason } = event as Record<string, unknown>;
-    if (type === "decision" && typeof reason === "string") counts[reason] = (counts[reason] ?? 0) + 1;
+    const { type, reason, purpose } = event as Record<string, unknown>;
+    if (type !== "decision" || typeof reason !== "string") continue;
+    decisions[reason] = (decisions[reason] ?? 0) + 1;
+    if (typeof purpose === "string") {
+      const counts = decisionsByPurpose[purpose] ??= {};
+      counts[reason] = (counts[reason] ?? 0) + 1;
+    }
   }
-  return counts;
+  return { decisions, decisionsByPurpose };
 }
 
 /** The run store lives in the trial container, which Harbor deletes; keep its event log in the mounted logs. */
@@ -90,8 +96,10 @@ export function benchmarkConfig(condition: Record<string, unknown>, output: stri
     throw new Error("A mapped benchmark condition requires its frozen --map");
   const configured = systemControl === undefined ? condition : { ...condition,
     research: { ...research, systemControl: { ...record(systemControl, "System Control policy"), map: resolve(map!) } } };
-  return parseConfig({ ...configured, output, ...(calls === undefined ? {} : { maxCalls: calls }),
+  const config = parseConfig({ ...configured, output, ...(calls === undefined ? {} : { maxCalls: calls }),
     repo: WHOLE_REPOSITORY_POLICY, models: { default: LUNA } });
+  if (config.research?.scheduler.earlyStop) throw new Error("Harbor early stopping requires reviewed public checks during the trial");
+  return config;
 }
 
 async function main() {
@@ -141,7 +149,7 @@ async function main() {
     await preserveRunEvidence(result.directory, logs);
     const events = await readBenchmarkEvents(result.directory);
     const usage = events ? diagnosticUsage(events.events) : null;
-    const decisions = events ? decisionOutcomes(events.events) : null;
+    const decisions = events ? decisionOutcomes(events.events) : { decisions: null, decisionsByPurpose: null };
     const summary = record(result.summary, "diagnostic outcome");
     const candidateSha256 = typeof summary.candidateSha256 === "string" ? summary.candidateSha256 : null;
     // The run store lives in the trial container; keep the failure reason in the mounted logs.
@@ -149,7 +157,7 @@ async function main() {
     await atomicWrite(join(logs, "chungus-usage.json"), JSON.stringify({ version: values.version, piVersion: VERSION,
       taskId, baseCommit, condition, mode, model: diagnosticTask.model, thinking: diagnosticTask.thinking,
       budgetCalls: calls ?? null, ...(mapSha256 === undefined ? {} : { mapSha256 }),
-      state: result.state, reason, candidateSha256, usage, decisions }) + "\n");
+      state: result.state, reason, candidateSha256, usage, ...decisions }) + "\n");
     if (!["completed", "budget_exhausted"].includes(result.state))
       throw new Error(`Chungus did not settle a diagnostic attempt (${result.state}${reason ? `: ${reason}` : ""})`);
     if (candidateSha256 !== null) {

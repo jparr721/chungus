@@ -155,15 +155,17 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
   /** Every reviewed task × standalone Pi and every Chungus configuration × attempts. */
   async function startFullBenchmark(args: string, ctx: ExtensionCommandContext) {
     if (!lunaSelected(ctx, "the full benchmark", "The benchmark")) return;
-    const usage = `Use /chungus benchmark swe-rebench full [--attempts N] [--parallel N] [--version LABEL] [--map-builder provider/model|none] (defaults: ${HARBOR_BENCHMARK.attempts} attempts, ${HARBOR_BENCHMARK.parallel} at a time)`;
+    const usage = `Use /chungus benchmark swe-rebench full [--attempts N] [--parallel N] [--version LABEL] [--map-builder provider/model|none [--handoff-tokens N] [--all-conditions]] (defaults: ${HARBOR_BENCHMARK.attempts} attempts, ${HARBOR_BENCHMARK.parallel} at a time)`;
     await launching(ctx, "Harbor benchmark failed to start", async () => {
       let values: { attempts?: string; parallel?: string; version?: string; "map-builder"?: string; "map-variant"?: string;
-        "map-maintainer"?: string; "map-maintainer-thinking"?: string; "maps-dir"?: string };
+        "map-maintainer"?: string; "map-maintainer-thinking"?: string; "maps-dir"?: string;
+        "handoff-tokens"?: string; "all-conditions"?: boolean };
       try {
         ({ values } = parseArgs({ args: wordsOf(args),
           options: { attempts: { type: "string" }, parallel: { type: "string" }, version: { type: "string" },
             "map-builder": { type: "string" }, "map-variant": { type: "string" }, "map-maintainer": { type: "string" },
-            "map-maintainer-thinking": { type: "string" }, "maps-dir": { type: "string" } }, strict: true }));
+            "map-maintainer-thinking": { type: "string" }, "maps-dir": { type: "string" },
+            "handoff-tokens": { type: "string" }, "all-conditions": { type: "boolean" } }, strict: true }));
       } catch { ctx.ui.notify(usage, "warning"); return; }
       const attempts = values.attempts === undefined ? HARBOR_BENCHMARK.attempts : Number(values.attempts);
       const parallel = values.parallel === undefined ? HARBOR_BENCHMARK.parallel : Number(values.parallel);
@@ -173,8 +175,12 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       }
       const builder = values["map-builder"], variant = values["map-variant"], maintainer = values["map-maintainer"];
       const effort = values["map-maintainer-thinking"], mapsDir = values["maps-dir"];
-      if (!builder && [variant, maintainer, effort, mapsDir].some(value => value !== undefined))
+      const handoff = values["handoff-tokens"], allConditions = values["all-conditions"];
+      if (!builder && [variant, maintainer, effort, mapsDir, handoff, allConditions].some(value => value !== undefined))
         throw new Error("Map options require --map-builder");
+      const handoffTokens = handoff === undefined ? undefined : Number(handoff);
+      if (handoff !== undefined && (!/^\d+$/.test(handoff) || !Number.isSafeInteger(handoffTokens)))
+        throw new Error("Use a nonnegative integer for --handoff-tokens");
       if (variant !== undefined && variant !== "plain" && variant !== "criticality")
         throw new Error("Use --map-variant plain or criticality");
       const thinkingLevel = thinkingLevels.find(level => level === effort);
@@ -187,6 +193,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
         if (maintain && maintain[0] !== "openai") throw new Error("Harbor map maintenance uses an OpenAI model");
         systemControl = { builder, ...(variant === undefined ? {} : { variant }),
           ...(maintain === undefined ? {} : { maintain: { provider: maintain[0], id: maintain[1], ...(thinkingLevel ? { thinkingLevel } : {}) } }),
+          ...(handoffTokens === undefined ? {} : { handoffTokens }), ...(allConditions ? { allConditions } : {}),
           ...(mapsDir === undefined ? {} : { mapsDirectory: resolve(ctx.cwd, mapsDir) }) };
       }
       // Both keys come from Pi's own logins (/login and /login typesafe); they reach only the paid phase.

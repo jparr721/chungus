@@ -249,11 +249,13 @@ def archive_interrupted(config):
 
 
 def work_items(output, plan, eligible):
-    """Attempt, then configuration, then task, so consecutive trials use different task images."""
+    """Rotate conditions across task images so early completions cover more than one arm."""
     tasks = [task for task in plan["tasks"] if task["id"] in eligible]
+    conditions = plan["conditions"]
     for attempt in range(1, plan["attempts"] + 1):
-        for condition in plan["conditions"]:
-            for task in tasks:
+        for offset in range(len(conditions)):
+            for index, task in enumerate(tasks):
+                condition = conditions[(offset + index + attempt - 1) % len(conditions)]
                 if not settled(trial_config(output, plan, task, condition, attempt)):
                     yield task, condition, attempt
 
@@ -277,12 +279,13 @@ def seconds(phase):
 
 def trial_row(task, condition, attempt, result):
     agent = result.agent_result
+    decision_receipt = ((getattr(agent, "metadata", None) or {}).get("chungus") or {})
     return {"task": task["id"], "condition": condition["id"], "attempt": attempt, "reward": reward(result),
             "error": result.exception_info.exception_type if result.exception_info else None,
             "costUsd": getattr(agent, "cost_usd", None), "inputTokens": getattr(agent, "n_input_tokens", None),
             "outputTokens": getattr(agent, "n_output_tokens", None), "agentSec": seconds(result.agent_execution),
             # How each decision was made: by the decision model, from cache, or a recorded fallback reason.
-            "decisions": ((getattr(agent, "metadata", None) or {}).get("chungus") or {}).get("decisions")}
+            "decisions": decision_receipt.get("decisions"), "decisionsByPurpose": decision_receipt.get("decisionsByPurpose")}
 
 
 async def run_trials(configs, parallel, on_done):
@@ -357,6 +360,19 @@ def decision_totals(rows):
     return totals
 
 
+def decisions_by_purpose(rows):
+    reported = [row["decisionsByPurpose"] for row in rows if row.get("decisionsByPurpose") is not None]
+    if not reported:
+        return None
+    totals = {}
+    for report in reported:
+        for purpose, counts in report.items():
+            by_reason = totals.setdefault(purpose, {})
+            for reason, count in counts.items():
+                by_reason[reason] = by_reason.get(reason, 0) + count
+    return totals
+
+
 def map_build_costs(maps):
     if not maps:
         return None, None
@@ -390,7 +406,7 @@ def summarize(plan, rows):
             "mapBuildCostUsd": map_build_cost if "systemControl" in condition else None,
             "meanInputTokens": mean(row["inputTokens"] for row in mine),
             "meanOutputTokens": mean(row["outputTokens"] for row in mine), "meanAgentSec": mean(row["agentSec"] for row in mine),
-            "decisions": decision_totals(mine)}
+            "decisions": decision_totals(mine), "decisionsByPurpose": decisions_by_purpose(mine)}
     by_key = {(row["task"], row["attempt"], row["condition"]): row for row in rows}
     studies = []
     for study in plan["studies"]:
@@ -531,17 +547,24 @@ def main():
     parser.add_argument("--map-variant", choices=("plain", "criticality"))
     parser.add_argument("--map-maintainer", help="Optional in-trial map maintenance model (openai/model)")
     parser.add_argument("--map-maintainer-thinking", choices=("off", "minimal", "low", "medium", "high", "xhigh", "max"))
+    parser.add_argument("--handoff-tokens", type=int, help="Optional token budget for the joint handoff arm")
+    parser.add_argument("--all-conditions", action="store_true", help="Combine the full check-free decision suite and the map arms")
     parser.add_argument("--confirm-live", action="store_true", help="Explicitly approve paid model calls")
     args = parser.parse_args()
     output = args.output.resolve()
-    map_flags = (args.map_builder, args.maps_dir, args.map_variant, args.map_maintainer, args.map_maintainer_thinking)
-    if any(flag is not None for flag in map_flags) and (args.phase != "prepare" or args.map_builder is None):
+    map_flags = (args.map_builder, args.maps_dir, args.map_variant, args.map_maintainer, args.map_maintainer_thinking,
+                 args.handoff_tokens)
+    if (args.all_conditions or any(flag is not None for flag in map_flags)) and (args.phase != "prepare" or args.map_builder is None):
         parser.error("System Control flags require prepare with --map-builder")
     if args.map_maintainer_thinking is not None and args.map_maintainer is None:
         parser.error("--map-maintainer-thinking requires --map-maintainer")
     system_control = None
     if args.map_builder is not None:
         system_control = {"builder": args.map_builder, "variant": args.map_variant or "plain"}
+        if args.handoff_tokens is not None:
+            system_control["handoffTokens"] = args.handoff_tokens
+        if args.all_conditions:
+            system_control["allConditions"] = True
         if args.map_maintainer is not None:
             provider, separator, model = args.map_maintainer.partition("/")
             if not separator:

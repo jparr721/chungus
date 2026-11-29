@@ -314,6 +314,8 @@ test("the full benchmark command runs with the chosen defaults, flags override t
   assert.match(String(plain.started[0]!.version), /^chungus-/);
   const custom = await launch("benchmark swe-rebench full --attempts 1 --parallel 8 --version baseline");
   assert.deepEqual([custom.started[0]!.attempts, custom.started[0]!.parallel, custom.started[0]!.version], [1, 8, "baseline"]);
+  const mapped = await launch("benchmark swe-rebench full --map-builder none --all-conditions --handoff-tokens 2048");
+  assert.deepEqual(mapped.started[0]!.systemControl, { builder: "none", handoffTokens: 2048, allConditions: true });
   const invalid = await launch("benchmark swe-rebench full --attempts 0");
   assert.equal(invalid.started.length, 0);
   assert.match(invalid.notifications.at(-1)!, /--attempts/);
@@ -450,15 +452,16 @@ test("the map benchmark binds builder, selection, and maintenance during its no-
     version: "mapped", attempts: 1, parallel: 2, openaiKey: "openai-key", decisionKey: "jev-key",
     environment: {}, signal: new AbortController().signal, onStage() {},
     systemControl: { builder: "openai/gpt-6.2-sol", variant: "criticality", mapsDirectory: "/fixture/maps",
-      maintain: { provider: "openai", id: "gpt-6-luna", thinkingLevel: "low" } },
-    confirm: async plan => { assert.equal(plan.conditions, 5); return false; },
-    run: async (phase, args, env) => { phases.push({ phase, args, env }); return '{"tasks":24,"conditions":5,"attempts":1,"trials":120}'; } });
+      handoffTokens: 2048, allConditions: true, maintain: { provider: "openai", id: "gpt-6-luna", thinkingLevel: "low" } },
+    confirm: async plan => { assert.equal(plan.conditions, 22); return false; },
+    run: async (phase, args, env) => { phases.push({ phase, args, env }); return '{"tasks":24,"conditions":22,"attempts":1,"trials":528}'; } });
   assert.equal(outcome, "declined");
   assert.deepEqual(phases.map(({ phase }) => phase), ["prepare"]);
   const { args, env } = phases[0]!;
   for (const [name, value] of Object.entries({ "map-builder": "openai/gpt-6.2-sol", "map-variant": "criticality",
-    "maps-dir": "/fixture/maps", "map-maintainer": "openai/gpt-6-luna", "map-maintainer-thinking": "low" }))
+    "maps-dir": "/fixture/maps", "map-maintainer": "openai/gpt-6-luna", "map-maintainer-thinking": "low", "handoff-tokens": "2048" }))
     assert.equal(args[args.indexOf("--" + name) + 1], value);
+  assert.ok(args.includes("--all-conditions"));
   assert.equal(env.OPENAI_API_KEY, undefined);
   assert.equal(env.TYPESAFE_API_KEY, undefined);
 });
@@ -493,9 +496,14 @@ test("map preflight validates the builder and base, then the runtime binds the f
     buildReceipts: [{ id, knownUsd: 0.125, unknownCostCalls: 1 }],
   });
 
-  const mapped = { research: { systemControl: { localize: true, variant: "plain" },
+  const mapped = { research: { systemControl: { localize: true, variant: "plain", handoffTokens: 768 },
     decision: { mode: "native-classifier", model: { provider: "typesafe", id: "jev-latest" } } } };
-  assert.equal(benchmarkConfig(mapped, directory, undefined, map).research?.systemControl?.map, map);
+  const policy = benchmarkConfig(mapped, directory, undefined, map).research?.systemControl;
+  assert.equal(policy?.map, map);
+  assert.equal(policy?.handoffTokens, 768);
   assert.throws(() => benchmarkConfig(mapped, directory), /frozen --map/);
   assert.throws(() => benchmarkConfig({}, directory, undefined, map), /frozen --map/);
+  assert.throws(() => benchmarkConfig({ research: {
+    scheduler: { earlyStop: true }, decision: mapped.research.decision,
+  } }, directory), /requires reviewed public checks/);
 });

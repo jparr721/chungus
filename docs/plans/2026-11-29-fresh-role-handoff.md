@@ -27,11 +27,17 @@ candidates before packing the ranked entries.
   budget. Try smaller items when an item cannot fit. Record offered and
   selected files and findings, the estimated prompt cost, and decision
   dispatches.
+
 - Leave original findings available through `context_retrieve` and source
   through the repository tools. Update the map after accepted edits when a
   maintainer is configured. Tie findings to their task and revision. Label
   evidence from earlier revisions and exclude superseded task reports from
   the automatic handoff after a rollback.
+
+The Harbor study compares the joint handoff with map localization on the same
+task-driven mode, map snapshot, and decision model. The mapped benchmark uses
+a 4,096-token optional handoff budget by default. This comparison measures the
+whole handoff policy, including its budget and the inclusion of prior findings.
 
 ## Alternative to test if the joint ranking underperforms
 
