@@ -13,6 +13,7 @@ import { createPiSession } from "../src/pi/session.ts";
 import { git } from "../src/pi/workspace.ts";
 import { startRun } from "../src/run.ts";
 import { buildMap } from "../src/system-control/build.ts";
+import { buildFloor } from "../src/system-control/floor.ts";
 import { jevLine, parseMap, serializeMap } from "../src/system-control/map.ts";
 import type { SystemMap } from "../src/system-control/map.ts";
 
@@ -184,4 +185,54 @@ test("a transport attempt without a receipt remains unknown after resuming", asy
   assert.equal(usage.tokens.totalTokens, null);
   assert.ok(usage.estimatedSubtotalUsd > 0);
   assert.equal(resumed.events.find(event => event.type === "inference_end")?.batchKey, dispatch.key);
+});
+
+test("no-model floor describes committed declarations and the first leading documentation sentence", async t => {
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("The floor must stay offline"); });
+  const directory = await mkdtemp(join(tmpdir(), "chungus-map-floor-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await git(directory, ["init", "-q"]);
+  const fixtures = [
+    ["one.ts", "/** Knows the interface. Extra detail. */\nexport async function foo() {}\nexport interface Config {}"],
+    ["two.py", '#!/usr/bin/env python3\n# coding: utf-8\n"""Generates a summary. Extra detail.\n\ndef example_only(): ...\n"""\nasync def bar():\n    pass'],
+    ["three.go", "// Package fixture returns plans.\n// Extra detail.\npackage fixture\nfunc Baz() {}\nfunc (r Receiver) Method() {}"],
+    ["four.rs", "//! Tracks progress. Extra detail.\npub(crate) async fn qux() {}\npub struct State;"],
+    ["five.java", "/** Reads a request. Extra detail. */\npublic final class Q {\n    public void handle(String request) {}\n}"],
+    ["undocumented.ts", "export type Undocumented = number;"],
+    ["readme.md", "# Project\nExample."],
+    ["test_example.py", '"""A test."""\ndef test_example(): ...'],
+    ["artifact.ts", Buffer.from([0, 1, 255])],
+  ] as const;
+  for (const [name, content] of fixtures) await writeFile(join(directory, name), content);
+  await git(directory, ["add", "."]);
+  await git(directory, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "fixture"]);
+  const commit = (await git(directory, ["rev-parse", "HEAD"])).toString().trim();
+  await writeFile(join(directory, "one.ts"), "export function workingTreeOnly() {}");
+  const map = await buildFloor({ repo: directory, repository: "fixture/floor", commit, categories: ["source", "docs"] });
+  assert.equal(map.header.builder, "none");
+  assert.equal(map.header.usage, null);
+  assert.equal(map.header.files, fixtures.length);
+  assert.equal(map.header.commit, commit);
+  assert.equal(map.header.repository, "fixture/floor");
+  assert.deepEqual(parseMap(serializeMap(map.header, map.entries)), map);
+
+  const entries = new Map(map.entries.map(entry => [entry.path, entry]));
+  for (const [name, purpose, symbols] of [
+    ["one.ts", "Knows the interface.", ["foo", "Config"]],
+    ["two.py", "Generates a summary.", ["bar"]],
+    ["three.go", "Package fixture returns plans.", ["Baz", "Method"]],
+    ["four.rs", "Tracks progress.", ["qux", "State"]],
+    ["five.java", "Reads a request.", ["Q", "handle"]],
+    ["undocumented.ts", "", ["Undocumented"]],
+    ["readme.md", "", []],
+  ] as const) {
+    const entry = entries.get(name);
+    assert.ok(entry?.status === "described");
+    assert.deepEqual({ purpose: entry.purpose, symbols: entry.symbols }, { purpose, symbols });
+    assert.equal(entry.criticality, null);
+    for (const field of ["behavior", "assumptions", "dependsOn", "usedBy"] as const)
+      assert.deepEqual(entry[field], []);
+  }
+  assert.equal(entries.get("test_example.py")?.status, "excluded");
+  assert.equal(entries.get("artifact.ts")?.status, "binary");
 });
