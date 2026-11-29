@@ -335,3 +335,23 @@ test("helper processes stream lines, report their exit, and stop on cancellation
     { cwd, env, signal: AbortSignal.abort(new Error("already")), launchMessage: "fixture", rejectOnAbort: false });
   assert.ok("code" in kept, "a caller that audits partial results gets the exit instead of a rejection");
 });
+
+test("a failing progress display cannot hang or crash a helper run", async () => {
+  // Progress reaches the Pi UI; the UI must never affect a benchmark.
+  const exit = await runHelper(process.execPath, ["-e", "console.log('first'); process.stdout.write('unterminated')"],
+    { cwd: process.cwd(), env: { PATH: process.env.PATH }, signal: new AbortController().signal, launchMessage: "fixture",
+      onStdout() { throw new Error("UI is gone"); }, onStderr() { throw new Error("UI is gone"); } });
+  assert.deepEqual([exit.code, exit.lastLine], [0, "unterminated"]);
+});
+
+test("a malformed preparation plan stops before confirmation or any spend", async () => {
+  for (const reply of ["warning: something else", JSON.stringify({ tasks: 24 }), JSON.stringify({ tasks: 24, conditions: 21, attempts: 3, trials: 5 })]) {
+    const phases: string[] = [];
+    let asked = false;
+    await assert.rejects(runHarborBenchmarkPhases({ directory: "/fixture/run", release: "/fixture/release", version: "v", attempts: 3, parallel: 4,
+      environment: {}, openaiKey: "k", decisionKey: "k", signal: new AbortController().signal, onStage() {},
+      confirm: async () => { asked = true; return true; },
+      run: async phase => { phases.push(phase); return reply; } }), /did not report a valid plan/);
+    assert.deepEqual([phases, asked], [["prepare"], false]);
+  }
+});

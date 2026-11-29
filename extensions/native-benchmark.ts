@@ -122,8 +122,9 @@ export function runHelper(command: string, args: readonly string[], options: {
     let stdout = "", stderr = "", stderrTail = "", lastLine = "", launchError: Error | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deliver = (line: string, error: boolean) => {
-      if (error) options.onStderr?.(line);
-      else { if (line.trim()) lastLine = line.trim(); options.onStdout?.(line); }
+      if (!error && line.trim()) lastLine = line.trim();
+      // Progress reaches the Pi UI, and the UI must never affect a benchmark: a failing display is ignored.
+      try { (error ? options.onStderr : options.onStdout)?.(line); } catch { /* ignored */ }
     };
     const split = (pending: string, chunk: Buffer, error: boolean) => {
       const rows = (pending + chunk.toString("utf8")).split(/\r\n|\r|\n/);
@@ -365,6 +366,19 @@ export const HARBOR_BENCHMARK = Object.freeze({ attempts: 3, parallel: 4 });
 export interface HarborBenchmarkPlan { readonly tasks: number; readonly conditions: number; readonly attempts: number; readonly trials: number }
 type BenchmarkPhaseRunner = (phase: DiagnosticPhase, args: readonly string[], env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<string>;
 
+/** The trial count the user confirms must be exactly what preparation froze. */
+function benchmarkPlan(reply: string): HarborBenchmarkPlan {
+  let value: unknown;
+  try { value = JSON.parse(reply); } catch { value = undefined; }
+  const plan = value && typeof value === "object" ? value as Record<string, unknown> : {};
+  const counts = [plan.tasks, plan.conditions, plan.attempts, plan.trials];
+  if (!counts.every(count => Number.isSafeInteger(count) && (count as number) > 0) ||
+      plan.trials !== (plan.tasks as number) * (plan.conditions as number) * (plan.attempts as number))
+    throw new Error("Benchmark preparation did not report a valid plan. No paid attempts started.");
+  const [tasks, conditions, attempts, trials] = counts as number[];
+  return { tasks: tasks!, conditions: conditions!, attempts: attempts!, trials: trials! };
+}
+
 /** Full benchmark: prepare (no model calls), confirm the exact trial count, run the official controls
  * (no model calls), then the paid trials. Only the live phase receives the provider keys. */
 export async function runHarborBenchmarkPhases(options: {
@@ -377,8 +391,8 @@ export async function runHarborBenchmarkPhases(options: {
   if (!options.decisionKey?.trim()) throw new Error("No TypeSafe API key: log in to TypeSafe in Pi (/login typesafe). No paid attempts started.");
   const env = preparationEnvironment(options.environment);
   onStage("Preparing every reviewed task and configuration (no model calls)");
-  const plan = JSON.parse(await run("prepare", ["--release", release, "--output", directory, "--version", version,
-    "--attempts", String(attempts)], env, signal)) as HarborBenchmarkPlan;
+  const plan = benchmarkPlan(await run("prepare", ["--release", release, "--output", directory, "--version", version,
+    "--attempts", String(attempts)], env, signal));
   signal.throwIfAborted();
   if (!await options.confirm(plan)) return "declined";
   onStage("Running the official controls for every task (no model calls)");

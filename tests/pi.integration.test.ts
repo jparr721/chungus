@@ -232,6 +232,15 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal((cappedResult.summary as { candidateSha256: string }).candidateSha256, sha256(patch));
   assert.equal(await readFile(original, "utf8"), "before\n");
 
+  // A per-role tool budget still applies when a larger per-slot budget is configured alongside it.
+  const readValue = () => fauxAssistantMessage(fauxToolCall("repo_read", { path: "src/value.txt" }), { stopReason: "toolUse" });
+  faux.setResponses([readValue(), readValue(), fauxAssistantMessage("finished")]);
+  const roleBudget = await startRepository("pi-standard", parseConfig({ output,
+    repo: { allowedPaths: ["src"], maxToolCallsPerRole: 1, maxToolCallsPerSlot: 100 } }), { repo: source, task: "Read the value", pi: host });
+  const roleBudgetResult = await roleBudget.result;
+  assert.equal(roleBudgetResult.state, "budget_exhausted", JSON.stringify(roleBudgetResult.summary));
+  assert.match(String((roleBudgetResult.summary as { reason?: string }).reason), /Tool call ceiling reached for standard/);
+
   // A long role keeps working past its context window: the oldest tool outputs are masked, like Pi's compaction trigger.
   const bigTools: RoleTools = [{ name: "big_read", label: "Read a large file", description: "Return a large offline observation",
     parameters: { type: "object", properties: {}, additionalProperties: false },

@@ -219,11 +219,11 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     const useContext = role !== "standard" && contextPolicy !== undefined;
     const tools = repositoryTools(workspace, writable, () => {
       signal.throwIfAborted();
-      // Tool calls, like model calls, are unbounded unless a budget is configured.
-      const remaining = shared !== undefined ? shared - slotToolCalls++
-        : policy.maxToolCallsPerRole !== undefined ? policy.maxToolCallsPerRole - roleToolCalls++ : Infinity;
-      if (remaining <= 0) {
-        const exhausted = new BudgetExhausted(shared === undefined ? `Tool call ceiling reached for ${role}` : "Tool call ceiling reached for slot");
+      // Tool calls, like model calls, are unbounded unless a budget is configured; every configured budget applies.
+      const slotExhausted = shared !== undefined && shared - slotToolCalls++ <= 0;
+      const roleExhausted = policy.maxToolCallsPerRole !== undefined && policy.maxToolCallsPerRole - roleToolCalls++ <= 0;
+      if (slotExhausted || roleExhausted) {
+        const exhausted = new BudgetExhausted(roleExhausted ? `Tool call ceiling reached for ${role}` : "Tool call ceiling reached for slot");
         limit.abort(exhausted);
         throw exhausted;
       }
