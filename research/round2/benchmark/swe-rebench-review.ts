@@ -1,13 +1,12 @@
 import { readFile, realpath, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { record, requiredText } from "../../../src/config.ts";
-import { sha256, sha256File } from "../../../src/storage/runs.ts";
+import { sha256 } from "../../../src/storage/runs.ts";
 
 export const SWEREBENCH_SNAPSHOT = "ibragim-badertdinov/swe-rebench-07-2026";
 export const SWEREBENCH_PUBLISHED_TASKS = 111;
 // The pinned July release declares 10 GiB of storage per task. Candidate
 // artifacts may use that allocation rather than the metadata-file size cap.
-export const SWEREBENCH_STORAGE_BYTES = 10 * 1024 * 1024 * 1024;
 export const SWEREBENCH_WORKSPACE_AUDIT_SHA256 = "0005e4597e2730157a2991332c846425f5be1a347c18ab826d1d38dd2cfd23f2";
 export const SWEREBENCH_CONTROL_COHORT_SHA256 = "e5896a29596d4ce412fa22a8aaf057a9ceeab64d29d448fd3c401277b8adaf8d";
 // Model identity and cutoff are research inputs, not a reasoning-level policy.
@@ -412,52 +411,4 @@ export async function auditSweRebenchControls(path: string, scopeBytes: Buffer) 
     throw new Error("Control index and persisted native receipts disagree");
   return { dataset: SWEREBENCH_SNAPSHOT, revision: scope.revision, sourceTreeSha256: scope.sourceTreeSha256,
     scopeSha256, complete: index.complete, controlTasks: scope.tasks.length, receipts, validTasks, tasks, liveReady: false as const };
-}
-
-/** Audit a graded, already-frozen ordinary engineering candidate. A candidate
- * trial has its own derived package; an official oracle receipt cannot be
- * substituted for a model's candidate. No agent or grader execution here. */
-export async function auditSweRebenchCandidate(path: string, scopeBytes: Buffer, expected: {
-  taskId: string; baseCommit: string; candidateSha256: string;
-}) {
-  if (sha256(scopeBytes) !== SWEREBENCH_CONTROL_COHORT_SHA256) throw new Error("Installed control cohort changed");
-  const scope = record(JSON.parse(scopeBytes.toString("utf8")), "control cohort");
-  if (!Array.isArray(scope.tasks)) throw new Error("Missing frozen task scope");
-  const taskId = safeId(expected.taskId);
-  const task = scope.tasks.map(row => record(row, "scope task")).find(row => row.id === taskId);
-  if (!task) throw new Error("Candidate task outside the reviewed cohort");
-  if (!/^[a-f0-9]{40}$/.test(expected.baseCommit)) throw new Error("Missing exact candidate base");
-  const candidateSha = digest(expected.candidateSha256, "frozen candidate");
-  const root = await realpath(resolve(path));
-  const index = record(JSON.parse((await readBounded(root, "candidate-index.json", 64 * 1024)).toString("utf8")), "candidate index");
-  if (index.schemaVersion !== 1 || index.kind !== "frozen-candidate" || index.dataset !== scope.dataset ||
-      index.revision !== scope.revision || index.sourceTreeSha256 !== scope.sourceTreeSha256 ||
-      index.scopeSha256 !== SWEREBENCH_CONTROL_COHORT_SHA256 || index.taskId !== taskId ||
-      index.baseCommit !== expected.baseCommit || index.candidateSha256 !== candidateSha ||
-      index.harborTaskName !== task.harborTaskName || index.offlineTaskChecksum !== task.offlineTaskChecksum ||
-      index.offlineTaskSha256 !== task.offlineTaskSha256 || index.verifierSha256 !== task.verifierSha256)
-    throw new Error("Candidate receipt is not bound to the frozen task and patch");
-  const derivedChecksum = digest(index.derivedTaskChecksum, "derived candidate task");
-  digest(index.derivedTaskSha256, "derived candidate package");
-  if (derivedChecksum === task.offlineTaskChecksum || derivedChecksum === task.harborTaskChecksum)
-    throw new Error("A reference control is not a candidate trial");
-  const patch = join(root, "package/solution/candidate.patch");
-  if (await realpath(patch) !== patch || await sha256File(patch, SWEREBENCH_STORAGE_BYTES) !== candidateSha)
-    throw new Error("Candidate patch differs from its frozen receipt");
-  const artifacts = [
-    ["package/solution/solve.sh", digest(index.applyScriptSha256, "fixed candidate apply script")],
-    ["package/task.toml", task.offlineConfigSha256],
-    ["package/instruction.md", task.statementSha256],
-  ] as const;
-  for (const [file, hash] of artifacts) {
-    if (sha256(await readBounded(root, file, 4 * 1024 * 1024)) !== hash)
-      throw new Error("Candidate package artifact differs from its frozen receipt");
-  }
-  const bytes = await readBounded(root, "result.json", 2 * 1024 * 1024);
-  if (sha256(bytes) !== digest(index.resultSha256, "candidate result")) throw new Error("Harbor candidate receipt changed");
-  const raw = JSON.parse(bytes.toString("utf8"));
-  const grade = readHarborBinaryReward(raw, { taskName: requiredText(task.harborTaskName, "Harbor task name"),
-    taskChecksum: derivedChecksum, agent: "oracle" });
-  return { taskId, baseCommit: expected.baseCommit, candidateSha256: candidateSha,
-    derivedTaskChecksum: derivedChecksum, receiptSha256: sha256(bytes), grade };
 }

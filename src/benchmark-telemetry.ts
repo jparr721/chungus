@@ -1,10 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { accountInferenceEvents, asRecord, tokenMetrics } from "./usage.ts";
+import { accountInferenceEvents, asRecord } from "./usage.ts";
 import type { DispatchObservations, TokenMetric, UsageMetric } from "./usage.ts";
 
-export const liveTokenMetrics = tokenMetrics;
 export type LiveTokenMetric = TokenMetric;
 export type LiveMetric = UsageMetric;
 
