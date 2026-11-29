@@ -1,6 +1,6 @@
-import { readFile, mkdir, stat, writeFile } from "node:fs/promises";
+import { readFile, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fetchGitCommit, git, OBJECT_ID } from "../../src/pi/workspace.ts";
 import { sha256 } from "../../src/storage/runs.ts";
@@ -38,6 +38,31 @@ function commitType(path: string, commit: string) {
   return git(path, ["cat-file", "-t", commit]).then(data => data.toString().trim(), () => undefined);
 }
 
+const pendingFetches = new Map<string, Promise<string>>();
+
+async function prepareCache(cache: string, path: string, remote: URL, name: string, format: "sha1" | "sha256") {
+  const marker = join(path, "chungus-source");
+  const prior = await readFile(marker, "utf8").catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  if (prior === undefined) {
+    await mkdir(cache, { recursive: true, mode: 0o700 });
+    const staged = await mkdtemp(join(cache, ".chungus-repository-"));
+    try {
+      await git(staged, ["init", "--bare", "--quiet", `--object-format=${format}`]);
+      await writeFile(join(staged, "chungus-source"), remote.href + "\n", { mode: 0o600 });
+      await rename(staged, path).catch(error => {
+        if (error.code !== "EEXIST" && error.code !== "ENOTEMPTY") throw error;
+      });
+    } finally { await rm(staged, { recursive: true, force: true }); }
+  }
+  if ((prior ?? await readFile(marker, "utf8")).trim() !== remote.href)
+    throw new Error(`Repository cache is already bound to another remote: ${name}`);
+  if ((await git(path, ["rev-parse", "--show-object-format"])).toString().trim() !== format)
+    throw new Error(`Repository cache has a different Git object format: ${name}`);
+}
+
 export async function fetchCommit(cache: string, remoteUrl: string, commit: string): Promise<string> {
   if (!OBJECT_ID.test(commit)) throw new Error("Use an exact Git commit ID");
   const remote = new URL(remoteUrl);
@@ -49,22 +74,24 @@ export async function fetchCommit(cache: string, remoteUrl: string, commit: stri
   if (github && parts.length !== 2) throw new Error("Use a GitHub repository URL");
   const name = parts.slice(-2).join("/").replace(/\.git$/, "");
   const path = cacheRepository(cache, name);
-  await mkdir(path, { recursive: true, mode: 0o700 });
-  const binding = join(path, "chungus-source");
-  await writeFile(binding, remote.href + "\n", { flag: "wx", mode: 0o600 }).catch(error => {
-    if (error.code !== "EEXIST") throw error;
-  });
-  if ((await readFile(binding, "utf8")).trim() !== remote.href) throw new Error(`Repository cache is already bound to another remote: ${name}`);
-  if (!(await stat(join(path, "HEAD")).catch(error => {
-    if (error.code !== "ENOENT") throw error;
-    return undefined;
-  }))) await git(path, ["init", "--bare", "--quiet"]);
-
-  if (await commitType(path, commit) === "commit") return path;
-  try { await fetchGitCommit(path, remote, commit); }
-  catch (error) { throw new Error(`Could not fetch ${name}@${commit}`, { cause: error }); }
-  if (await commitType(path, commit) !== "commit") throw new Error(`Git did not provide a commit for ${name}@${commit}`);
-  return path;
+  const key = resolve(path);
+  const run = async () => {
+    await prepareCache(cache, path, remote, name, commit.length === 40 ? "sha1" : "sha256");
+    if (await commitType(path, commit) === "commit") return path;
+    try { await fetchGitCommit(path, remote, commit); }
+    catch (error) {
+      // Another process can settle the exact same request under Git's object locks.
+      if (await commitType(path, commit) === "commit") return path;
+      throw new Error(`Could not fetch ${name}@${commit}`, { cause: error });
+    }
+    if (await commitType(path, commit) !== "commit") throw new Error(`Git did not provide a commit for ${name}@${commit}`);
+    return path;
+  };
+  const prior = pendingFetches.get(key);
+  const pending = prior ? prior.then(run, run) : run();
+  pendingFetches.set(key, pending);
+  try { return await pending; }
+  finally { if (pendingFetches.get(key) === pending) pendingFetches.delete(key); }
 }
 
 async function main() {
