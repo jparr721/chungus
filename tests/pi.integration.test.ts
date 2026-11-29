@@ -30,7 +30,8 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     allowModelNetwork: false, refreshOnCreate: false });
   const provider = "chungus-fixture-faux";
   const cost = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 };
-  const faux = fauxProvider({ provider, models: [{ id: "base", cost }, { id: "worker", reasoning: true, cost }] });
+  const faux = fauxProvider({ provider, models: [{ id: "base", cost }, { id: "worker", reasoning: true, cost },
+    { id: "small-window", contextWindow: 40_000, cost }] });
   runtime.registerNativeProvider(faux.provider);
   const registry = new ModelRegistry(runtime);
   const host = createPiSession(registry, registry.find(provider, "base")!, "off");
@@ -102,6 +103,34 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     createPiRoleRunner(host, context, undefined, true)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
       signal: context.signal }));
   assert.equal((await providerFailure.result).state, "infra_error");
+
+  // Transient provider failures are recovered exactly as standalone Pi's AgentSession does by default:
+  // drop the failed reply, back off, continue; at most three consecutive retries (pi-coding-agent retry defaults).
+  const quick = { maxRetries: 3, baseDelayMs: 1, maxAgentDelayMs: 5 };
+  const throttled = () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 rate limit exceeded, retry later" });
+  const retrySeen: Message[][] = [];
+  const recordRetry = (reply: ReturnType<typeof fauxAssistantMessage>): FauxResponseFactory => (context) => {
+    retrySeen.push(structuredClone(context.messages)); return reply; };
+  faux.setResponses([recordRetry(throttled()), recordRetry(fauxAssistantMessage("recovered"))]);
+  const recovered = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
+    createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+      signal: context.signal }));
+  const recoveredResult = await recovered.result;
+  assert.equal(recoveredResult.state, "completed", JSON.stringify(recoveredResult.summary));
+  assert.equal(recoveredResult.summary, "recovered");
+  assert.equal(retrySeen.length, 2);
+  assert.ok(!retrySeen[1]!.some((message) => message.role === "assistant"), "the failed reply is not sent back to the model");
+  const recoveredEvents = (await readFile(join(recovered.directory, "events.jsonl"), "utf8")).trim().split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.deepEqual(recoveredEvents.filter(({ type }) => type === "provider_retry").map(({ attempt }) => attempt), [1]);
+
+  faux.setResponses([throttled(), throttled(), throttled(), throttled(), fauxAssistantMessage("never reached")]);
+  const callsBefore = faux.state.callCount;
+  const exhausted = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
+    createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+      signal: context.signal }));
+  assert.equal((await exhausted.result).state, "infra_error");
+  assert.equal(faux.state.callCount - callsBefore, 4, "one request and three retries, like standalone Pi");
 
   // Real native classifier registry path using a locally scripted provider, not the chat faux transport.
   const classifierProvider = "chungus-fixture-classifier";
@@ -202,6 +231,25 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.match(patch, /\+budgeted/);
   assert.equal((cappedResult.summary as { candidateSha256: string }).candidateSha256, sha256(patch));
   assert.equal(await readFile(original, "utf8"), "before\n");
+
+  // A long role keeps working past its context window: the oldest tool outputs are masked, like Pi's compaction trigger.
+  const bigTools: RoleTools = [{ name: "big_read", label: "Read a large file", description: "Return a large offline observation",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+    execute: async (id) => ({ content: [{ type: "text", text: `${id} ` + "y".repeat(40_000) }], details: {} }) }];
+  const windowRequests: Message[][] = [];
+  const windowReply = (reply: ReturnType<typeof fauxAssistantMessage>): FauxResponseFactory =>
+    (context) => { windowRequests.push(structuredClone(context.messages)); return reply; };
+  faux.setResponses(["w1", "w2", "w3"].map((id) => windowReply(fauxAssistantMessage(fauxToolCall("big_read", {}, { id }), { stopReason: "toolUse" })))
+    .concat(windowReply(fauxAssistantMessage("read everything"))));
+  const windowRun = await startRun("pi-task-driven", parseConfig({ output }), {}, async (context) => {
+    const runner = createPiRoleRunner(host, context, { roles: { worker: { provider, id: "small-window" } } }, true);
+    return runner({ role: "worker:1", cwd: output, prompt: "Read the files", instructions: [], tools: bigTools, signal: context.signal });
+  });
+  const windowResult = await windowRun.result;
+  assert.equal(windowResult.state, "completed", JSON.stringify(windowResult.summary));
+  const last = JSON.stringify(windowRequests.at(-1));
+  assert.match(last, /Observation masked/);
+  assert.match(last, /w3 y{100}/, "the newest tool output reaches the model intact");
 
   // A provider failure explains itself in the run outcome without leaking credentials.
   faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "401 Incorrect API key provided: sk-proj-abc123SECRET" })]);

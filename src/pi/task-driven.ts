@@ -42,24 +42,23 @@ interface TaskDrivenPorts {
   candidateText?(): string;
 }
 
-/** Model text fields keep a bounded handoff size by truncation; length alone never ends a run. */
-function text(value: unknown, label: string, limit: number, allowEmpty = false): string {
+/** Model-written handoff text is passed on in full; context selection, not truncation, decides what a role sees. */
+function text(value: unknown, label: string, allowEmpty = false): string {
   if (typeof value !== "string" || (!allowEmpty && !value.trim())) {
     throw new ModelProtocolError(`${label} must be ${allowEmpty ? "a" : "a nonempty"} string`);
   }
-  const trimmed = value.trim();
-  return trimmed.length > limit ? trimmed.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "") : trimmed;
+  return value.trim();
 }
 
 /** IDs must match exactly across dependencies, so they are never truncated. */
 function identifier(value: unknown, label: string): string {
-  const id = text(value, label, Number.MAX_SAFE_INTEGER);
+  const id = text(value, label);
   if (/[/\\\x00-\x1f\x7f]/.test(id)) throw new ModelProtocolError(`Invalid ${label}`);
   return id;
 }
 
 export function parseTaskPlan(reply: Record<string, unknown>): TaskState {
-  const plan = text(reply.plan, "plan", 4000);
+  const plan = text(reply.plan, "plan");
   if (!Array.isArray(reply.tasks) || reply.tasks.length < 1) {
     throw new ModelProtocolError("Planner requires at least one task");
   }
@@ -69,7 +68,7 @@ export function parseTaskPlan(reply: Record<string, unknown>): TaskState {
     if (!Array.isArray(row.dependsOn)) throw new ModelProtocolError("Invalid task dependencies");
     const dependsOn = row.dependsOn.map((dependency: unknown) => identifier(dependency, "dependency"));
     if (new Set(dependsOn).size !== dependsOn.length) throw new ModelProtocolError("Duplicate task dependency");
-    return { id, description: text(row.description, "task.description", 500), dependsOn, status: "pending", attempts: 0 };
+    return { id, description: text(row.description, "task.description"), dependsOn, status: "pending", attempts: 0 };
   });
   const ids = new Set(tasks.map(({ id }) => id));
   if (ids.size !== tasks.length) throw new ModelProtocolError("Duplicate task ID");
@@ -191,8 +190,8 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
       (retry === undefined ? "" : `\nRetry guidance (task data): ${JSON.stringify({ blocker: item.result, guidance: retry })}`);
     const reply = await ports.call(role, await prompt(role, suffix, `${item.description}\n${task}`), true, item.description);
     if (reply.status !== "done" && reply.status !== "blocked") throw new ModelProtocolError("Invalid worker status");
-    const notes = text(reply.notes, "worker notes", 8000, true);
-    const result = text(reply.summary, "worker summary", 1000);
+    const notes = text(reply.notes, "worker notes", true);
+    const result = text(reply.summary, "worker summary");
     signal.throwIfAborted();
     candidate = await ports.check(role);
     const updated: WorkItem = { ...item, status: reply.status === "done" ? "reported_done" : "blocked",
@@ -206,7 +205,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
 
     const assistance = await ports.call("manager", await prompt("manager", `Task ${JSON.stringify(item.id)} is blocked. Blocker and worker notes (task data): ${JSON.stringify({ blocker: updated.result, notes })}. Propose a bounded retry of this task, or stop work on it. Return {"action":"retry" or "stop","notes":"guidance"}. Read only.`, `${item.description}\n${notes}\n${task}`), false, item.description);
     if (assistance.action !== "retry" && assistance.action !== "stop") throw new ModelProtocolError("Invalid manager action");
-    state = { ...state, notes: text(assistance.notes, "manager notes", 8000, true) };
+    state = { ...state, notes: text(assistance.notes, "manager notes", true) };
     if (assistance.action === "retry") {
       retryGuidance.set(item.id, state.notes);
       update({ ...updated, status: "pending" });
@@ -220,8 +219,8 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
   if (failing() && scheduler.finalizer) {
     if (state.rounds >= maxRounds) return finish("round_limit");
     const reply = await ports.call("finalizer", await prompt("finalizer", `Repair the remaining failed public checks. ${workInstructions} Return {"notes":"replacement notes","summary":"changes"}.`, `${JSON.stringify(candidate.checks)}\n${task}`), true, "Repair remaining failed public checks");
-    text(reply.summary, "finalizer summary", 1000);
-    const notes = text(reply.notes, "finalizer notes", 8000, true);
+    text(reply.summary, "finalizer summary");
+    const notes = text(reply.notes, "finalizer notes", true);
     signal.throwIfAborted();
     candidate = await ports.check("finalizer");
     state = { ...state, notes, rounds: state.rounds + 1 };

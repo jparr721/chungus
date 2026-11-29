@@ -3,6 +3,7 @@ import { mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { ModelProtocolError, modelReplyRecord, parseModelJson } from "../model-protocol.ts";
+import { DESIGN_ROUNDS } from "../config.ts";
 import type { Config, Mode, RepoPolicy } from "../config.ts";
 import { activeContextQuery, compactObservations, contextArtifact, retrieveContext } from "../context.ts";
 import type { ContextArtifact } from "../context.ts";
@@ -15,7 +16,7 @@ import { createRepositoryChecker } from "../verification/repository.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
 import { createPiRoleRunner, sessionForRole } from "./session.ts";
 import type { PiSession, RoleSessionInput, RunRole } from "./session.ts";
-import { bounded, repositoryTools } from "./tools.ts";
+import { bounded, OUTPUT_LIMIT, repositoryTools } from "./tools.ts";
 import { runTaskDriven } from "./task-driven.ts";
 import { openRepository, resolveRepository } from "./workspace.ts";
 import type { RepositorySource } from "./workspace.ts";
@@ -63,11 +64,12 @@ function field(reply: Record<string, unknown>, name: string): string {
   return value;
 }
 
-function tasksOf(reply: Record<string, unknown>): string[] {
-  if (!Array.isArray(reply.tasks) || reply.tasks.length > 12 || reply.tasks.some((task) => typeof task !== "string" || !task.trim())) {
-    throw new ModelProtocolError("Role reply requires up to twelve nonempty task strings");
+/** Like the GVS5H reference parser: keep the first twelve tasks rather than reject a longer list. */
+export function parseGvs5hTasks(reply: Record<string, unknown>): string[] {
+  if (!Array.isArray(reply.tasks) || reply.tasks.some((task) => typeof task !== "string" || !task.trim())) {
+    throw new ModelProtocolError("Role reply requires a list of nonempty task strings");
   }
-  return reply.tasks.map((task: string) => bounded(task, 500));
+  return reply.tasks.slice(0, 12) as string[];
 }
 
 function gateStatus(checks: readonly RepoCheckResult[]): "unverified" | "pass" | "fail" {
@@ -217,7 +219,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     const useContext = role !== "standard" && contextPolicy !== undefined;
     const tools = repositoryTools(workspace, writable, () => {
       signal.throwIfAborted();
-      // Tool calls are unbounded unless a budget is configured; model calls are always bounded by maxCalls.
+      // Tool calls, like model calls, are unbounded unless a budget is configured.
       const remaining = shared !== undefined ? shared - slotToolCalls++
         : policy.maxToolCallsPerRole !== undefined ? policy.maxToolCallsPerRole - roleToolCalls++ : Infinity;
       if (remaining <= 0) {
@@ -287,7 +289,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   async function scaffold(): Promise<string> {
     const planned = parseReply(await call("planner", `${task}\nReturn {"plan":"strategy","tasks":["task"]}. Read only.`, false, host), "planner");
     plan = bounded(field(planned, "plan"), 4000);
-    tasks = tasksOf(planned);
+    tasks = parseGvs5hTasks(planned);
     await ledger("planner");
     const brainstorm = parseReply(await call("brainstormer", `${modelContext()}\nReturn {"notes":"alternative approaches and pitfalls"}. Read only.`, false, host), "brainstormer");
     notes = bounded(field(brainstorm, "notes"), 8000);
@@ -297,13 +299,13 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     for (;;) {
       const next = parseReply(await call("manager", `${modelContext()}\nReturn {"action":"continue" or "done","next":"one concrete task, or empty if done","tasks":["remaining task"]}. Read only.`, false, host), "manager");
       if (next.action !== "continue" && next.action !== "done") throw new ModelProtocolError("Invalid manager action");
-      tasks = tasksOf(next);
+      tasks = parseGvs5hTasks(next);
       const assignment = field(next, "next").trim();
       await ledger("manager");
       if (next.action === "done" && committed?.files.length && checkedDigest === committed.digest && gateStatus(evidence) !== "fail") {
         return gateStatus(evidence) === "pass" ? "manager_done" : "manager_done_unverified";
       }
-      if (rounds >= config.maxRounds) break;
+      if (rounds >= (config.maxRounds ?? DESIGN_ROUNDS)) break;
       const work = assignment || (next.action === "done" ? "Finish the task and repair any required checks." : tasks[0]);
       if (!work || work.toLowerCase() === previous) {
         termination = work ? "repeat" : "no_next_task";
@@ -334,13 +336,13 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
       await checkCandidate("standard");
       if (mode === "pi-single-budgeted") {
         rounds = 1;
-        while (rounds < config.maxRounds && (gateStatus(evidence) === "fail" || !committed?.files.length || (rounds === 1 && config.singleReview !== false))) {
+        while (rounds < (config.maxRounds ?? DESIGN_ROUNDS) && (gateStatus(evidence) === "fail" || !committed?.files.length || (rounds === 1 && config.singleReview !== false))) {
           const repairing = gateStatus(evidence) === "fail" || !committed?.files.length;
           const previous = committed?.digest;
           const role = `standard:${repairing ? "repair" : "review"}-${++rounds}`;
           const instruction = repairing ? "Continue repairing your previous candidate." : "Review your previous candidate for correctness and edge cases; improve it only if needed.";
           reply = await call(role, `${task}\n${instruction} ${JSON.stringify({
-            previousReply: bounded(reply, 8000), checks: evidence.map(({ id, status, exitCode, output }) => ({ id, status, exitCode, output: bounded(output, 2000) })),
+            previousReply: reply, checks: evidence.map(({ id, status, exitCode, output }) => ({ id, status, exitCode, output: bounded(output, OUTPUT_LIMIT) })),
           })}`, true);
           await checkCandidate(role);
           if (committed?.digest === previous) break;
@@ -363,9 +365,10 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
       }
       const candidate = () => ({ digest: checkedDigest ?? base.digest, changed: Boolean(committed?.files.length),
         checks: evidence.map(({ id, status, exitCode, output }) => ({ id, status, exitCode,
-          ...(status === "pass" ? {} : { output: bounded(output, 2000) }) })) });
+          ...(status === "pass" ? {} : { output: bounded(output, OUTPUT_LIMIT) }) })) });
       if (termination !== "routed_standard") {
-        const result = await runTaskDriven(task, config.maxRounds, candidate(), context.signal, {
+        // Task-driven scheduling ends on its own once every task is reported done or has used its bounded retries.
+        const result = await runTaskDriven(task, config.maxRounds ?? Infinity, candidate(), context.signal, {
           async call(role, prompt, writable, focus) { return parseReply(await call(role, prompt, writable, host, focus), role); },
           async check(role) { await checkCandidate(role); return candidate(); },
           rank,

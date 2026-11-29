@@ -229,3 +229,106 @@ test("cancellation and invalid input IDs stop before dispatch", async (t) => {
   assert.equal(result.state, "completed");
   assert.equal(events.filter(({ type }) => type === "inference_start").length, 0);
 });
+
+// Jev's catalog window is 64,000 tokens and TypeSafe documents no per-request question cap, so the only
+// real bound on one decision request is the classifier's own context window.
+function windowedHost(contextWindow: number, seen: string[][]): PiSession {
+  const adapter = host((context) => {
+    const ids = (context.state.candidates as { id: string }[]).map(({ id }) => id);
+    seen.push(ids);
+    return nativeResult(Object.fromEntries(ids.map((_, i) => [`item_${i}`, { type: "bool" as const, probability: 0.75 }])));
+  });
+  const registry = adapter.registry!;
+  const findOfType = registry.findOfType.bind(registry);
+  return { ...adapter, registry: { ...registry,
+    findOfType: (type: string, provider: string, id: string) => {
+      const model = findOfType(type as "classifier", provider, id);
+      return model && { ...model, contextWindow };
+    } } } as unknown as PiSession;
+}
+
+test("a decision larger than one request is split across requests that each fit the classifier window", async (t) => {
+  const many = Array.from({ length: 80 }, (_, i) => ({ id: `c${i}`, text: `observation ${i} `.repeat(40) }));
+  const seen: string[][] = [];
+  const { result, events } = await fixture(t, async (run) => {
+    const rank = createDecisionRanker(windowedHost(8000, seen), run, { ...nativePolicy, maxCalls: undefined })!;
+    const scores = await rank("context_relevance", query, many, signal);
+    assert.deepEqual(Object.keys(scores), many.map(({ id }) => id), "every candidate is scored by the model");
+    assert.ok(Object.values(scores).every((value) => value === 0.75));
+  }, 1000);
+  assert.equal(result.state, "completed");
+  assert.ok(seen.length > 1, "the decision needed more than one request");
+  assert.deepEqual(seen.flat(), many.map(({ id }) => id), "each candidate is asked about exactly once, in order");
+  assert.deepEqual(events.filter(({ type }) => type === "decision").map(({ reason }) => reason), ["model"]);
+});
+
+test("decisions have no call cap unless one is configured", async (t) => {
+  const seen: string[][] = [];
+  const { result, events } = await fixture(t, async (run) => {
+    const rank = createDecisionRanker(windowedHost(64_000, seen), run, parseConfig({ research: {
+      decision: { mode: "native-classifier", model: { provider: "fixture", id: "native" } } } }).research!.decision)!;
+    for (let i = 0; i < 40; i++) await rank("next_action", `query ${i}`, candidates, signal);
+  }, 1000);
+  assert.equal(result.state, "completed");
+  assert.equal(seen.length, 40);
+  assert.ok(events.filter(({ type }) => type === "decision").every(({ reason }) => reason === "model"));
+});
+
+test("only a single candidate the classifier cannot read at all falls back, and the reason is recorded", async (t) => {
+  const seen: string[][] = [];
+  const { result, events } = await fixture(t, async (run) => {
+    const rank = createDecisionRanker(windowedHost(1000, seen), run, { ...nativePolicy, maxCalls: undefined })!;
+    assert.deepEqual(await rank("context_relevance", query, [...candidates, { id: "huge", text: "x".repeat(20_000) }], signal), {});
+  }, 1000);
+  assert.equal(result.state, "completed");
+  assert.equal(seen.length, 0, "no request is sent that cannot fit");
+  assert.deepEqual(events.filter(({ type }) => type === "decision").map(({ reason }) => reason), ["context_window"]);
+});
+
+test("a failed decision request is an infrastructure error, never a silent heuristic fallback", async (t) => {
+  // Pi's classifier returns provider failures (401, exhausted credit, 429, network) as stopReason "error".
+  const failing = host(() => ({ ...nativeResult({}), usage: undefined, stopReason: "error" as const,
+    errorMessage: "System One API error (401): invalid API key" }));
+  const { result, events } = await fixture(t, async (run) => {
+    const rank = createDecisionRanker(failing, run, nativePolicy)!;
+    await rank("context_relevance", query, candidates, signal);
+  });
+  assert.equal(result.state, "infra_error");
+  assert.match(String((result.summary as { reason?: unknown }).reason ?? ""), /Decision model request failed: System One API error \(401\)/);
+  assert.equal(events.filter(({ type }) => type === "decision").length, 0);
+});
+
+test("an answered but malformed classifier reply is a recorded fallback", async (t) => {
+  // The provider answered and billed (usage present) but Pi rejected the answers.
+  const malformed = host(() => ({ ...nativeResult({}), stopReason: "error" as const,
+    errorMessage: "System One API did not return an answer for item_1" }));
+  const { result, events } = await fixture(t, async (run) => {
+    const rank = createDecisionRanker(malformed, run, nativePolicy)!;
+    assert.deepEqual(await rank("context_relevance", query, candidates, signal), {});
+  });
+  assert.equal(result.state, "completed");
+  assert.deepEqual(events.filter(({ type }) => type === "decision").map(({ reason }) => reason), ["invalid_response"]);
+});
+
+test("a transient decision failure is retried like standalone Pi, and a persistent one stops the trial", async (t) => {
+  const quick = { maxRetries: 3, baseDelayMs: 1, maxAgentDelayMs: 5 };
+  const throttled = { ...nativeResult({}), usage: undefined, stopReason: "error" as const, errorMessage: "System One API error (429): rate limit exceeded" };
+  let calls = 0;
+  const flaky = host(() => ++calls === 1 ? throttled : nativeResult());
+  const { result, events } = await fixture(t, async (run) => {
+    const rank = createDecisionRanker(flaky, run, nativePolicy, quick)!;
+    assert.deepEqual(await rank("context_relevance", query, candidates, signal), { a: 0.2, b: 0.9 });
+  });
+  assert.equal(result.state, "completed");
+  assert.equal(calls, 2);
+  assert.deepEqual(events.filter(({ type }) => type === "provider_retry").map(({ attempt }) => attempt), [1]);
+  assert.deepEqual(events.filter(({ type }) => type === "decision").map(({ reason }) => reason), ["model"]);
+
+  let persistent = 0;
+  const down = host(() => { persistent++; return throttled; });
+  const stopped = await fixture(t, async (run) => {
+    await createDecisionRanker(down, run, nativePolicy, quick)!("context_relevance", query, candidates, signal);
+  });
+  assert.equal(stopped.result.state, "infra_error");
+  assert.equal(persistent, 4, "one request and three retries");
+});

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import chungus from "../extensions/index.ts";
-import { benchmarkAssets, LCB_SMOKE, preparationEnvironment, validatePreparedSmoke, runHarborDiagnosticPhases } from "../extensions/native-benchmark.ts";
+import { benchmarkAssets, HARBOR_DIAGNOSTIC, LCB_SMOKE, preparationEnvironment, validatePreparedSmoke, runHarborDiagnosticPhases, runHarborBenchmarkPhases } from "../extensions/native-benchmark.ts";
 import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborDiagnosticHandle } from "../extensions/native-benchmark.ts";
 import { prepare } from "../research/round2/benchmark/prepare.ts";
 import { sha256 } from "../src/storage/runs.ts";
@@ -75,7 +75,7 @@ function fakePi(approve: boolean, model = "fixture-luna") {
   } as unknown as ExtensionAPI;
   const ctx = { hasUI: true, cwd: "/fixture", thinkingLevel: "medium", model: { provider: "openai", id: model },
     modelRegistry: { streamSimple() { throw new Error("offline fixture must not make model requests"); },
-      async getApiKeyForProvider(provider: string) { return provider === "openai" ? "saved-login-key" : undefined; } },
+      async getApiKeyForProvider(provider: string) { return provider === "openai" ? "saved-login-key" : provider === "typesafe" ? "saved-typesafe-key" : undefined; } },
     ui: { confirm: async (_title: string, value: string) => { confirmations.push(value); return approve; },
       notify(value: string) { notifications.push(value); }, setStatus() {}, setWidget(_key: string, lines?: string[]) { if (lines) widgets.push(lines); } },
   } as unknown as ExtensionCommandContext;
@@ -100,7 +100,7 @@ test("interactive Pi launches a paired diagnostic only after validated model sel
   const result = new Promise<Awaited<HarborDiagnosticHandle["result"]>>(resolve => { finish = resolve; });
   chungus(fake.pi, { startDiagnostic: options => {
     starts++;
-    assert.equal(options.calls, 20);
+    assert.equal(options.calls, undefined);
     assert.equal(options.version, "fixture-version");
     // The key comes from Pi's own OpenAI login; no environment variable is needed.
     assert.equal(options.apiKey, "saved-login-key");
@@ -141,6 +141,17 @@ test("Harbor phases run in order and only forward the configured key to live inf
   assert.deepEqual(blocked, ["prepare", "controls"]);
   await assert.rejects(runHarborDiagnosticPhases({ ...options, environment: { PATH: "/fixture" },
     run: async () => { throw new Error("must not run"); } }), /API key/);
+});
+
+test("the paired diagnostic has no model-turn limit unless one is requested", async () => {
+  const prepared: string[][] = [];
+  const { calls: _calls, ...unlimited } = { directory: "/fixture/run", release: "/fixture/release", version: "fixture", calls: 20 };
+  await runHarborDiagnosticPhases({ ...unlimited, environment: { PATH: "/fixture", OPENAI_API_KEY: "fixture-key" },
+    signal: new AbortController().signal, onStage() {},
+    run: async (phase, args) => { if (phase === "prepare") prepared.push([...args]); } });
+  assert.equal(prepared.length, 1);
+  assert.ok(!prepared[0]!.includes("--calls"), "no turn budget is frozen into the plan");
+  assert.equal(HARBOR_DIAGNOSTIC.calls, undefined);
 });
 
 test("SWE-rebench command only checks reviewed readiness; missing corpus cannot dispatch or approve inference", async () => {
@@ -253,4 +264,46 @@ test("readiness reports incompatible tasks without preventing assessment of a pr
   assert.equal(reviews, 1);
   assert.match(fake.notifications.at(-1)!, /3\/24 control tasks/);
   assert.equal(fake.confirmations.length, 0);
+});
+
+test("the full benchmark prepares, asks with the exact trial count, runs controls, and only then spends", async () => {
+  const phases: { phase: string; args: readonly string[]; env: NodeJS.ProcessEnv }[] = [];
+  const asked: unknown[] = [];
+  const options = { directory: "/fixture/run", release: "/fixture/release", version: "baseline", attempts: 2, parallel: 4,
+    environment: { PATH: "/fixture", OTHER_SECRET: "must-not-forward" }, openaiKey: "openai-key", decisionKey: "typesafe-key",
+    signal: new AbortController().signal, onStage() {},
+    confirm: async (plan: unknown) => { asked.push(plan); return true; },
+    run: async (phase: string, args: readonly string[], env: NodeJS.ProcessEnv) => {
+      phases.push({ phase, args, env });
+      return phase === "prepare" ? JSON.stringify({ tasks: 24, conditions: 21, attempts: 2, trials: 1008 }) : "";
+    } };
+  assert.equal(await runHarborBenchmarkPhases(options), "finished");
+  assert.deepEqual(phases.map(({ phase }) => phase), ["prepare", "controls", "live"]);
+  assert.deepEqual(asked, [{ tasks: 24, conditions: 21, attempts: 2, trials: 1008 }]);
+  assert.ok(phases[0]!.args.includes("--attempts") && phases[1]!.args.includes("--parallel") && phases[2]!.args.includes("--confirm-live"));
+  for (const { phase, env } of phases) {
+    assert.equal(env.OPENAI_API_KEY, phase === "live" ? "openai-key" : undefined);
+    assert.equal(env.TYPESAFE_API_KEY, phase === "live" ? "typesafe-key" : undefined);
+    assert.equal(env.OTHER_SECRET, undefined);
+  }
+  phases.length = 0;
+  assert.equal(await runHarborBenchmarkPhases({ ...options, confirm: async () => false }), "declined");
+  assert.deepEqual(phases.map(({ phase }) => phase), ["prepare"]);
+  await assert.rejects(runHarborBenchmarkPhases({ ...options, decisionKey: undefined }), /TypeSafe/);
+});
+
+test("the full benchmark command needs explicit attempts and parallelism and uses Pi's OpenAI and TypeSafe logins", async () => {
+  const fake = fakePi(true, "gpt-6-luna");
+  const started: Record<string, unknown>[] = [];
+  chungus(fake.pi, { startBenchmarkFull: options => {
+    started.push(options as unknown as Record<string, unknown>);
+    return { directory: "/fixture/full", result: new Promise(() => {}), cancel() {} };
+  } });
+  await fake.handlers.get("chungus")!("benchmark swe-rebench full --parallel 4", fake.ctx);
+  assert.equal(started.length, 0);
+  assert.match(fake.notifications.at(-1)!, /--attempts/);
+  await fake.handlers.get("chungus")!("benchmark swe-rebench full --attempts 3 --parallel 4 --version baseline", fake.ctx);
+  assert.equal(started.length, 1);
+  assert.deepEqual([started[0]!.attempts, started[0]!.parallel, started[0]!.version, started[0]!.apiKey, started[0]!.decisionKey],
+    [3, 4, "baseline", "saved-login-key", "saved-typesafe-key"]);
 });

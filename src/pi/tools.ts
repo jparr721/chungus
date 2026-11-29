@@ -4,7 +4,8 @@ import type { TSchema } from "typebox";
 import type { RoleTools } from "./session.ts";
 import type { RepositoryWorkspace } from "./workspace.ts";
 
-const OUTPUT_LIMIT = 14_000;
+/** One tool result, matching native Pi's own 50 KB tool-output truncation. Longer content is paged. */
+export const OUTPUT_LIMIT = 51_200;
 const PAGE_BODY_LIMIT = OUTPUT_LIMIT - 256;
 // Display width of one matching line; the full line is always available through repo_read.
 const MATCH_LINE_CHARS = 400;

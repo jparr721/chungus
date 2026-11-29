@@ -1,6 +1,7 @@
 """Harbor's native lifecycle, with Chungus as the reviewed diagnostic agent."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -47,20 +48,33 @@ class ChungusPi(Pi):
     # endpoint, so the agent phase's network allowlist omits api.openai.com.
     capabilities = AgentCapabilities(reasoning_effort=True, base_url=True)
 
-    def __init__(self, *args, package_root, version_label, calls, **kwargs):
+    def __init__(self, *args, package_root, version_label, calls, task_id=TASK_ID, base_commit=BASE,
+                 mode="pi-task-driven", condition=None, config_file=None, decision_key_env=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.package_root = Path(package_root).resolve()
         self.version_label = version_label
         self.calls = calls
+        # The benchmark names the task, mode and configuration; the paired diagnostic uses these defaults.
+        self.base_commit = base_commit
+        self.mode = mode
+        self.condition = condition or mode
+        self.config_text = None if config_file is None else Path(config_file).read_text()
+        # Only this one extra credential (the decision model's) is forwarded into the trial.
+        self.decision_key_env = decision_key_env
+        if not mode.startswith("pi-") or (decision_key_env is not None and not decision_key_env.endswith("_API_KEY")):
+            raise ValueError("Expected a repository mode and a provider API-key variable")
         if self.model_name != MODEL or self.options.reasoning_effort != "medium":
             raise ValueError("The reviewed diagnostic uses Luna medium")
-        if type(calls) is not int or not 1 <= calls <= 1000:
-            raise ValueError("The diagnostic requires an explicit matched model-call budget")
+        # None means no model-turn limit for either arm.
+        if calls is not None and (type(calls) is not int or calls < 1):
+            raise ValueError("A model-call budget, if given, must be a positive integer")
         scope_bytes = (self.package_root / "research/round2/benchmark/swe-rebench-control-cohort.json").read_bytes()
         if hashlib.sha256(scope_bytes).hexdigest() != "e5896a29596d4ce412fa22a8aaf057a9ceeab64d29d448fd3c401277b8adaf8d":
             raise ValueError("Reviewed task scope changed")
         scope = json.loads(scope_bytes)
-        self.task = next(row for row in scope["tasks"] if row["id"] == TASK_ID)
+        self.task = next((row for row in scope["tasks"] if row["id"] == task_id), None)
+        if self.task is None:
+            raise ValueError("Task is outside the reviewed cohort")
 
     @staticmethod
     def name():
@@ -90,25 +104,35 @@ class ChungusPi(Pi):
 
     async def run(self, instruction, environment, context):
         if hashlib.sha256(instruction.encode()).hexdigest() != self.task["statementSha256"]:
-            raise ValueError("Instruction is outside the reviewed diagnostic")
+            raise ValueError("Instruction differs from the reviewed task statement")
         repo = (await self.exec_as_agent(environment, command="git rev-parse --show-toplevel")).stdout.strip()
         if not repo.startswith("/") or not repo or "\n" in repo:
             raise ValueError("Expected the official Harbor checkout")
-        if (await self.exec_as_agent(environment, command="git rev-parse --verify HEAD", cwd=repo)).stdout.strip() != BASE:
+        if (await self.exec_as_agent(environment, command="git rev-parse --verify HEAD", cwd=repo)).stdout.strip() != self.base_commit:
             raise ValueError("Unexpected source commit")
         await self._upload_config_text(environment, content=instruction,
             remote_path=f"{REMOTE}/task.md", filename="task.md")
+        if self.config_text is not None:
+            await self._upload_config_text(environment, content=self.config_text,
+                remote_path=f"{REMOTE}/condition.json", filename="condition.json")
         log_dir = str(self.environment_logs_dir)
         args = ["node", f"{REMOTE}/dist/src/harbor-diagnostic.js", "--repo", repo, "--task", f"{REMOTE}/task.md",
                 "--output", f"{REMOTE}/runs", "--logs", log_dir, "--version", self.version_label,
-                "--calls", str(self.calls), "--live"]
-        # Harbor resolves the provider credential through its existing agent
-        # auth flow. No credential is copied into a package or result file.
-        await self.exec_as_agent(environment, command=". ~/.nvm/nvm.sh; " + shlex.join(args),
-            cwd=repo, env=dict(self.model_connection.env))
+                "--task-id", self.task["id"], "--base", self.base_commit, "--mode", self.mode, "--condition", self.condition,
+                *([] if self.config_text is None else ["--config", f"{REMOTE}/condition.json"]),
+                *([] if self.calls is None else ["--calls", str(self.calls)]), "--live"]
+        # Harbor resolves the main provider credential through its agent auth flow; the decision
+        # model's key comes from the runner's environment. No credential is written to a file.
+        env = dict(self.model_connection.env)
+        if self.decision_key_env is not None:
+            key = os.environ.get(self.decision_key_env, "").strip()
+            if not key:
+                raise ValueError(f"{self.decision_key_env} is required for this configuration")
+            env[self.decision_key_env] = key
+        await self.exec_as_agent(environment, command=". ~/.nvm/nvm.sh; " + shlex.join(args), cwd=repo, env=env)
         patch = shlex.quote(f"{log_dir}/chungus-candidate.patch")
         await self.exec_as_agent(environment, cwd=repo, command=(
-            f"test \"$(git rev-parse --verify HEAD)\" = {BASE} && "
+            f"test \"$(git rev-parse --verify HEAD)\" = {self.base_commit} && "
             f"if test -s {patch}; then git apply --check --index -- {patch} && git apply --index -- {patch}; fi"
         ))
         # Harbor now runs the unchanged official verifier.
@@ -118,9 +142,9 @@ class ChungusPi(Pi):
         if not path.is_file():
             return
         receipt = json.loads(path.read_text())
-        if (receipt.get("taskId"), receipt.get("baseCommit"), receipt.get("model"),
+        if (receipt.get("taskId"), receipt.get("baseCommit"), receipt.get("condition"), receipt.get("mode"), receipt.get("model"),
                 receipt.get("thinking"), receipt.get("budgetCalls"), receipt.get("version")) != (
-                TASK_ID, BASE, MODEL, "medium", self.calls, self.version_label):
+                self.task["id"], self.base_commit, self.condition, self.mode, MODEL, "medium", self.calls, self.version_label):
             raise ValueError("Chungus usage receipt identity changed")
         context.metadata = {**(context.metadata or {}), "chungus": receipt}
         usage = receipt.get("usage")

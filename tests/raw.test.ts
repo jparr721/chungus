@@ -65,6 +65,24 @@ test("single-budgeted starts from exactly the paper single request and repairs o
     { digest: sha256(good), parent: sha256(bad), role: "single_repair" }]);
 });
 
+test("without a round setting, budgeted repair keeps its default and task-driven has no round cap", async () => {
+  const repair = fixture("single-budgeted", [answer(bad), answer(good)], { maxRounds: undefined });
+  assert.equal((await repair.run()).candidate.code, good);
+  const tasks = Array.from({ length: 12 }, (_, i) => ({ id: `t${i}`, description: `Step ${i}`, dependsOn: [] }));
+  const planned = fixture("task-driven-raw", [JSON.stringify({ plan: "Plan", tasks }), ...tasks.map(() => worker(good))],
+    { maxRounds: undefined });
+  const result = await planned.run();
+  assert.equal(result.rounds, 12);
+  assert.equal(result.termination, "tasks_done");
+});
+
+test("without a model-call budget, budgeted single-role repair still runs", async () => {
+  const f = fixture("single-budgeted", [answer(bad), answer(good)], { maxCalls: undefined });
+  const result = await f.run();
+  assert.equal(result.calls, 2);
+  assert.equal(result.candidate.code, good);
+});
+
 test("repair-only control can stop after public pass or when no public samples can run", async () => {
   const passed = fixture("single-budgeted", [answer(good)], { singleReview: false });
   assert.equal((await passed.run()).calls, 1);

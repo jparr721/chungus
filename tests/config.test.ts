@@ -11,6 +11,8 @@ test("existing policy configurations do not enable research interventions or ove
 
 test("no wall-clock, role, check or tool-call ceiling applies unless explicitly configured", () => {
   const config = parseConfig({ repo: { allowedPaths: ["src"], checks: [{ id: "unit", argv: ["make", "test"] }] } });
+  assert.equal(config.maxCalls, undefined);
+  assert.equal(config.maxRounds, undefined);
   assert.equal(config.timeoutMs, undefined);
   assert.equal(config.repo?.roleTimeoutMs, undefined);
   assert.equal(config.repo?.checks[0]?.timeoutMs, undefined);
@@ -22,6 +24,8 @@ test("no wall-clock, role, check or tool-call ceiling applies unless explicitly 
 
 test("explicit deadlines, tool budgets and handoff budgets have no arbitrary ceilings", () => {
   const day = 24 * 60 * 60 * 1000;
+  assert.equal(parseConfig({ maxCalls: 5000 }).maxCalls, 5000);
+  assert.equal(parseConfig({ maxRounds: 500 }).maxRounds, 500);
   const config = parseConfig({ timeoutMs: day, research: { context: { maxChars: 5_000_000 } },
     repo: { allowedPaths: ["src"], roleTimeoutMs: day, maxToolCallsPerRole: 5000, maxToolCallsPerSlot: 100_000,
       checks: [{ id: "unit", argv: ["make", "test"], timeoutMs: day }] } });

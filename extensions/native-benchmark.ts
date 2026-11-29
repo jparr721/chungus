@@ -267,7 +267,9 @@ export interface SweRebenchControlHandle {
 }
 
 export const HARBOR_DIAGNOSTIC = Object.freeze({
-  provider: "openai", model: "gpt-6-luna", thinking: "medium", calls: 20,
+  provider: "openai", model: "gpt-6-luna", thinking: "medium",
+  // No default model-turn limit: both arms run until they finish unless --calls is given.
+  calls: undefined as number | undefined,
   task: "ludo-technologies__pyscn-500",
 });
 export interface HarborDiagnosticHandle {
@@ -281,7 +283,7 @@ type PhaseRunner = (phase: DiagnosticPhase, args: readonly string[], env: NodeJS
 
 /** No credential is passed to either preparation or the no-model controls. */
 export async function runHarborDiagnosticPhases(options: {
-  directory: string; release: string; version: string; calls: number; environment: NodeJS.ProcessEnv;
+  directory: string; release: string; version: string; calls?: number; environment: NodeJS.ProcessEnv;
   signal: AbortSignal; onStage: (line: string) => void; run: PhaseRunner;
 }): Promise<void> {
   const { directory, release, version, calls, signal, onStage, run, environment } = options;
@@ -290,7 +292,8 @@ export async function runHarborDiagnosticPhases(options: {
   const env = preparationEnvironment(environment);
   signal.throwIfAborted();
   onStage("Preparing the reviewed SWE-rebench diagnostic");
-  await run("prepare", ["--release", release, "--output", directory, "--version", version, "--calls", String(calls)], env, signal);
+  await run("prepare", ["--release", release, "--output", directory, "--version", version,
+    ...(calls === undefined ? [] : ["--calls", String(calls)])], env, signal);
   signal.throwIfAborted();
   onStage("Validating the official no-model controls");
   await run("controls", ["--output", directory], env, signal);
@@ -303,12 +306,13 @@ export async function runHarborDiagnosticPhases(options: {
  * the standalone driver supports. Harbor, not the active Pi conversation,
  * owns the two independent trials and the official grader. */
 export function startNativeHarborDiagnostic(options: {
-  version: string; calls: number; onStage: (line: string) => void;
+  version: string; calls?: number; onStage: (line: string) => void;
   /** The OpenAI key Pi resolved from its own login; falls back to OPENAI_API_KEY. */
   apiKey?: string;
 }): HarborDiagnosticHandle {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(options.version) || !Number.isSafeInteger(options.calls)
-    || options.calls < 1 || options.calls > 1000) throw new Error("Invalid diagnostic version or model-turn budget");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(options.version) ||
+      (options.calls !== undefined && (!Number.isSafeInteger(options.calls) || options.calls < 1)))
+    throw new Error("Invalid diagnostic version or model-turn budget");
   const helper = "research/round2/benchmark/harbor_pair.py";
   const root = benchmarkRoot(import.meta.dirname, [helper, "research/round2/benchmark/harbor_agent.py",
     "research/round2/benchmark/harbor-report.mjs", "dist/src/harbor-diagnostic.js", "dist/src/harbor-bun.lock"]);
@@ -364,6 +368,88 @@ export function startNativeHarborDiagnostic(options: {
     return { report };
   })();
   return { directory, result, cancel: () => controller.abort(new DOMException("Diagnostic cancelled", "AbortError")) };
+}
+
+export interface HarborBenchmarkPlan { readonly tasks: number; readonly conditions: number; readonly attempts: number; readonly trials: number }
+type BenchmarkPhaseRunner = (phase: DiagnosticPhase, args: readonly string[], env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<string>;
+
+/** Full benchmark: prepare (no model calls), confirm the exact trial count, run the official controls
+ * (no model calls), then the paid trials. Only the live phase receives the provider keys. */
+export async function runHarborBenchmarkPhases(options: {
+  directory: string; release: string; version: string; attempts: number; parallel: number; environment: NodeJS.ProcessEnv;
+  openaiKey?: string; decisionKey?: string; signal: AbortSignal; onStage: (line: string) => void;
+  confirm: (plan: HarborBenchmarkPlan) => Promise<boolean>; run: BenchmarkPhaseRunner;
+}): Promise<"declined" | "finished"> {
+  const { directory, release, version, attempts, parallel, signal, onStage, run } = options;
+  if (!options.openaiKey?.trim()) throw new Error("No OpenAI API key: log in to OpenAI in Pi (/login). No paid attempts started.");
+  if (!options.decisionKey?.trim()) throw new Error("No TypeSafe API key: log in to TypeSafe in Pi (/login typesafe). No paid attempts started.");
+  const env = preparationEnvironment(options.environment);
+  onStage("Preparing every reviewed task and configuration (no model calls)");
+  const plan = JSON.parse(await run("prepare", ["--release", release, "--output", directory, "--version", version,
+    "--attempts", String(attempts)], env, signal)) as HarborBenchmarkPlan;
+  signal.throwIfAborted();
+  if (!await options.confirm(plan)) return "declined";
+  onStage("Running the official controls for every task (no model calls)");
+  await run("controls", ["--output", directory, "--parallel", String(parallel)], env, signal);
+  signal.throwIfAborted();
+  onStage("Controls finished. Starting the paid benchmark trials.");
+  await run("live", ["--output", directory, "--parallel", String(parallel), "--confirm-live"],
+    { ...env, OPENAI_API_KEY: options.openaiKey, TYPESAFE_API_KEY: options.decisionKey }, signal);
+  return "finished";
+}
+
+/** Every reviewed task × every configuration × attempts, through Harbor with the official grader. */
+export function startNativeHarborBenchmark(options: {
+  version: string; attempts: number; parallel: number; apiKey?: string; decisionKey?: string;
+  onStage: (line: string) => void; confirm: (plan: HarborBenchmarkPlan) => Promise<boolean>;
+}): HarborDiagnosticHandle {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(options.version) || !Number.isSafeInteger(options.attempts) || options.attempts < 1 ||
+      !Number.isSafeInteger(options.parallel) || options.parallel < 1) throw new Error("Invalid version, attempts or parallelism");
+  const helper = "research/round2/benchmark/harbor_benchmark.py";
+  const root = benchmarkRoot(import.meta.dirname, [helper, "research/round2/benchmark/harbor_agent.py", "research/round2/benchmark/harbor-conditions.mjs",
+    "dist/src/harbor-diagnostic.js", "dist/src/harbor-bun.lock"]);
+  const cache = join(homedir(), ".cache", "chungus", "benchmarks");
+  const directory = join(cache, "swe-rebench-july-2026", "benchmarks", options.version + "-" + randomUUID().slice(0, 8));
+  const controller = new AbortController();
+  const result = (async () => {
+    const python = await harborPython();
+    const outcome = await runHarborBenchmarkPhases({ directory, release: join(cache, "swe-rebench-07-2026"), version: options.version,
+      attempts: options.attempts, parallel: options.parallel, environment: process.env, openaiKey: options.apiKey,
+      decisionKey: options.decisionKey, signal: controller.signal, onStage: options.onStage, confirm: options.confirm,
+      run: (phase, args, env, signal) => new Promise<string>((resolvePromise, reject) => {
+        signal.throwIfAborted();
+        const child = spawn(python, ["-B", join(root, helper), phase, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+        let buffer = "", last = "", stderr = "", launchError: Error | undefined;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        child.stdout.on("data", (chunk: Buffer) => {
+          const lines = (buffer + chunk.toString("utf8")).split("\n");
+          buffer = lines.pop()!.slice(-65536);
+          for (const line of lines) {
+            if (line.trim()) last = line.trim();
+            if (/^(control |controls: |trial \d+\/\d+ |trial \S+ could not run|report: )/.test(line.trim())) options.onStage(textLine(line));
+          }
+        });
+        child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-4096); });
+        const cancel = () => { child.kill("SIGTERM"); timer = setTimeout(() => child.kill("SIGKILL"), 35000).unref(); };
+        signal.addEventListener("abort", cancel, { once: true });
+        if (signal.aborted) cancel();
+        child.once("error", error => { launchError = error; });
+        child.once("close", code => {
+          signal.removeEventListener("abort", cancel);
+          if (timer) clearTimeout(timer);
+          if (signal.aborted) { reject(signal.reason); return; }
+          if (launchError) { reject(new Error("Could not start the Harbor benchmark")); return; }
+          if (code !== 0) { reject(new Error(`Harbor benchmark ${phase} failed: ${textLine(stderr.split("\n").filter(Boolean).at(-1) ?? "see the run directory")}`)); return; }
+          resolvePromise(buffer.trim() || last);
+        });
+      }),
+    });
+    if (outcome === "declined") throw new Error("Benchmark not started. No paid attempts ran.");
+    const report = join(directory, "report.html");
+    if (!existsSync(report)) throw new Error("Harbor finished without a benchmark report");
+    return { report };
+  })();
+  return { directory, result, cancel: () => controller.abort(new DOMException("Benchmark cancelled", "AbortError")) };
 }
 
 /** Run only the fixed, reviewed no-model Harbor controls. No inference keys,

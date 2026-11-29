@@ -8,6 +8,17 @@ import { BudgetExhausted, startRun, waitForRun } from "../src/run.ts";
 import type { RunHandle, RunOutcome } from "../src/run.ts";
 import { sha256 } from "../src/storage/runs.ts";
 
+test("a run without a configured model-call budget is not stopped by a default cap", async (t) => {
+  const output = await mkdtemp(join(tmpdir(), "chungus-unbounded-calls-"));
+  t.after(() => rm(output, { recursive: true, force: true }));
+  const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) => {
+    for (let i = 0; i < 60; i++) await context.dispatch("worker", async () => ({}), () => ({}));
+    return "done";
+  });
+  const result = await run.result;
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+});
+
 test("benchmark wait helper propagates an early cancellation and removes settled listeners", async () => {
   let cancelled = 0;
   const outcome: RunOutcome = { state: "completed", id: "fixture", mode: "single", directory: "/fixture", summary: {} };

@@ -49,15 +49,17 @@ export function requirePrimaryLcbCohort(cohort, expectedTasks) {
   return cohort;
 }
 
-export function buildStudies(base, kind, settings = {}) {
+/** `localChecks` applies the requirements of the local study path (dollar ceiling, pinned check
+ * sandbox, public checks). Harbor runs tasks in their own environment with the official grader. */
+export function buildStudies(base, kind, settings = {}, { localChecks = true } = {}) {
   if (kind !== "swe" && kind !== "lcb") throw new Error("Expected a reviewed LCB or SWE preparation");
-  if (!Number.isFinite(base.maxCostUsd) || base.maxCostUsd <= 0) throw new Error("Set a positive explicit maxCostUsd");
-  integer(base.maxCalls, "maxCalls", 1, 1000);
+  if (localChecks && (!Number.isFinite(base.maxCostUsd) || base.maxCostUsd <= 0)) throw new Error("Set a positive explicit maxCostUsd");
+  if (base.maxCalls !== undefined) integer(base.maxCalls, "maxCalls", 1, Number.MAX_SAFE_INTEGER);
   // A token ceiling is optional: cached input re-sent by multi-call arms would otherwise bind first.
   if (base.maxTokens !== undefined) integer(base.maxTokens, "maxTokens", 1, 1_000_000_000);
-  if (!/@sha256:[a-f0-9]{64}$/.test(base.sandbox?.image ?? "")) throw new Error("Use a preloaded sandbox image pinned by digest");
+  if (localChecks && !/@sha256:[a-f0-9]{64}$/.test(base.sandbox?.image ?? "")) throw new Error("Use a preloaded sandbox image pinned by digest");
   if (Object.keys(base.models?.roles ?? {}).length) throw new Error("Base must not override role models");
-  if (kind === "swe" && (!base.repo?.allowedPaths?.length || !base.repo?.checks?.length))
+  if (localChecks && kind === "swe" && (!base.repo?.allowedPaths?.length || !base.repo?.checks?.length))
     throw new Error("Use a reviewed local repository policy with real public checks");
 
   const s = {
@@ -66,7 +68,9 @@ export function buildStudies(base, kind, settings = {}) {
     recentObservations: integer(settings.recentObservations ?? 2, "recentObservations", 0, 100),
     retrievalLimit: integer(settings.retrievalLimit ?? 3, "retrievalLimit", 1, 16),
     threshold: rate(settings.threshold ?? 0.6, "threshold"),
-    decisionMaxCalls: integer(settings.decisionMaxCalls ?? 12, "decisionMaxCalls", 1, 1000),
+    // Opt-in cap on decision-model requests; absent means every decision goes to the model.
+    decisionMaxCalls: settings.decisionMaxCalls === undefined ? undefined
+      : integer(settings.decisionMaxCalls, "decisionMaxCalls", 1, Number.MAX_SAFE_INTEGER),
     notesChars: integer(settings.notesChars ?? 600, "notesChars", 100, 4000),
     summaryChars: integer(settings.summaryChars ?? 300, "summaryChars", 50, 1000),
     minCostSaving: rate(settings.minCostSaving ?? 0.10, "minCostSaving"),
@@ -93,7 +97,7 @@ export function buildStudies(base, kind, settings = {}) {
     context: { selection: "full", compaction: "off", retrieve: false,
       maxChars: s.maxChars, observationChars: s.observationChars, recentObservations: s.recentObservations,
       retrievalLimit: s.retrievalLimit, minScore: s.threshold },
-    decision: { mode: "disabled", maxCalls: s.decisionMaxCalls, threshold: s.threshold },
+    decision: { mode: "disabled", ...(s.decisionMaxCalls === undefined ? {} : { maxCalls: s.decisionMaxCalls }), threshold: s.threshold },
   };
   const mode = kind === "swe" ? "pi-task-driven" : "task-driven-raw";
   const variant = (id, change, from = full, variantMode = mode) => {
@@ -163,7 +167,7 @@ export function buildStudies(base, kind, settings = {}) {
 
   if (decisionModel) {
     const paid = r => { r.decision = { mode: decisionMode, model: clone(decisionModel),
-      maxCalls: s.decisionMaxCalls, threshold: s.threshold }; };
+      ...(s.decisionMaxCalls === undefined ? {} : { maxCalls: s.decisionMaxCalls }), threshold: s.threshold }; };
     const ranked = variant("decision-selection", r => { paid(r); r.context.selection = "decision"; }, selectedRecall.config);
     const decisionContext = kind === "swe" ? [compactRecall,
       variant("decision-selection", r => { paid(r); r.context.selection = "decision"; }, compactRecall.config),
@@ -190,6 +194,34 @@ export function buildStudies(base, kind, settings = {}) {
   return groups;
 }
 
+/** Every repository research configuration exactly once (identical configurations under several
+ * study names are merged), plus standalone Pi, and each study's comparisons in terms of those IDs.
+ * Configurations carry no call, round, time or cost ceiling. */
+export function benchmarkConditions(settings = {}) {
+  const groups = buildStudies({}, "swe", settings, { localChecks: false });
+  const canonical = new Map(), alias = new Map();
+  const conditions = [{ id: "native-pi", mode: "native-pi", config: null }];
+  for (const group of groups) for (const condition of group.conditions) {
+    const config = JSON.parse(JSON.stringify(condition.config));
+    const key = JSON.stringify([condition.mode, config]);
+    if (!canonical.has(key)) {
+      canonical.set(key, condition.id);
+      conditions.push({ id: condition.id, mode: condition.mode, config });
+    }
+    alias.set(`${group.id}:${condition.id}`, canonical.get(key));
+  }
+  if (new Set(conditions.map(({ id }) => id)).size !== conditions.length) throw new Error("Two different configurations share an ID");
+  const named = (group, id) => alias.get(`${group.id}:${id}`);
+  const studies = groups.map(group => ({ id: group.id, question: group.question,
+    conditions: [...new Set(group.conditions.map(({ id }) => named(group, id)))],
+    comparisons: group.comparisons.map(({ baseline, condition }) => ({ baseline: named(group, baseline), condition: named(group, condition) })) }));
+  const capability = studies.find(({ id }) => id === "capability");
+  studies.unshift({ id: "versus-native-pi", question: "How does each Chungus mode compare with standalone Pi on the same tasks?",
+    conditions: ["native-pi", ...capability.conditions],
+    comparisons: capability.conditions.map(condition => ({ baseline: "native-pi", condition })) });
+  return { conditions, studies };
+}
+
 export async function prepareStudy(input, output, settings = {}) {
   const source = await realpath(input);
   const manifest = await readJson(join(source, "manifest.json"));
@@ -197,7 +229,7 @@ export async function prepareStudy(input, output, settings = {}) {
   const base = await readJson(join(source, "conditions.json"));
   if (manifest.schemaVersion !== 1 || manifest.graderId !== index.graderId ||
       !Array.isArray(manifest.tasks) || !manifest.tasks.length || !Array.isArray(index.tasks)) throw new Error("Not a prepared reviewed manifest");
-  const repetitions = integer(manifest.repetitions, "repetitions", 1, 100);
+  const repetitions = integer(manifest.repetitions, "repetitions", 1, Number.MAX_SAFE_INTEGER);
   const ids = new Set(manifest.tasks.map(t => t.id));
   if (ids.size !== manifest.tasks.length || index.tasks.length !== ids.size || new Set(index.tasks.map(t => t.id)).size !== ids.size ||
       index.tasks.some(t => !ids.has(t.id))) throw new Error("Grading index differs from task set");
@@ -211,7 +243,6 @@ export async function prepareStudy(input, output, settings = {}) {
     tasks.push({ task: { ...task, ...(task.repo ? { repo: resolve(source, task.repo) } : {}) }, bytes });
   }
   const groups = buildStudies(base, index.kind, settings);
-  if (groups.some(g => g.conditions.length * tasks.length * repetitions > 10000)) throw new Error("A study exceeds the benchmark attempt limit");
   const phase = settings.phase ?? "screening";
   if (!["screening", "confirmatory"].includes(phase)) throw new Error("Invalid study phase");
   if (index.kind === "lcb" && (phase === "confirmatory" || index.cohort?.purpose === "primary")) requirePrimaryLcbCohort(index.cohort, index.tasks);

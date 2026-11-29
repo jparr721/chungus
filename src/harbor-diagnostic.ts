@@ -1,11 +1,14 @@
 // The first live comparison is deliberately scoped to the reviewed ordinary
 // engineering smoke task, not a generic benchmark-agent entry point.
+import { existsSync } from "node:fs";
 import { copyFile, mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { parseConfig, record } from "./config.ts";
+import { parseConfig, parseMode, record } from "./config.ts";
 import { startRepository } from "./pi/repository.ts";
+import type { RepositoryMode } from "./pi/repository.ts";
+import { WHOLE_REPOSITORY } from "./pi/workspace.ts";
 import { createPiSession, resolvePiSession } from "./pi/session.ts";
 import { waitForRun } from "./run.ts";
 import { atomicWrite, sha256, sha256File } from "./storage/runs.ts";
@@ -38,29 +41,73 @@ export function diagnosticUsage(events: readonly unknown[]) {
     decisionCalls: usage.decisionCallsStarted, decisionCostUsd: usage.decisionCostUsd, elapsedMs: usage.elapsedMs };
 }
 
+/** How each decision was made (model, cache, or a recorded fallback reason), so a decision configuration
+ * that mostly fell back cannot pass for one that used the decision model. */
+export function decisionOutcomes(events: readonly unknown[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const event of events) {
+    if (!event || typeof event !== "object") continue;
+    const { type, reason } = event as Record<string, unknown>;
+    if (type === "decision" && typeof reason === "string") counts[reason] = (counts[reason] ?? 0) + 1;
+  }
+  return counts;
+}
+
+/** The run store lives in the trial container, which Harbor deletes; keep its event log in the mounted logs. */
+export async function preserveRunEvidence(runDirectory: string, logs: string): Promise<void> {
+  const source = join(runDirectory, "events.jsonl");
+  if (existsSync(source)) await copyFile(source, join(logs, "chungus-events.jsonl"));
+}
+
+/** Plain Chungus orchestration for the paired comparison: the research scheduler settings, but no
+ * context-selection or tool-output-masking treatment, and no call, round or time cap unless --calls is given. */
+export function diagnosticConfig(research: Record<string, unknown>, output: string, calls?: number) {
+  const { maxCalls: _calls, maxRounds: _rounds, timeoutMs: _timeout, research: policy, ...base } = research;
+  const { context: _context, ...withoutContext } = record(policy ?? {}, "research policy");
+  return parseConfig({ ...base, research: withoutContext, output, ...(calls === undefined ? {} : { maxCalls: calls }),
+    repo: WHOLE_REPOSITORY_POLICY, models: { default: LUNA } });
+}
+
+// No hidden verifier or model-chosen commands are passed to Chungus; the official verifier grades.
+// Like native Pi, Chungus may edit anything in the repository.
+const WHOLE_REPOSITORY_POLICY = { allowedPaths: [WHOLE_REPOSITORY], protectedPaths: [], checks: [] };
+const LUNA = { provider: "openai", id: "gpt-6-luna", thinkingLevel: diagnosticTask.thinking };
+
+/** One benchmark configuration (from benchmarkConditions) on a Harbor task: its own research settings,
+ * the whole repository, Luna as the main model, and no call cap unless --calls is given. */
+export function benchmarkConfig(condition: Record<string, unknown>, output: string, calls?: number) {
+  return parseConfig({ ...condition, output, ...(calls === undefined ? {} : { maxCalls: calls }),
+    repo: WHOLE_REPOSITORY_POLICY, models: { default: LUNA } });
+}
+
 async function main() {
   const { values } = parseArgs({ options: { repo: { type: "string" }, task: { type: "string" },
     output: { type: "string" }, logs: { type: "string" }, version: { type: "string" },
-    calls: { type: "string" }, live: { type: "boolean" } }, strict: true });
+    calls: { type: "string" }, live: { type: "boolean" },
+    // Benchmark runs name the task, mode and configuration; the paired diagnostic uses its defaults.
+    "task-id": { type: "string" }, base: { type: "string" }, mode: { type: "string" },
+    condition: { type: "string" }, config: { type: "string" } }, strict: true });
   if (!values.live || !values.repo || !values.task || !values.output || !values.logs || !values.version)
-    throw new Error("Use the reviewed Harbor diagnostic with explicit live consent");
-  const calls = Number(values.calls);
-  if (!Number.isSafeInteger(calls) || calls < 1 || calls > 1000) throw new Error("An explicit matched call budget is required");
+    throw new Error("Use the reviewed Harbor run with explicit live consent");
+  // Optional: without --calls there is no model-turn limit.
+  const calls = values.calls === undefined ? undefined : Number(values.calls);
+  if (calls !== undefined && (!Number.isSafeInteger(calls) || calls < 1)) throw new Error("--calls must be a positive integer");
+  const taskId = values["task-id"] ?? diagnosticTask.id, baseCommit = values.base ?? diagnosticTask.baseCommit;
+  const mode = parseMode(values.mode ?? "pi-task-driven");
+  if (!mode.startsWith("pi-")) throw new Error("Harbor runs a repository mode");
+  const condition = values.condition ?? mode;
   const root = resolve(import.meta.dirname, "../..");
   const scopeBytes = await readFile(join(root, "research/round2/benchmark/swe-rebench-control-cohort.json"));
   if (sha256(scopeBytes) !== scopeSha256) throw new Error("Frozen ordinary task scope changed");
   const scope = JSON.parse(scopeBytes.toString("utf8"));
-  const expected = scope.tasks.find((row: { id: string }) => row.id === diagnosticTask.id);
+  const expected = scope.tasks.find((row: { id: string }) => row.id === taskId);
   const task = await readFile(values.task, "utf8");
-  if (!expected || sha256(task) !== expected.statementSha256) throw new Error("Not the reviewed diagnostic task");
+  if (!expected || sha256(task) !== expected.statementSha256) throw new Error("Task statement differs from the reviewed cohort");
   const logs = resolve(values.logs);
   await mkdir(logs, { recursive: true, mode: 0o700 });
-  const config = parseConfig({ ...JSON.parse(await readFile(join(root, "configs/research.json"), "utf8")),
-    output: resolve(values.output), maxCalls: calls,
-    // No hidden verifier or model-chosen commands are passed to Chungus.
-    // The pilot uses official post-run grading only.
-    repo: { allowedPaths: ["internal", "cmd", "pkg"], protectedPaths: [".github"], checks: [] },
-    models: { default: { provider: "openai", id: "gpt-6-luna", thinkingLevel: diagnosticTask.thinking } } });
+  const config = values.config
+    ? benchmarkConfig(record(JSON.parse(await readFile(values.config, "utf8")), "benchmark condition"), resolve(values.output), calls)
+    : diagnosticConfig(JSON.parse(await readFile(join(root, "configs/research.json"), "utf8")), resolve(values.output), calls);
   const controller = new AbortController();
   const cancel = () => controller.abort();
   process.on("SIGTERM", cancel);
@@ -72,17 +119,19 @@ async function main() {
     const model = registry.find("openai", "gpt-6-luna");
     if (!model || VERSION !== "1.7.0") throw new Error("Expected pinned Pi and Luna model");
     const pi = resolvePiSession(createPiSession(registry, model, "medium"), config.models?.default);
-    const result = await waitForRun(startRepository("pi-task-driven", config, { repo: values.repo, task, pi,
-      expectedBaseCommit: diagnosticTask.baseCommit, harbor: true }), controller.signal);
+    const result = await waitForRun(startRepository(mode as RepositoryMode, config, { repo: values.repo, task, pi,
+      expectedBaseCommit: baseCommit, harbor: true }), controller.signal);
+    await preserveRunEvidence(result.directory, logs);
     const events = await readBenchmarkEvents(result.directory);
     const usage = events ? diagnosticUsage(events.events) : null;
+    const decisions = events ? decisionOutcomes(events.events) : null;
     const summary = record(result.summary, "diagnostic outcome");
     const candidateSha256 = typeof summary.candidateSha256 === "string" ? summary.candidateSha256 : null;
     // The run store lives in the trial container; keep the failure reason in the mounted logs.
     const reason = typeof summary.reason === "string" ? summary.reason : null;
     await atomicWrite(join(logs, "chungus-usage.json"), JSON.stringify({ version: values.version, piVersion: VERSION,
-      taskId: diagnosticTask.id, baseCommit: diagnosticTask.baseCommit, model: diagnosticTask.model, thinking: diagnosticTask.thinking,
-      budgetCalls: calls, state: result.state, reason, candidateSha256, usage }) + "\n");
+      taskId, baseCommit, condition, mode, model: diagnosticTask.model, thinking: diagnosticTask.thinking,
+      budgetCalls: calls ?? null, state: result.state, reason, candidateSha256, usage, decisions }) + "\n");
     if (!["completed", "budget_exhausted"].includes(result.state))
       throw new Error(`Chungus did not settle a diagnostic attempt (${result.state}${reason ? `: ${reason}` : ""})`);
     if (candidateSha256 !== null) {

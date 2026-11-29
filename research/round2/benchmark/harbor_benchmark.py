@@ -1,0 +1,355 @@
+"""Full SWE-rebench benchmark through Harbor: every reviewed task x every configuration x attempts.
+
+Preparation and the official controls make no model calls. Live trials run only on tasks whose
+controls pass (untouched repository scores 0, reference fix scores 1), and only with --confirm-live.
+Each trial runs in the task's own container and is graded by its unchanged official verifier.
+"""
+import argparse
+import asyncio
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import warnings
+
+from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig
+from harbor.models.trial.result import TrialResult
+from harbor.trial.trial import Trial
+
+from harbor_agent import MODEL, PI_VERSION
+from harbor_pair import NO_AGENT_DEADLINE_SEC, NO_DEADLINES, VERSION_PATTERN, derived_package, implementation_identity as base_identity, reward
+from inspect_swe_rebench import tree_digest
+from run_swe_rebench_controls import load_scope, require_docker, validate_source
+
+ROOT = Path(__file__).resolve().parents[3]
+BENCHMARK = ROOT / "research/round2/benchmark"
+SCOPE = BENCHMARK / "swe-rebench-control-cohort.json"
+INFERENCE_HOST = "api.openai.com"
+# The chosen decision model: TypeSafe's Jev through Pi's native classifier interface.
+DECISION_MODEL = {"provider": "typesafe", "id": "jev-latest"}
+DECISION_HOST = "api.typesafe.ai"
+DECISION_KEY_ENV = "TYPESAFE_API_KEY"
+# Adaptive effort chooses among Luna's own supported reasoning levels, read from Pi's catalog.
+CONDITION_SETTINGS = {"decisionModel": DECISION_MODEL, "decisionMode": "native-classifier",
+                      "effortLevelsFor": {"provider": "openai", "id": "gpt-6-luna"}}
+CHUNGUS_AGENT = "chungus-pi-diagnostic"
+
+
+def implementation_identity(root):
+    entries = [["base", base_identity(root)]]
+    for name in ("harbor_benchmark.py", "study.mjs", "harbor-conditions.mjs"):
+        entries.append([name, hashlib.sha256((BENCHMARK / name).read_bytes()).hexdigest()])
+    return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
+
+
+def generate_conditions():
+    result = subprocess.run(["node", str(BENCHMARK / "harbor-conditions.mjs"), json.dumps(CONDITION_SETTINGS)],
+                            cwd=ROOT, check=True, capture_output=True, text=True)
+    return json.loads(result.stdout)
+
+
+def prepare(release, output, version, attempts, calls=None):
+    if not VERSION_PATTERN.fullmatch(version) or attempts < 1 or (calls is not None and calls < 1):
+        raise ValueError("Provide a version label, a positive number of attempts and, optionally, a positive turn budget")
+    if output.exists() or output.is_relative_to(release):
+        raise ValueError("Use a new run directory outside the benchmark download")
+    scope = load_scope(SCOPE)
+    inventory = validate_source(release, scope)
+    implementation = implementation_identity(ROOT)
+    generated = generate_conditions()
+    output.mkdir(parents=True, mode=0o700)
+    tasks = []
+    for row in scope["tasks"]:
+        package = output / "tasks" / row["id"] / "package"
+        package.parent.mkdir(parents=True)
+        task, checksum = derived_package(release, package, row)
+        tasks.append({"id": row["id"], "scope": row["scope"], "baseCommit": inventory[row["id"]]["baseCommit"],
+                      "taskName": task.name, "taskChecksum": checksum, "taskTreeSha256": tree_digest(package),
+                      "package": package.relative_to(output).as_posix()})
+    conditions = []
+    (output / "conditions").mkdir()
+    for condition in generated["conditions"]:
+        entry = {"id": condition["id"], "mode": condition["mode"], "configFile": None, "configSha256": None, "decision": False}
+        if condition["config"] is not None:
+            text = json.dumps(condition["config"], indent=2) + "\n"
+            path = output / "conditions" / f"{condition['id']}.json"
+            path.write_text(text)
+            decision = condition["config"].get("research", {}).get("decision", {}).get("mode")
+            entry.update(configFile=path.relative_to(output).as_posix(), configSha256=hashlib.sha256(text.encode()).hexdigest(),
+                         decision=decision in ("native-classifier", "chat-json"))
+        conditions.append(entry)
+    plan = {"schemaVersion": 1, "dataset": scope["dataset"], "revision": scope["revision"], "releasePath": str(release),
+            "version": version, "implementationSha256": implementation, "piVersion": PI_VERSION, "model": MODEL,
+            "thinking": "medium", "decisionModel": DECISION_MODEL, "attempts": attempts, "budgetCalls": calls,
+            "timeoutSec": None, "tasks": tasks, "conditions": conditions, "studies": generated["studies"]}
+    (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
+    return plan
+
+
+def load_plan(output):
+    plan = json.loads((output / "plan.json").read_text())
+    if implementation_identity(ROOT) != plan["implementationSha256"]:
+        raise ValueError("The implementation changed since preparation; prepare a new run")
+    return plan
+
+
+def trial_config(output, plan, task, condition, attempt):
+    options = {"version": PI_VERSION, "reasoning_effort": "medium",
+               **({} if plan["budgetCalls"] is None else {"max_turns": plan["budgetCalls"]})}
+    timeouts = {"override_timeout_sec": NO_AGENT_DEADLINE_SEC, "override_setup_timeout_sec": NO_AGENT_DEADLINE_SEC}
+    if condition["mode"] == "native-pi":
+        agent = AgentConfig(import_path="harbor_agent:NativePi", model_name=MODEL, kwargs=options, **timeouts)
+    else:
+        kwargs = {**options, "package_root": str(ROOT), "version_label": plan["version"], "calls": plan["budgetCalls"],
+                  "task_id": task["id"], "base_commit": task["baseCommit"], "mode": condition["mode"],
+                  "condition": condition["id"], "config_file": str(output / condition["configFile"]),
+                  "decision_key_env": DECISION_KEY_ENV if condition["decision"] else None}
+        # An explicit allowlist replaces Harbor's automatic inference host, so both hosts are named.
+        hosts = [INFERENCE_HOST, DECISION_HOST] if condition["decision"] else []
+        agent = AgentConfig(import_path="harbor_agent:ChungusPi", model_name=MODEL, kwargs=kwargs,
+                            extra_allowed_hosts=hosts, **timeouts)
+    # Harbor names the Docker Compose project after the trial, so the name must be unique across the whole run.
+    return TrialConfig(task=TaskConfig(path=output / task["package"]), trial_name=f"{task['id']}__{condition['id']}-{attempt}",
+                       trials_dir=output / "trials" / task["id"], agent=agent,
+                       environment=EnvironmentConfig(type="docker", delete=True, force_build=False), **NO_DEADLINES)
+
+
+def control_config(output, task, name):
+    return TrialConfig(task=TaskConfig(path=output / task["package"]), trial_name=f"{task['id']}__{name}",
+                       trials_dir=output / "trials" / task["id"] / "controls", agent=AgentConfig(name=name),
+                       environment=EnvironmentConfig(type="docker", delete=True, force_build=False), **NO_DEADLINES)
+
+
+def settled(config):
+    return (config.trials_dir / config.trial_name / "result.json").is_file()
+
+
+def work_items(output, plan, eligible):
+    """Attempt, then configuration, then task, so consecutive trials use different task images."""
+    tasks = [task for task in plan["tasks"] if task["id"] in eligible]
+    for attempt in range(1, plan["attempts"] + 1):
+        for condition in plan["conditions"]:
+            for task in tasks:
+                if not settled(trial_config(output, plan, task, condition, attempt)):
+                    yield task, condition, attempt
+
+
+def receipt(config, task, expected_agent):
+    path = config.trials_dir / config.trial_name / "result.json"
+    if not path.is_file():
+        return None
+    result = TrialResult.model_validate_json(path.read_text())
+    if result.task_checksum != task["taskChecksum"] or result.task_name != task["taskName"] or result.agent_info.name != expected_agent:
+        raise ValueError(f"Trial receipt does not match its frozen condition: {path}")
+    return result
+
+
+def seconds(phase):
+    if phase is None or phase.started_at is None or phase.finished_at is None:
+        return None
+    return (phase.finished_at - phase.started_at).total_seconds()
+
+
+def trial_row(task, condition, attempt, result):
+    agent = result.agent_result
+    return {"task": task["id"], "condition": condition["id"], "attempt": attempt, "reward": reward(result),
+            "error": result.exception_info.exception_type if result.exception_info else None,
+            "costUsd": getattr(agent, "cost_usd", None), "inputTokens": getattr(agent, "n_input_tokens", None),
+            "outputTokens": getattr(agent, "n_output_tokens", None), "agentSec": seconds(result.agent_execution),
+            # How each decision was made: by the decision model, from cache, or a recorded fallback reason.
+            "decisions": ((getattr(agent, "metadata", None) or {}).get("chungus") or {}).get("decisions")}
+
+
+async def run_trials(configs, parallel, on_done):
+    gate = asyncio.Semaphore(parallel)
+    failures = []
+
+    async def one(config, item):
+        async with gate:
+            directory = config.trials_dir / config.trial_name
+            if directory.exists():
+                # An interrupted attempt has no result: keep its files aside and run it again.
+                shutil.move(str(directory), str(directory.with_name(directory.name + f".interrupted-{os.getpid()}")))
+            try:
+                trial = await Trial.create(config)
+                await trial.run()
+            except Exception as error:  # One trial that cannot start must not abort the others in flight.
+                failures.append(f"{config.trials_dir.name}/{config.trial_name}: {type(error).__name__}: {error}")
+                print(f"trial {config.trials_dir.name}/{config.trial_name} could not run: {type(error).__name__}: {error}", flush=True)
+                return
+            on_done(config, item)
+    await asyncio.gather(*(one(config, item) for config, item in configs))
+    if failures:
+        raise RuntimeError(f"{len(failures)} trial(s) could not run; see the lines above. Settled trials are kept.")
+
+
+async def run_controls(output, parallel):
+    require_docker()
+    plan = load_plan(output)
+    pending = [(control_config(output, task, name), (task, name)) for task in plan["tasks"] for name in ("nop", "oracle")
+               if not settled(control_config(output, task, name))]
+
+    def done(config, item):
+        task, name = item
+        print(f"control {task['id']} {name}: reward {reward(receipt(config, task, name))}", flush=True)
+    await run_trials(pending, parallel, done)
+    controls = {}
+    for task in plan["tasks"]:
+        grades = {name: reward(receipt(control_config(output, task, name), task, name)) for name in ("nop", "oracle")}
+        controls[task["id"]] = {**grades, "eligible": grades == {"nop": 0, "oracle": 1}}
+    (output / "controls.json").write_text(json.dumps(controls, indent=2) + "\n")
+    eligible = sum(1 for entry in controls.values() if entry["eligible"])
+    print(f"controls: {eligible} of {len(controls)} tasks grade correctly", flush=True)
+    return controls
+
+
+def collect(output, plan):
+    rows = []
+    for task in plan["tasks"]:
+        for condition in plan["conditions"]:
+            for attempt in range(1, plan["attempts"] + 1):
+                config = trial_config(output, plan, task, condition, attempt)
+                result = receipt(config, task, "pi" if condition["mode"] == "native-pi" else CHUNGUS_AGENT)
+                if result is not None:
+                    rows.append(trial_row(task, condition, attempt, result))
+    return rows
+
+
+def mean(values):
+    known = [value for value in values if value is not None]
+    return sum(known) / len(known) if known else None
+
+
+def decision_totals(rows):
+    counted = [row.get("decisions") for row in rows if row.get("decisions")]
+    if not counted:
+        return None
+    totals = {}
+    for counts in counted:
+        for reason, count in counts.items():
+            totals[reason] = totals.get(reason, 0) + count
+    return totals
+
+
+def summarize(plan, rows):
+    conditions = {}
+    for condition in plan["conditions"]:
+        mine = [row for row in rows if row["condition"] == condition["id"]]
+        graded = [row for row in mine if row["reward"] is not None]
+        conditions[condition["id"]] = {
+            "trials": len(mine), "solved": sum(row["reward"] == 1 for row in graded), "failed": sum(row["reward"] == 0 for row in graded),
+            "errors": len(mine) - len(graded), "solveRate": (sum(row["reward"] for row in graded) / len(graded)) if graded else None,
+            "meanCostUsd": mean(row["costUsd"] for row in mine), "meanInputTokens": mean(row["inputTokens"] for row in mine),
+            "meanOutputTokens": mean(row["outputTokens"] for row in mine), "meanAgentSec": mean(row["agentSec"] for row in mine),
+            "decisions": decision_totals(mine)}
+    by_key = {(row["task"], row["attempt"], row["condition"]): row for row in rows}
+    studies = []
+    for study in plan["studies"]:
+        comparisons = []
+        for pair in study["comparisons"]:
+            paired = [(a, by_key.get((a["task"], a["attempt"], pair["condition"]))) for a in rows if a["condition"] == pair["baseline"]]
+            paired = [(a, b) for a, b in paired if b is not None and a["reward"] is not None and b["reward"] is not None]
+            costs = [(a["costUsd"], b["costUsd"]) for a, b in paired if a["costUsd"] is not None and b["costUsd"] is not None]
+            comparisons.append({**pair, "pairedTrials": len(paired),
+                                "solveRateDifference": (sum(b["reward"] - a["reward"] for a, b in paired) / len(paired)) if paired else None,
+                                "costRatio": (sum(b for _, b in costs) / sum(a for a, _ in costs)) if costs and sum(a for a, _ in costs) else None})
+        studies.append({"id": study["id"], "question": study.get("question"), "comparisons": comparisons})
+    return {"conditions": conditions, "studies": studies}
+
+
+def decisions_cell(totals):
+    if not totals:
+        return "–"
+    fallback = ", ".join(f"{reason} {count}" for reason, count in sorted(totals.items()) if reason not in ("model", "cache"))
+    return f"{totals.get('model', 0)} · {totals.get('cache', 0)} · {fallback or '0'}"
+
+
+def write_report(output, plan, rows, controls):
+    summary = {"version": plan["version"], "model": plan["model"], "decisionModel": plan["decisionModel"],
+               "attempts": plan["attempts"], "eligibleTasks": sorted(task for task, entry in controls.items() if entry["eligible"]),
+               **summarize(plan, rows)}
+    (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    fmt = lambda value, digits=3: "–" if value is None else (f"{value:.{digits}f}" if isinstance(value, float) else str(value))
+    lines = "".join(f"<tr><td>{html.escape(cid)}</td><td>{fmt(c['solveRate'])}</td><td>{c['solved']}</td><td>{c['failed']}</td>"
+                    f"<td>{c['errors']}</td><td>{fmt(c['meanCostUsd'], 4)}</td><td>{fmt(c['meanInputTokens'], 0)}</td>"
+                    f"<td>{fmt(c['meanOutputTokens'], 0)}</td><td>{fmt(c['meanAgentSec'], 0)}</td>"
+                    f"<td>{html.escape(decisions_cell(c['decisions']))}</td></tr>"
+                    for cid, c in summary["conditions"].items())
+    compare = "".join(f"<tr><td>{html.escape(s['id'])}</td><td>{html.escape(p['baseline'])}</td><td>{html.escape(p['condition'])}</td>"
+                      f"<td>{p['pairedTrials']}</td><td>{fmt(p['solveRateDifference'])}</td><td>{fmt(p['costRatio'], 2)}</td></tr>"
+                      for s in summary["studies"] for p in s["comparisons"])
+    (output / "report.html").write_text(f"""<!doctype html><meta charset="utf-8"><title>Chungus SWE-rebench benchmark</title>
+<style>body{{font:14px system-ui;margin:24px;color:#111;background:#fff}}table{{border-collapse:collapse;margin:12px 0 28px}}td,th{{border:1px solid #ccc;padding:4px 8px;text-align:right}}td:first-child,th:first-child{{text-align:left}}
+@media (prefers-color-scheme: dark){{body{{color:#eee;background:#111}}td,th{{border-color:#444}}}}</style>
+<h1>Chungus SWE-rebench benchmark · {html.escape(plan['version'])}</h1>
+<p>{len(summary['eligibleTasks'])} tasks that pass the official controls · {plan['attempts']} attempts · {html.escape(plan['model'])} medium · decision model {html.escape(plan['decisionModel']['provider'])}/{html.escape(plan['decisionModel']['id'])} · no turn, time or dollar limit. Costs are Pi catalog estimates. Errors are infrastructure or provider failures, not task failures.</p>
+<h2>By configuration</h2><table><tr><th>Configuration</th><th>Solve rate</th><th>Solved</th><th>Not solved</th><th>Errors</th><th>Mean cost $</th><th>Mean input tokens</th><th>Mean output tokens</th><th>Mean agent s</th><th>Decisions: model · cache · fallback</th></tr>{lines}</table>
+<h2>Comparisons (same task and attempt, both graded)</h2><table><tr><th>Study</th><th>Baseline</th><th>Configuration</th><th>Pairs</th><th>Solve-rate difference</th><th>Cost ratio</th></tr>{compare}</table>""")
+    return summary
+
+
+async def run_live(output, parallel):
+    require_docker()
+    plan = load_plan(output)
+    controls = json.loads((output / "controls.json").read_text())
+    eligible = [task for task, entry in controls.items() if entry["eligible"]]
+    if not eligible:
+        raise ValueError("No task passed its official controls; no model calls were made")
+    if not os.environ.get("OPENAI_API_KEY", "").strip():
+        raise ValueError("OPENAI_API_KEY is required for live trials; no model calls were made")
+    if any(condition["decision"] for condition in plan["conditions"]) and not os.environ.get(DECISION_KEY_ENV, "").strip():
+        raise ValueError(f"{DECISION_KEY_ENV} is required for the decision-model configurations; no model calls were made")
+    items = list(work_items(output, plan, eligible))
+    total = len(eligible) * len(plan["conditions"]) * plan["attempts"]
+    done_count = [total - len(items)]
+
+    def done(config, item):
+        task, condition, attempt = item
+        result = receipt(config, task, "pi" if condition["mode"] == "native-pi" else CHUNGUS_AGENT)
+        done_count[0] += 1
+        row = trial_row(task, condition, attempt, result)
+        outcome = row["error"] or ("solved" if row["reward"] == 1 else "not solved")
+        print(f"trial {done_count[0]}/{total} {task['id']} {condition['id']} attempt {attempt}: {outcome}", flush=True)
+        write_report(output, plan, collect(output, plan), controls)
+    await run_trials([(trial_config(output, plan, *item), item) for item in items], parallel, done)
+    summary = write_report(output, plan, collect(output, plan), controls)
+    print(f"report: {output / 'report.html'}", flush=True)
+    return summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=("prepare", "controls", "live", "report"))
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--release", type=Path)
+    parser.add_argument("--version")
+    parser.add_argument("--attempts", type=int)
+    parser.add_argument("--calls", type=int)
+    parser.add_argument("--parallel", type=int)
+    parser.add_argument("--confirm-live", action="store_true", help="Explicitly approve paid model calls")
+    args = parser.parse_args()
+    output = args.output.resolve()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        if args.phase == "prepare":
+            if args.release is None or args.version is None or args.attempts is None:
+                parser.error("prepare requires --release, --version and --attempts")
+            plan = prepare(args.release.resolve(), output, args.version, args.attempts, args.calls)
+            print(json.dumps({"tasks": len(plan["tasks"]), "conditions": len(plan["conditions"]), "attempts": plan["attempts"],
+                              "trials": len(plan["tasks"]) * len(plan["conditions"]) * plan["attempts"]}), flush=True)
+        elif args.phase == "report":
+            plan = load_plan(output)
+            write_report(output, plan, collect(output, plan), json.loads((output / "controls.json").read_text()))
+        else:
+            if args.parallel is None or args.parallel < 1:
+                parser.error(f"{args.phase} requires --parallel N")
+            if args.phase == "live" and not args.confirm_live:
+                parser.error("live requires --confirm-live")
+            asyncio.run(run_controls(output, args.parallel) if args.phase == "controls" else run_live(output, args.parallel))
+
+
+if __name__ == "__main__":
+    main()

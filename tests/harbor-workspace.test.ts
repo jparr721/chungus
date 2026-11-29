@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { openHarborWorkspace, resolveHarborRepository } from "../src/pi/harbor-workspace.ts";
-import { diagnosticUsage } from "../src/harbor-diagnostic.ts";
+import { decisionOutcomes, diagnosticUsage, preserveRunEvidence } from "../src/harbor-diagnostic.ts";
 
 test("Harbor preserves large trees, ordinary file changes and immutable nonregular entries", async t => {
   const root = await mkdtemp(join(tmpdir(), "chungus-native-harbor-"));
@@ -69,4 +69,45 @@ test("diagnostic usage reports cache-inclusive input and leaves unknown cost unk
   const unknown = structuredClone(events) as any[];
   delete unknown[2].usage.estimatedUsd;
   assert.equal(diagnosticUsage(unknown)?.costUsd, null);
+});
+
+test("a whole-repository write policy allows new top-level files in both workspaces, protected paths still apply", async t => {
+  const root = await mkdtemp(join(tmpdir(), "chungus-whole-repo-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, "source");
+  await mkdir(join(source, "src"), { recursive: true });
+  await mkdir(join(source, ".github"), { recursive: true });
+  await writeFile(join(source, "src", "value.txt"), "original\n");
+  await writeFile(join(source, ".github", "ci.yml"), "ci\n");
+  const git = (...args: string[]) => execFileSync("git", ["-C", source, "-c", "core.hooksPath=/dev/null",
+    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+  git("init", "--quiet");
+  git("add", "--", ".");
+  git("commit", "--quiet", "-m", "base");
+  const base = git("rev-parse", "HEAD");
+  const { openRepository, resolveRepository } = await import("../src/pi/workspace.ts");
+  const policy = { allowedPaths: ["*"], protectedPaths: [".github"] };
+  const workspaces = [await openHarborWorkspace(await resolveHarborRepository(source, base), join(root, "overlay"), policy),
+    await openRepository(await resolveRepository(source), join(root, "copy"), policy)];
+  for (const workspace of workspaces) {
+    await workspace.write("NEW_TOP_LEVEL.md", "added\n");
+    await workspace.write("src/value.txt", "edited\n");
+    await assert.rejects(workspace.write(".github/ci.yml", "changed\n"));
+    assert.deepEqual((await workspace.patch()).files, ["NEW_TOP_LEVEL.md", "src/value.txt"]);
+  }
+});
+
+test("a Harbor trial keeps the run's event log and counts how each decision was made", async (t) => {
+  const run = await mkdtemp(join(tmpdir(), "chungus-run-")), logs = await mkdtemp(join(tmpdir(), "chungus-logs-"));
+  t.after(() => Promise.all([rm(run, { recursive: true, force: true }), rm(logs, { recursive: true, force: true })]));
+  const events = [{ type: "decision", reason: "model" }, { type: "decision", reason: "model" }, { type: "decision", reason: "cache" },
+    { type: "decision", reason: "context_window" }, { type: "inference_start" }];
+  await writeFile(join(run, "events.jsonl"), events.map(event => JSON.stringify(event)).join("\n") + "\n");
+  await preserveRunEvidence(run, logs);
+  assert.equal(await readFile(join(logs, "chungus-events.jsonl"), "utf8"), await readFile(join(run, "events.jsonl"), "utf8"));
+  assert.deepEqual(decisionOutcomes(events), { model: 2, cache: 1, context_window: 1 });
+  const empty = await mkdtemp(join(tmpdir(), "chungus-run-"));
+  t.after(() => rm(empty, { recursive: true, force: true }));
+  await preserveRunEvidence(empty, logs);
 });

@@ -58,7 +58,7 @@ sys.exit(status if status >= 0 else 128 - status)
 
 type CheckOutcome =
   | { status: "pass" | "fail"; exitCode: number }
-  | { status: "timeout" | "output_limit" | "infrastructure_error"; exitCode: null };
+  | { status: "timeout" | "infrastructure_error"; exitCode: null };
 
 export type RepoCheckResult = CheckOutcome & { id: string; elapsedMs: number; output: string };
 

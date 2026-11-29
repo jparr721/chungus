@@ -16,8 +16,27 @@ To make Chungus available in later Pi sessions, run `pi install "$PWD"` from the
 
 ## SWE-rebench July 2026
 
-Launch the first paired diagnostic from interactive Pi, with the OpenAI API
-key supplied to Pi at startup and GPT-6 Luna selected at medium thinking:
+Run the full benchmark from interactive Pi with GPT-6 Luna selected at medium
+thinking, after logging in to OpenAI (`/login`) and TypeSafe (`/login typesafe`):
+
+```text
+/chungus benchmark swe-rebench full --attempts N --parallel N [--version LABEL]
+```
+
+It runs standalone Pi and every Chungus configuration, including the seven
+that use the TypeSafe Jev decision model, on each of the 24 reviewed tasks.
+Preparation makes no model calls; it then asks for confirmation with the exact
+trial count (tasks × configurations × attempts). The official no-model controls
+run next, and only tasks that pass them get paid trials. No trial has a turn,
+time or dollar limit, and no trial is re-run. Transient provider errors
+(throttling, overload, 5xx) get the same three backed-off retries standalone Pi
+makes by default, in both arms and for Jev. Pi's own logins supply both keys,
+and only the paid phase receives them. Open the reported `report.html`, or
+`summary.json` beside it, for solve rate, cost and tokens per configuration,
+plus every comparison against standalone Pi.
+
+The one-task paired diagnostic remains available, with the OpenAI API key
+from Pi's login and GPT-6 Luna selected at medium thinking:
 
 ```text
 /chungus benchmark swe-rebench run
@@ -29,8 +48,8 @@ key supplied to Pi at startup and GPT-6 Luna selected at medium thinking:
 The command prepares the reviewed task, runs the official no-model controls,
 then runs standalone Pi and Chungus in independent Harbor trials after
 confirmation. Open the reported `report.html` to see the version's results.
-The default diagnostic has 20 declared model turns per condition; optional
-`--calls N` and `--version LABEL` flags set the experiment budget and label.
+The diagnostic has no model-turn, time or dollar limit: each arm runs until it
+finishes. Optional `--calls N` sets a turn budget and `--version LABEL` a label.
 This is a one-task diagnostic, not a full SWE-rebench score. It requires
 Docker accessible from Pi and Harbor 0.27.0 on Pi's PATH.
 
@@ -95,9 +114,9 @@ Start with [configs/research.json](configs/research.json), which uses the host's
 | `research.rollback` | Whether task-driven and budgeted single-role recovery can select earlier public-valid checkpoints |
 | `singleReview` | Default `true`: allow one same-role review if no repair was needed; `false` for the repair-only comparison |
 | `publicSamplePolicy` | `strict` requires successful exit and matching output; `reference` preserves pinned GVS5H semantics (default for `gvs5h-v2`) |
-| `maxCalls`, `maxRounds`, `maxTokens`, `maxCostUsd` | Shared dispatch and round limits; optional settled usage limits |
+| `maxCalls`, `maxRounds`, `maxTokens`, `maxCostUsd` | Optional limits; unset means none. Without `maxRounds`, task-driven modes run until every task is settled, while GVS5H and the budgeted single-role controls use their design default of 10 rounds |
 | `timeoutMs`, `repo.roleTimeoutMs`, `repo.checks[].timeoutMs` | Optional wall-clock deadlines. Unset means none: a run, role or check continues until it finishes |
-| `repo.maxToolCallsPerRole`, `repo.maxToolCallsPerSlot` | Optional tool-call budgets. Unset means none; model calls are still bounded by `maxCalls` |
+| `repo.maxToolCallsPerRole`, `repo.maxToolCallsPerSlot` | Optional tool-call budgets. Unset means none |
 
 Repository workspaces have no file-count, file-size or tree-size limits, and keep symlinks and submodules as read-only entries. The check sandbox isolates programs (no network, read-only image, unprivileged user, no capabilities) but sets no process, file, memory, storage or CPU limits.
 
@@ -118,7 +137,7 @@ The `research` policies apply to task-driven modes, except rollback also applies
 
 The decision service scores supplied eligible IDs; deterministic code retains authority over scheduling, constraints and execution. Invalid scores or decision-call caps use an explicit deterministic fallback. No classifier training is needed. Compaction currently means non-destructive, source-linked masking of old tool observations, not LLM summary generation or Pi's persisted session compaction. Recent tool groups, errors, instructions and original messages are retained.
 
-`maxCalls` gates Chungus dispatches; optional `maxTokens` and `maxCostUsd` stop on settled provider usage and reject unknown usage. A single already-dispatched request can exceed these thresholds; they are not guaranteed hard spending caps. `usage.json` and events retain billed/estimated costs and unknowns separately.
+`maxCalls`, when set, gates Chungus dispatches; optional `maxTokens` and `maxCostUsd` stop on settled provider usage and reject unknown usage. A single already-dispatched request can exceed these thresholds; they are not guaranteed hard spending caps. `usage.json` and events retain billed/estimated costs and unknowns separately.
 
 ## Run the paper scaffold
 

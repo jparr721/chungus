@@ -3,13 +3,21 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildStudies, prepareStudy } from "./study.mjs";
+import { benchmarkConditions, buildStudies, prepareStudy } from "./study.mjs";
 
 const base = { maxCalls: 20, maxTokens: 200000, maxCostUsd: 1.5, maxRounds: 8, timeoutMs: 600000,
   sandbox: { image: `local-grader@sha256:${"a".repeat(64)}` }, repo: { allowedPaths: ["src"], checks: [{ id: "public", argv: ["test-runner"], timeoutMs: 60000 }] } };
 const model = { provider: "example", id: "cheap", thinkingLevel: "low" };
 const find = (groups, id) => groups.find(g => g.id === id);
 const config = (group, id) => group.conditions.find(c => c.id === id).config;
+
+test("a model-call ceiling is optional", () => {
+  const { maxCalls: _maxCalls, ...withoutCalls } = base;
+  for (const g of buildStudies(withoutCalls, "swe")) {
+    assert.equal(g.budgets.maxCalls, undefined);
+    for (const c of g.conditions) assert.equal(c.config.maxCalls, undefined);
+  }
+});
 
 test("a token ceiling is optional; the call and dollar ceilings remain the declared budget", () => {
   const { maxTokens: _maxTokens, ...withoutTokens } = base;
@@ -113,6 +121,22 @@ test("prepare copies frozen public tasks and separates grader index from conditi
   await assert.rejects(prepareStudy(input, output), /EEXIST/);
 });
 
+test("a study is not refused for its repetition count or total attempts", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chungus-study-large-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = join(root, "prepared"), output = join(root, "study");
+  await mkdir(join(input, "tasks"), { recursive: true });
+  const tasks = Array.from({ length: 30 }, (_, i) => ({ id: `case-${String(i).padStart(20, "0")}`, taskFile: `tasks/case-${String(i).padStart(20, "0")}.txt`,
+    repo: join(root, "reviewed-checkout"), baseCommit: "b".repeat(40) }));
+  for (const task of tasks) await writeFile(join(input, task.taskFile), "Ordinary maintenance task.\n");
+  await writeFile(join(input, "manifest.json"), JSON.stringify({ schemaVersion: 1, graderId: "independent", repetitions: 101, tasks, conditions: [] }));
+  await writeFile(join(input, "grader-index.json"), JSON.stringify({ kind: "swe", dataset: "reviewed", datasetRevision: "pinned", graderId: "independent",
+    tasks: tasks.map(({ id }, i) => ({ id, vendorId: `V${i}` })) }));
+  await writeFile(join(input, "conditions.json"), JSON.stringify(base));
+  const plan = await prepareStudy(input, output);
+  assert.equal(find(plan.studies, "capability").attempts, 30 * 101 * 4);
+});
+
 test("confirmatory LCB preparation blocks historical, unknown-date and partial-judge cohorts", async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "chungus-primary-study-")));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -145,4 +169,27 @@ test("confirmatory LCB preparation blocks historical, unknown-date and partial-j
   assert.deepEqual(plan.cohort, index.cohort);
   assert.equal(find(plan.studies, "capability-cost-1").nominalSettledCapUsd, 9);
   assert.equal(find(plan.studies, "capability-cost-1").comparisons.length, 10);
+});
+
+test("benchmark conditions: every research configuration once, plus standalone Pi, with Jev and Luna's own effort levels", () => {
+  const settings = { decisionModel: { provider: "typesafe", id: "jev-latest" }, decisionMode: "native-classifier",
+    effortLevels: ["off", "low", "medium", "high", "xhigh", "max"] };
+  const { conditions, studies } = benchmarkConditions(settings);
+  const ids = conditions.map(c => c.id);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.equal(ids[0], "native-pi");
+  for (const id of ["pi-standard", "pi-single-budgeted", "pi-gvs5h", "pi-task-driven", "selected", "selected-retrieval", "selected-mask",
+    "selected-mask-retrieval", "concise", "unblock", "no-manager", "no-finalizer", "decision-selection", "decision-retention",
+    "decision-both", "entry", "early-stop", "heuristic-order", "model-order", "adaptive-effort"]) assert.ok(ids.includes(id), id);
+  assert.ok(!ids.includes("full"), "the plain task-driven control appears once, as pi-task-driven");
+  assert.ok(!ids.includes("manager-cheap"), "no second chat model was chosen");
+  for (const c of conditions.filter(c => c.mode !== "native-pi")) {
+    for (const key of ["maxCalls", "maxRounds", "maxCostUsd", "maxTokens", "timeoutMs", "sandbox"]) assert.equal(c.config[key], undefined, `${c.id} ${key}`);
+    if (c.config.research?.decision?.mode === "native-classifier") assert.deepEqual(c.config.research.decision.model, settings.decisionModel);
+    assert.equal(c.config.research?.decision?.maxCalls, undefined, `${c.id} has no decision-model request cap`);
+  }
+  assert.deepEqual(conditions.find(c => c.id === "adaptive-effort").config.research.scheduler.effortLevels, settings.effortLevels);
+  const known = new Set(ids);
+  for (const s of studies) for (const { baseline, condition } of s.comparisons) assert.ok(known.has(baseline) && known.has(condition), s.id);
+  assert.ok(studies.find(s => s.id === "versus-native-pi").comparisons.every(c => c.baseline === "native-pi"));
 });

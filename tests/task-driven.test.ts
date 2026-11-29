@@ -52,23 +52,24 @@ test("planner rejects invalid, duplicate and cyclic dependencies", () => {
   for (const tasks of bad) assert.throws(() => parseTaskPlan({ plan: "valid", tasks }));
 });
 
-test("long, numerous or dotted planner output is kept, with long text truncated rather than rejected", () => {
+test("long, numerous or dotted planner output is kept in full", () => {
   const tasks = Array.from({ length: 13 }, (_, i) => ({ id: `T1.${i}`, description: "d".repeat(600),
     dependsOn: Array.from({ length: i }, (_, j) => `T1.${j}`) }));
   const state = parseTaskPlan({ plan: "p".repeat(5000), tasks });
   assert.equal(state.tasks.length, 13);
   assert.equal(state.tasks[12]?.dependsOn.length, 12);
   assert.equal(state.tasks[0]?.id, "T1.0");
-  assert.equal(state.plan.length, 4000);
-  assert.equal(state.tasks[0]?.description.length, 500);
+  assert.equal(state.plan.length, 5000);
+  assert.equal(state.tasks[0]?.description.length, 600);
 });
 
-test("long worker reports are truncated and the run continues", async () => {
+test("long worker reports are handed on in full and the run continues", async () => {
   const long = { status: "done", notes: "n".repeat(9000), summary: "s".repeat(1500) };
   const f = fixture([{ plan: "Make the change", tasks: [first] }, long], [changed("one")]);
   assert.deepEqual(await f.result, { termination: "tasks_done", rounds: 1 });
-  const reported = f.snapshots.at(-1)?.state.tasks[0]?.result;
-  assert.equal(reported?.length, 1000);
+  const reported = f.snapshots.at(-1)?.state;
+  assert.equal(reported?.tasks[0]?.result?.length, 1500);
+  assert.equal(reported?.notes.length, 9000);
 });
 
 test("a required prompt larger than the handoff budget still runs", async () => {

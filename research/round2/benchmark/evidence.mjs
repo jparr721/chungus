@@ -112,9 +112,9 @@ export function evaluate(plan, studyId, report) {
   const familySize = plan.studies.filter(s => (s.inferenceFamily ?? s.id) === family)
     .reduce((n, s) => n + frozenComparisons(s).length * 3, 0);
   const budgets = group.budgets ?? plan.budgets;
-  // Calls and dollars are required ceilings; a token ceiling is optional.
-  const tokenCeiling = budgets.maxTokens !== undefined;
-  if (![budgets.maxCalls, budgets.maxCostUsd, ...(tokenCeiling ? [budgets.maxTokens] : [])].every(x => metricValue(x) && x > 0))
+  // The dollar ceiling is required; call and token ceilings are optional.
+  const tokenCeiling = budgets.maxTokens !== undefined, callCeiling = budgets.maxCalls !== undefined;
+  if (![budgets.maxCostUsd, ...(callCeiling ? [budgets.maxCalls] : []), ...(tokenCeiling ? [budgets.maxTokens] : [])].every(x => metricValue(x) && x > 0))
     throw new Error("Missing frozen positive budget ceilings");
   if (!Array.isArray(attempts) || !Array.isArray(report.conditions) || JSON.stringify(report.conditions.map(c => c.id)) !== JSON.stringify(ids))
     throw new Error("Report conditions differ from the frozen plan");
@@ -155,7 +155,7 @@ export function evaluate(plan, studyId, report) {
               !Number.isSafeInteger(u.billedCalls) || u.billedCalls < 0 || !Number.isSafeInteger(u.estimatedCalls) || u.estimatedCalls < 0 ||
               u.billedCalls + u.estimatedCalls !== u.calls) missingBudgetReceipts++;
           if (u && ((u.totalCostUsd ?? 0) > budgets.maxCostUsd + 1e-9 ||
-              (tokenCeiling && (u.tokens?.totalTokens ?? 0) > budgets.maxTokens) || (u.calls ?? 0) > budgets.maxCalls)) budgetViolations++;
+              (tokenCeiling && (u.tokens?.totalTokens ?? 0) > budgets.maxTokens) || (callCeiling && (u.calls ?? 0) > budgets.maxCalls))) budgetViolations++;
         }
       }
       rows.push(summary);

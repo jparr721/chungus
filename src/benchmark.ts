@@ -140,11 +140,12 @@ function id(value: unknown, label: string): string {
 
 export function parseBenchmarkManifest(value: unknown): BenchmarkManifest {
   const row = fields(value, "benchmark", ["schemaVersion", "repetitions", "graderId", "tasks", "conditions"]);
-  if (row.schemaVersion !== 1 || typeof row.repetitions !== "number" || !Number.isInteger(row.repetitions) || row.repetitions < 1 || row.repetitions > 100) {
-    throw new Error("Benchmark requires schemaVersion 1 and repetitions from 1 to 100");
+  if (row.schemaVersion !== 1 || typeof row.repetitions !== "number" || !Number.isSafeInteger(row.repetitions) || row.repetitions < 1) {
+    throw new Error("Benchmark requires schemaVersion 1 and a positive integer number of repetitions");
   }
-  if (!Array.isArray(row.tasks) || !row.tasks.length || row.tasks.length > 1000 || !Array.isArray(row.conditions) || row.conditions.length < 2 || row.conditions.length > 32 ||
-      row.repetitions * row.tasks.length * row.conditions.length > 10_000) throw new Error("Benchmark requires tasks, at least two conditions, and at most 10000 attempts");
+  // No size ceiling: a full study may have many tasks, conditions and repetitions.
+  if (!Array.isArray(row.tasks) || !row.tasks.length || !Array.isArray(row.conditions) || row.conditions.length < 2)
+    throw new Error("Benchmark requires tasks and at least two conditions");
   const tasks = row.tasks.map((value: unknown): BenchmarkTask => {
     const task = fields(value, "task", ["id", "taskFile", "repo", "baseCommit", "expectedCandidateSha256"]);
     if ((task.repo === undefined) !== (task.baseCommit === undefined) || (task.baseCommit !== undefined &&

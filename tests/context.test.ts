@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeContextQuery, compactObservations, contextArtifact, retrieveContext, selectContext } from "../src/context.ts";
+import { activeContextQuery, compactObservations, contextArtifact, fitContextWindow, retrieveContext, selectContext } from "../src/context.ts";
 import type { ContextPolicy, ContextRanker } from "../src/context.ts";
 
 const policy: ContextPolicy = { selection: "full", maxChars: 4000, compaction: "off", observationChars: 200,
@@ -172,4 +172,23 @@ test("request-local active tool action survives a long opening task when scoring
     assert.match(boundedQuery, /src\/parser\.ts/);
     return { [artifact.id]: 1 };
   });
+});
+
+test("near the context window, the oldest tool outputs are masked until the request fits", async () => {
+  const big = (id: string) => [
+    { role: "assistant", content: [{ type: "toolCall", id, name: "repo_read", arguments: { path: id } }] },
+    { role: "toolResult", toolCallId: id, toolName: "repo_read", isError: false, content: [{ type: "text", text: `${id} ` + "x".repeat(40_000) }] },
+  ];
+  const messages = [{ role: "user", content: "Fix the task" }, ...big("first"), ...big("second"), ...big("third")];
+  const under = await fitContextWindow(messages, 1_000_000, signal);
+  assert.equal(under.changed, false);
+  assert.equal(under.messages, messages);
+  // About 30k estimated tokens; a 40k window leaves 23,616 after the 16,384-token reserve.
+  const fitted = await fitContextWindow(messages, 40_000, signal);
+  assert.equal(fitted.changed, true);
+  const text = (index: number) => JSON.stringify(fitted.messages[index]);
+  assert.match(text(2), /Observation masked/);
+  assert.doesNotMatch(text(6), /Observation masked/, "the newest tool output stays intact");
+  assert.ok(JSON.stringify(fitted.messages).length / 4 <= 40_000 - 16_384);
+  assert.equal(fitted.messages.length, messages.length);
 });

@@ -4,7 +4,5 @@
     "protectedPaths": ["tests"],
     "instructions": [],
     "checks": []
-  },
-  "maxRounds": 10,
-  "maxCalls": 100
+  }
 }

@@ -124,8 +124,8 @@ export function projectSwe(row: Record<string, unknown>) {
 export function conditionConfig(raw: unknown, kind: Kind) {
   const config = record(raw, "base config");
   const parsed = parseConfig(config);
-  if (typeof config.maxCalls !== "number" || (parsed.maxTokens === undefined && parsed.maxCostUsd === undefined))
-    throw new Error("Specify maxCalls and maxTokens or maxCostUsd before preparing a live benchmark");
+  if (parsed.maxTokens === undefined && parsed.maxCostUsd === undefined)
+    throw new Error("Specify maxTokens or maxCostUsd before preparing a live benchmark");
   if (parsed.models?.roles && Object.keys(parsed.models.roles).length)
     throw new Error("Capability baseline requires the same model for every role");
   if (kind === "swe" && !parsed.repo) throw new Error("Repository tests require a reviewed repository policy");

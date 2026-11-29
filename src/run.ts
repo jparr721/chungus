@@ -104,7 +104,7 @@ export async function startRun(
     async dispatch(role, invoke, receipt) {
       if (store.cancelRequested) stopped();
       signal.throwIfAborted();
-      if (store.status.calls >= config.maxCalls) throw new BudgetExhausted("Model call ceiling reached");
+      if (config.maxCalls !== undefined && store.status.calls >= config.maxCalls) throw new BudgetExhausted("Model call ceiling reached");
       enforceUsage(true);
       await store.update({ role, calls: store.status.calls + 1 });
       let id: string;

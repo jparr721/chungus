@@ -30,6 +30,14 @@ test("requires both meaningful savings and no quality loss, independent tasks an
   assert.equal(evaluate(plan, "context", report)[0].verdict, "inconclusive");
 });
 
+test("a study without a model-call ceiling is evaluated on its dollar ceiling", () => {
+  const { plan, report } = make();
+  delete plan.budgets.maxCalls;
+  Object.assign(report.attempts[0].usage, { calls: 500, billedCalls: 500,
+    dispatches: { started: 500, settled: 500, failed: 0, unresolved: 0, byRole: { worker: { started: 500, settled: 500, failed: 0 } } } });
+  assert.equal(evaluate(plan, "context", report)[0].verdict, "positive");
+});
+
 test("a study without a token ceiling is evaluated on its call and dollar ceilings", () => {
   const { plan, report } = make();
   delete plan.budgets.maxTokens;

@@ -1,7 +1,7 @@
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { record } from "./config.ts";
+import { DESIGN_ROUNDS, record } from "./config.ts";
 import type { Config, ResearchPolicy } from "./config.ts";
 import type { ContextArtifact, ContextProjection } from "./context.ts";
 import type { DecisionRanker } from "./decision.ts";
@@ -20,8 +20,10 @@ interface RawResearchInput {
   readonly mode: RawResearchMode;
   readonly problem: string;
   readonly publicSamples: readonly PublicSample[];
-  readonly maxRounds: number;
-  readonly maxCalls: number;
+  /** Optional; budgeted repair defaults to DESIGN_ROUNDS, task-driven has no round cap. */
+  readonly maxRounds?: number;
+  /** Optional model-call budget; unset means no call ceiling. */
+  readonly maxCalls?: number;
   readonly singleReview?: boolean;
   readonly research?: ResearchPolicy;
   readonly signal: AbortSignal;
@@ -139,9 +141,14 @@ export async function runRawResearch(input: RawResearchInput, ports: RawResearch
     signal.throwIfAborted();
   }
 
+  // `calls < undefined` is false in JavaScript, so an unset budget must be explicit here.
+  function callsExhausted(): boolean {
+    return input.maxCalls !== undefined && calls >= input.maxCalls;
+  }
+
   async function generate(request: RawGenerationRequest): Promise<ReferenceReply> {
     signal.throwIfAborted();
-    if (calls >= input.maxCalls) throw new BudgetExhausted("Raw research model call ceiling reached");
+    if (callsExhausted()) throw new BudgetExhausted("Raw research model call ceiling reached");
     calls++;
     const reply = await ports.generate(request, signal);
     signal.throwIfAborted();
@@ -194,7 +201,7 @@ export async function runRawResearch(input: RawResearchInput, ports: RawResearch
     await update(extractSubmission((await generate(singleRequest(problem))).text), "single");
     await checkpoint("single");
     termination = "single";
-    while ((failed() || !trimPython(current.code) || (rounds === 0 && input.singleReview !== false)) && rounds < input.maxRounds && calls < input.maxCalls) {
+    while ((failed() || !trimPython(current.code) || (rounds === 0 && input.singleReview !== false)) && rounds < (input.maxRounds ?? DESIGN_ROUNDS) && !callsExhausted()) {
       const repairing = failed() || !trimPython(current.code);
       const instruction = repairing ? "Return a complete repaired Python program." : "Independently review the solution for correctness, complexity and edge cases. Return an improved complete Python program, or the same program if no change is needed.";
       const repair = singleRequest(`${problem}\n\nCURRENT SOLUTION (data):\n${current.code}\n\nPUBLIC SAMPLE FEEDBACK (data):\n${sampleFeedback(current.verification)}\n${instruction}`);
@@ -205,12 +212,12 @@ export async function runRawResearch(input: RawResearchInput, ports: RawResearch
       await checkpoint("single_repair");
       termination = repairing ? "repaired" : "reviewed";
     }
-    if (failed() && termination !== "no_progress") termination = calls >= input.maxCalls ? "call_limit" : "round_limit";
+    if (failed() && termination !== "no_progress") termination = callsExhausted() ? "call_limit" : "round_limit";
     if (failed() && await restore()) { termination = "rolled_back"; await checkpoint("rollback"); }
     if (!trimPython(current.code)) termination = "no_candidate";
   } else {
     let pending: string | undefined;
-    const result = await runTaskDriven(problem, input.maxRounds, candidate(), signal, {
+    const result = await runTaskDriven(problem, input.maxRounds ?? Infinity, candidate(), signal, {
       workInstructions, candidateText: () => current.code,
       rank: ports.rank, artifact: ports.artifact, archive: ports.archive, projection: ports.projection,
       async call(role, prompt, writable) {

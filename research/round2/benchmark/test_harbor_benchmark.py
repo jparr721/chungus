@@ -1,0 +1,144 @@
+"""Full-benchmark runner checks only; no trial, container or provider calls."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from harbor_agent import ChungusPi, MODEL, PI_VERSION
+from harbor_benchmark import DECISION_HOST, INFERENCE_HOST, control_config, summarize, trial_config, work_items
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def plan_fixture(root):
+    conditions = [
+        {"id": "native-pi", "mode": "native-pi", "configFile": None, "decision": False},
+        {"id": "pi-task-driven", "mode": "pi-task-driven", "configFile": "conditions/pi-task-driven.json", "decision": False},
+        {"id": "entry", "mode": "pi-task-driven", "configFile": "conditions/entry.json", "decision": True},
+    ]
+    (root / "conditions").mkdir()
+    for c in conditions[1:]:
+        (root / c["configFile"]).write_text("{}")
+    tasks = [{"id": f"task-{i}", "baseCommit": str(i) * 40, "package": f"tasks/task-{i}/package"} for i in range(3)]
+    for t in tasks:
+        (root / t["package"]).mkdir(parents=True)
+    return {"version": "fixture", "attempts": 2, "budgetCalls": None, "tasks": tasks, "conditions": conditions,
+            "studies": [{"id": "versus-native-pi", "comparisons": [{"baseline": "native-pi", "condition": "entry"}]}]}
+
+
+class RunnerTest(unittest.TestCase):
+    def test_trial_configs_match_the_condition(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = plan_fixture(root)
+            native = trial_config(root, plan, plan["tasks"][0], plan["conditions"][0], 1)
+            self.assertEqual(native.agent.import_path, "harbor_agent:NativePi")
+            self.assertNotIn("max_turns", native.agent.kwargs)
+            self.assertEqual(native.agent.extra_allowed_hosts, [])
+            entry = trial_config(root, plan, plan["tasks"][1], plan["conditions"][2], 2)
+            self.assertEqual(entry.agent.import_path, "harbor_agent:ChungusPi")
+            kwargs = entry.agent.kwargs
+            self.assertEqual((kwargs["task_id"], kwargs["base_commit"], kwargs["mode"], kwargs["condition"]),
+                             ("task-1", "1" * 40, "pi-task-driven", "entry"))
+            self.assertEqual(kwargs["decision_key_env"], "TYPESAFE_API_KEY")
+            self.assertEqual(Path(kwargs["config_file"]), root / "conditions/entry.json")
+            # An explicit list replaces Harbor's automatic inference host, so both must be named.
+            self.assertEqual(entry.agent.extra_allowed_hosts, [INFERENCE_HOST, DECISION_HOST])
+            for trial in (native, entry):
+                self.assertEqual(trial.agent.model_name, MODEL)
+                self.assertGreaterEqual(trial.agent.override_timeout_sec, 7 * 24 * 3600)
+                self.assertGreaterEqual(trial.agent.override_setup_timeout_sec, 7 * 24 * 3600)
+            # The task spec's verifier (3000 s) and build/start (1800 s) deadlines are lifted too, for
+            # trials and controls alike: on one CPU a slow verifier must not turn into an error.
+            for trial in (native, entry, control_config(root, plan["tasks"][0], "oracle")):
+                self.assertGreaterEqual(trial.verifier.override_timeout_sec, 7 * 24 * 3600)
+                self.assertGreaterEqual(trial.environment_build_timeout_multiplier * 1, 7 * 24 * 3600)
+            self.assertNotEqual(native.trials_dir / native.trial_name, entry.trials_dir / entry.trial_name)
+
+    def test_every_trial_and_control_has_a_run_unique_harbor_name(self):
+        # Harbor names each trial's Docker Compose project "<trial_name>__env", so two trials running at once
+        # with the same name (the same configuration on two tasks) would share and overwrite one environment.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = plan_fixture(root)
+            names = [trial_config(root, plan, task, condition, attempt).trial_name
+                     for task in plan["tasks"] for condition in plan["conditions"] for attempt in (1, 2)]
+            names += [control_config(root, task, name).trial_name for task in plan["tasks"] for name in ("nop", "oracle")]
+            self.assertEqual(len(names), len(set(name.lower() for name in names)))
+
+    def test_work_interleaves_tasks_and_skips_settled_trials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = plan_fixture(root)
+            items = list(work_items(root, plan, ["task-0", "task-2"]))
+            self.assertEqual(len(items), 2 * 3 * 2)
+            self.assertNotEqual(items[0][0]["id"], items[1][0]["id"], "consecutive trials use different tasks")
+            first = trial_config(root, plan, *items[0])
+            (first.trials_dir / first.trial_name).mkdir(parents=True)
+            (first.trials_dir / first.trial_name / "result.json").write_text("{}")
+            self.assertEqual(len(list(work_items(root, plan, ["task-0", "task-2"]))), 2 * 3 * 2 - 1)
+
+    def test_summary_counts_solved_failed_and_errors_per_condition(self):
+        rows = [
+            {"task": "a", "condition": "native-pi", "attempt": 1, "reward": 1, "error": None, "costUsd": 0.01, "inputTokens": 10, "outputTokens": 2, "agentSec": 5},
+            {"task": "a", "condition": "entry", "attempt": 1, "reward": 0, "error": None, "costUsd": 0.03, "inputTokens": 30, "outputTokens": 6, "agentSec": 9},
+            {"task": "b", "condition": "native-pi", "attempt": 1, "reward": 0, "error": None, "costUsd": 0.02, "inputTokens": 20, "outputTokens": 4, "agentSec": 6},
+            {"task": "b", "condition": "entry", "attempt": 1, "reward": None, "error": "AgentAuthenticationError", "costUsd": None, "inputTokens": None, "outputTokens": None, "agentSec": None},
+        ]
+        plan = {"conditions": [{"id": "native-pi"}, {"id": "entry"}],
+                "studies": [{"id": "versus-native-pi", "comparisons": [{"baseline": "native-pi", "condition": "entry"}]}]}
+        summary = summarize(plan, rows)
+        native, entry = summary["conditions"]["native-pi"], summary["conditions"]["entry"]
+        self.assertEqual((native["solved"], native["failed"], native["errors"]), (1, 1, 0))
+        self.assertEqual((entry["solved"], entry["failed"], entry["errors"]), (0, 1, 1))
+        self.assertAlmostEqual(native["solveRate"], 0.5)
+        self.assertAlmostEqual(entry["meanCostUsd"], 0.03)
+        self.assertIsNone(native["decisions"], "standalone Pi makes no decisions")
+
+        decided = [{**rows[1], "decisions": {"model": 7, "cache": 2}}, {**rows[1], "attempt": 2, "decisions": {"model": 1, "context_window": 1}}]
+        totals = summarize(plan, rows[:1] + decided)["conditions"]["entry"]["decisions"]
+        self.assertEqual(totals, {"model": 8, "cache": 2, "context_window": 1})
+        comparison = summary["studies"][0]["comparisons"][0]
+        self.assertEqual(comparison["pairedTrials"], 1, "only trials graded for both configurations are compared")
+        self.assertAlmostEqual(comparison["solveRateDifference"], -1.0)
+
+
+class ChungusAgentTest(unittest.TestCase):
+    def test_any_reviewed_task_mode_and_configuration_with_only_the_decision_key_forwarded(self):
+        scope = json.loads((ROOT / "research/round2/benchmark/swe-rebench-control-cohort.json").read_text())
+        task = next(row for row in scope["tasks"] if row["id"] == "vuejs__core-14877")
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-openai", "TYPESAFE_API_KEY": "fixture-typesafe", "OTHER_SECRET": "x"}):
+            config = Path(directory) / "entry.json"
+            config.write_text('{"research": {}}')
+            agent = ChungusPi(logs_dir=Path(directory) / "logs", model_name=MODEL, version=PI_VERSION, reasoning_effort="medium",
+                              package_root=ROOT, version_label="fixture", calls=None, task_id=task["id"], base_commit="b" * 40,
+                              mode="pi-gvs5h", condition="entry", config_file=config, decision_key_env="TYPESAFE_API_KEY")
+            calls, uploads = [], []
+
+            async def exec_as_agent(_self, _environment, command, cwd=None, env=None, **_kwargs):
+                calls.append((command, env))
+                return SimpleNamespace(stdout="/repo\n" if "show-toplevel" in command else "b" * 40 + "\n")
+
+            async def upload(_self, _environment, content, remote_path, filename):
+                uploads.append((remote_path, content))
+
+            instruction = "x"
+            with mock.patch.object(ChungusPi, "exec_as_agent", exec_as_agent), mock.patch.object(ChungusPi, "_upload_config_text", upload), \
+                    mock.patch("harbor_agent.hashlib.sha256", return_value=SimpleNamespace(hexdigest=lambda: task["statementSha256"])):
+                asyncio.run(agent.run(instruction, SimpleNamespace(), None))
+            run, env = next((command, env) for command, env in calls if "harbor-diagnostic.js" in command)
+            for expected in ("--task-id vuejs__core-14877", "--base " + "b" * 40, "--mode pi-gvs5h", "--condition entry",
+                             "--config /tmp/chungus-diagnostic/condition.json"):
+                self.assertIn(expected, run)
+            self.assertNotIn("--calls", run)
+            self.assertEqual(env["TYPESAFE_API_KEY"], "fixture-typesafe")
+            self.assertNotIn("OTHER_SECRET", env)
+            self.assertIn(("/tmp/chungus-diagnostic/condition.json", '{"research": {}}'), uploads)
+
+
+if __name__ == "__main__":
+    unittest.main()

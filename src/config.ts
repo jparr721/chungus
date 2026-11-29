@@ -38,7 +38,8 @@ export interface ModelPolicy {
 export interface DecisionPolicy {
   readonly mode: "disabled" | "heuristic" | "native-classifier" | "chat-json";
   readonly model?: ModelSpec;
-  readonly maxCalls: number;
+  /** Opt-in cap on decision-model requests; when absent every decision goes to the model. */
+  readonly maxCalls?: number;
   readonly threshold: number;
 }
 
@@ -61,6 +62,9 @@ export interface ResearchPolicy {
   readonly roleGuidance?: Readonly<Partial<Record<"planner" | "worker" | "manager" | "finalizer", string>>>;
 }
 
+/** GVS5H's manager-to-worker round cap (SPEC 4.3), also the bounded repair budget of the single-role controls. */
+export const DESIGN_ROUNDS = 10;
+
 export const defaultScheduler: SchedulerPolicy = {
   order: "ordered", manager: "blocked", managerRetries: 1, finalizer: true, earlyStop: false, entryRouting: false,
   effort: "fixed", effortLevels: ["low", "medium", "high"],
@@ -69,14 +73,17 @@ export const defaultScheduler: SchedulerPolicy = {
 export interface Config {
   readonly sandbox: { readonly image: string; readonly runtime?: string } | undefined;
   readonly repo: RepoPolicy | undefined;
-  readonly maxRounds: number;
-  readonly maxCalls: number;
+  /** Optional round cap. Unset: task-driven modes run until every task is settled; GVS5H and the
+   * budgeted single-role controls use their design default (DESIGN_ROUNDS). */
+  readonly maxRounds?: number;
+  /** Optional model-call budget. Unset means the run continues until the agents finish. */
+  readonly maxCalls?: number;
   /** Optional wall-clock deadline for a whole run. */
   readonly timeoutMs?: number;
   readonly output: string;
   readonly models?: ModelPolicy;
   readonly research?: ResearchPolicy;
-  // Settled-usage limits stop subsequent dispatches; maxCalls is the hard dispatch cap.
+  // Settled-usage limits stop subsequent dispatches; maxCalls, when set, is the hard dispatch cap.
   readonly maxCostUsd?: number;
   readonly maxTokens?: number;
   readonly singleReview?: boolean;
@@ -174,7 +181,8 @@ function parseResearch(input: unknown): ResearchPolicy {
   };
   const d = keys(row.decision ?? {}, "research.decision", ["mode", "model", "maxCalls", "threshold"]);
   const mode = choice(d.mode ?? "disabled", "decision.mode", ["disabled", "heuristic", "native-classifier", "chat-json"]);
-  const decision: DecisionPolicy = { mode, maxCalls: integer(d.maxCalls ?? 12, "decision.maxCalls", 0, 1000),
+  const decision: DecisionPolicy = { mode,
+    ...(d.maxCalls === undefined ? {} : { maxCalls: integer(d.maxCalls, "decision.maxCalls", 0, Number.MAX_SAFE_INTEGER) }),
     threshold: number(d.threshold ?? 0.5, "decision.threshold", 0, 1),
     ...(d.model === undefined ? {} : { model: parseModel(d.model, "decision.model") }) };
   if ((mode === "native-classifier" || mode === "chat-json") && !decision.model) throw new Error("Model-backed decisions require decision.model");
@@ -250,11 +258,13 @@ function parseRepository(input: unknown): RepoPolicy {
 export function parseConfig(input: unknown): Config {
   const row = keys(input, "config", ["sandbox", "repo", "maxRounds", "maxCalls", "timeoutMs", "output", "models", "research", "maxCostUsd", "maxTokens", "singleReview", "bestOfN", "publicSamplePolicy"]);
   const timeoutMs = optionalDeadline(row.timeoutMs, "timeoutMs");
+  const maxCalls = optionalCount(row.maxCalls, "maxCalls");
+  const maxRounds = optionalCount(row.maxRounds, "maxRounds");
   return {
     sandbox: row.sandbox === undefined ? undefined : parseSandbox(row.sandbox),
     repo: row.repo === undefined ? undefined : parseRepository(row.repo),
-    maxRounds: integer(row.maxRounds ?? 10, "maxRounds", 1, 100),
-    maxCalls: integer(row.maxCalls ?? 34, "maxCalls", 1, 1000),
+    ...(maxRounds === undefined ? {} : { maxRounds }),
+    ...(maxCalls === undefined ? {} : { maxCalls }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     output: requiredText(row.output ?? "runs", "output"),
     ...(row.models === undefined ? {} : { models: parseModels(row.models) }),

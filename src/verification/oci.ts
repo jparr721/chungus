@@ -4,8 +4,39 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { RepositoryArchive } from "../pi/workspace.ts";
 
-const CONTROL_TIMEOUT_MS = 5_000;
-const MAX_OUTPUT_BYTES = 1_048_576;
+// Output is never a reason to stop a program. Each stream keeps its first and last bytes
+// (the check runner marker is at the start, failure summaries at the end) to bound memory.
+const HEAD_OUTPUT_BYTES = 1_048_576;
+const TAIL_OUTPUT_BYTES = 15 * 1_048_576;
+
+class RetainedOutput {
+  private readonly head: Buffer[] = [];
+  private readonly tail: Buffer[] = [];
+  private headBytes = 0;
+  private tailBytes = 0;
+  private omitted = 0;
+  push(chunk: Buffer) {
+    if (this.headBytes < HEAD_OUTPUT_BYTES) {
+      const take = Math.min(HEAD_OUTPUT_BYTES - this.headBytes, chunk.length);
+      this.head.push(chunk.subarray(0, take));
+      this.headBytes += take;
+      chunk = chunk.subarray(take);
+    }
+    if (!chunk.length) return;
+    this.tail.push(chunk);
+    this.tailBytes += chunk.length;
+    while (this.tailBytes > TAIL_OUTPUT_BYTES) {
+      const first = this.tail[0]!, excess = this.tailBytes - TAIL_OUTPUT_BYTES;
+      const dropped = Math.min(first.length, excess);
+      if (dropped === first.length) this.tail.shift(); else this.tail[0] = first.subarray(dropped);
+      this.tailBytes -= dropped;
+      this.omitted += dropped;
+    }
+  }
+  bytes(): Buffer {
+    return Buffer.concat([...this.head, ...(this.omitted ? [Buffer.from(`\n[... ${this.omitted} bytes of output omitted ...]\n`)] : []), ...this.tail]);
+  }
+}
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const IMAGE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}$/;
 const CONTAINER_ID = /^[0-9a-f]{64}$/;
@@ -32,7 +63,7 @@ interface Capture {
 
 export type OciResult = Capture & (
   | { status: "exit"; exitCode: number }
-  | { status: "timeout" | "output_limit" }
+  | { status: "timeout" }
 );
 
 type CommandResult = OciResult | { status: "launch_error"; error: Error } | { status: "aborted" };
@@ -76,10 +107,9 @@ function runCommand(
       resolve({ status: "launch_error", error: error instanceof Error ? error : new Error(String(error)) });
       return;
     }
-    const stdout: Buffer[] = [];
-    const stderr: Buffer[] = [];
-    let available = MAX_OUTPUT_BYTES;
-    let stopped: "timeout" | "output_limit" | "aborted" | undefined;
+    const stdout = new RetainedOutput();
+    const stderr = new RetainedOutput();
+    let stopped: "timeout" | "aborted" | undefined;
     let launchError: Error | undefined;
     let inputSettlement = Promise.resolve();
 
@@ -95,17 +125,12 @@ function runCommand(
       }
     }
 
-    function capture(chunk: Buffer, output: Buffer[]) {
-      if (available > 0) output.push(chunk.subarray(0, available));
-      if (chunk.length > available) stop("output_limit");
-      available = Math.max(0, available - chunk.length);
-    }
 
     const abort = () => stop("aborted");
     const timer = timeoutMs === undefined ? undefined : setTimeout(() => stop("timeout"), timeoutMs);
     signal?.addEventListener("abort", abort, { once: true });
-    child.stdout.on("data", (chunk: Buffer) => capture(chunk, stdout));
-    child.stderr.on("data", (chunk: Buffer) => capture(chunk, stderr));
+    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
     child.on("error", (error) => { launchError = error; });
     child.stdin.on("error", () => {
       // The runtime may close stdin before consuming the entire pipe. Its exit status owns the result.
@@ -114,7 +139,7 @@ function runCommand(
       await inputSettlement;
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
-      const output = { stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) };
+      const output = { stdout: stdout.bytes(), stderr: stderr.bytes() };
       if (signal?.aborted || stopped === "aborted") resolve({ status: "aborted" });
       else if (stopped) resolve({ status: stopped, ...output });
       else if (launchError) resolve({ status: "launch_error", error: launchError });
@@ -166,7 +191,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 async function inspectImage(runtime: string, image: string, signal: AbortSignal): Promise<string> {
   const operation = "inspect the pinned local image";
   const args = ["image", "inspect", "--format", "{{json .}}", image];
-  const result = await runCommand(runtime, args, "", CONTROL_TIMEOUT_MS, signal);
+  const result = await runCommand(runtime, args, "", undefined, signal);
   const data = parseControlJson(controlOutput(result, operation, signal), operation);
   if (
     !isRecord(data) || typeof data.Id !== "string" || !DIGEST.test(data.Id) || data.Os !== "linux"
@@ -203,7 +228,7 @@ function creationArgs(name: string, image: string, request: OciRequest): string[
 async function inspectExit(runtime: string, id: string, signal: AbortSignal): Promise<number> {
   const operation = "read the isolated program exit status";
   const args = ["container", "inspect", "--format", "{{json .State}}", id];
-  const result = await runCommand(runtime, args, "", CONTROL_TIMEOUT_MS, signal);
+  const result = await runCommand(runtime, args, "", undefined, signal);
   const state = parseControlJson(controlOutput(result, operation, signal), operation);
   if (
     !isRecord(state) || state.Status !== "exited" || state.Error !== ""
@@ -217,7 +242,7 @@ async function inspectExit(runtime: string, id: string, signal: AbortSignal): Pr
 async function removeContainer(runtime: string, container: string, allowMissing: boolean): Promise<void> {
   const operation = "remove the isolated container";
   const args = ["container", "rm", "--force", "--volumes", container];
-  const result = runtimeResult(await runCommand(runtime, args, "", CONTROL_TIMEOUT_MS), operation);
+  const result = runtimeResult(await runCommand(runtime, args, "", undefined), operation);
   if (result.status === "exit" && result.exitCode === 0) return;
   if (allowMissing && result.status === "exit" && /no such container/i.test(result.stderr.toString("utf8"))) return;
   throw new OciInfrastructureError(`OCI runtime could not confirm removal of ${container}`);
@@ -260,7 +285,7 @@ export async function runOci(options: OciOptions, request: OciRequest, signal: A
   let id: string | undefined;
   signal.throwIfAborted();
   try {
-    const result = await runCommand(runtime, creationArgs(name, image, request), "", CONTROL_TIMEOUT_MS, signal);
+    const result = await runCommand(runtime, creationArgs(name, image, request), "", undefined, signal);
     const created = controlOutput(result, "create the restricted container", signal);
     if (!CONTAINER_ID.test(created)) {
       throw new OciInfrastructureError("The OCI runtime did not return a container ID");

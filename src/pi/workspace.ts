@@ -8,6 +8,9 @@ import { pipeline } from "node:stream/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { RepoPolicy } from "../config.ts";
 
+/** An allowedPaths entry that permits writes anywhere in the repository (protected paths still apply). */
+export const WHOLE_REPOSITORY = "*";
+
 /** A streamed tar of the workspace's tracked entries, for isolated checks. */
 export interface RepositoryArchive {
   readonly byteLength: number;
@@ -500,7 +503,7 @@ export async function openRepository(
     if (isProtected(name) || protectedPaths.some((entry) => containsPath(portable(name), entry))) {
       throw new Error("The repository path is protected");
     }
-    if (!allowed.some((entry) => containsPath(entry, name))) throw new Error("The repository path is outside the write policy");
+    if (!allowed.some((entry) => entry === WHOLE_REPOSITORY || containsPath(entry, name))) throw new Error("The repository path is outside the write policy");
     const existing = files.get(name);
     if (existing && !regular(existing)) throw new Error("Base link and submodule entries are immutable");
     return name;

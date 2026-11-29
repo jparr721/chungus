@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import warnings
 
-from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig
+from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig, VerifierConfig
 from harbor.models.trial.result import TrialResult
 from harbor.trial.trial import Trial
 
@@ -26,10 +26,16 @@ ROOT = Path(__file__).resolve().parents[3]
 SCOPE = ROOT / "research/round2/benchmark/swe-rebench-control-cohort.json"
 VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 TRIAL_NAMES = ("nop", "oracle", "pi", "chungus")
-# The task declares a 3000 s agent deadline. Neither model arm is cut off by wall-clock
+# The task declares a 3000 s agent deadline and Harbor a 360 s agent-install limit.
+# Neither model arm is cut off by wall-clock
 # time; the shared model-turn budget bounds both. Harbor needs a finite value here
 # (an infinite one could serialize as null and fall back to the task deadline).
 NO_AGENT_DEADLINE_SEC = 30 * 24 * 3600
+# No deadline anywhere in a trial: the task spec's verifier (3000 s) and image build/start (1800 s) limits
+# are lifted like the agent's. The build limit is a multiplier of the task's value; any value of at least
+# one second becomes at least NO_AGENT_DEADLINE_SEC.
+NO_DEADLINES = {"verifier": VerifierConfig(override_timeout_sec=NO_AGENT_DEADLINE_SEC),
+                "environment_build_timeout_multiplier": float(NO_AGENT_DEADLINE_SEC)}
 
 
 def implementation_identity(root):
@@ -64,7 +70,7 @@ def derived_package(release, destination, reviewed):
         checksum = task.checksum
     if (task.name != reviewed["harborTaskName"] or tree_digest(package / "tests") != reviewed["verifierSha256"]
             or sha(read_regular(package / "instruction.md")) != reviewed["statementSha256"]
-            or read_regular(package / "environment/Dockerfile") != read_regular(release / TASK_ID / "environment/Dockerfile")
+            or read_regular(package / "environment/Dockerfile") != read_regular(release / reviewed["id"] / "environment/Dockerfile")
             or task.config.agent.explicit_phase_policy().network_mode.value != "no-network"
             or task.config.verifier.explicit_phase_policy().network_mode.value != "no-network"
             or task.config.environment.network_mode.value != "allowlist"):
@@ -72,9 +78,9 @@ def derived_package(release, destination, reviewed):
     return task, checksum
 
 
-def prepare_release(release, output, version, calls):
-    if not VERSION_PATTERN.fullmatch(version) or not 1 <= calls <= 1000:
-        raise ValueError("Provide a version label and an explicit positive call budget")
+def prepare_release(release, output, version, calls=None):
+    if not VERSION_PATTERN.fullmatch(version) or (calls is not None and calls < 1):
+        raise ValueError("Provide a version label and, optionally, a positive model-turn budget")
     scope = load_scope(SCOPE)
     inventory = validate_source(release, scope)
     reviewed = next(row for row in scope["tasks"] if row["id"] == TASK_ID)
@@ -131,16 +137,18 @@ def load_plan(output):
 def trial_config(output, plan, name):
     if name not in TRIAL_NAMES:
         raise ValueError("Unknown diagnostic condition")
-    options = {"version": PI_VERSION, "reasoning_effort": "medium", "max_turns": plan["budgetCalls"]}
+    # Without a budget Harbor installs no turn-limit extension, so native Pi runs until it finishes.
+    options = {"version": PI_VERSION, "reasoning_effort": "medium",
+               **({} if plan["budgetCalls"] is None else {"max_turns": plan["budgetCalls"]})}
     if name in ("nop", "oracle"):
         agent = AgentConfig(name=name)
     elif name == "pi":
-        agent = AgentConfig(import_path="harbor_agent:NativePi", model_name=MODEL, kwargs=options, override_timeout_sec=NO_AGENT_DEADLINE_SEC)
+        agent = AgentConfig(import_path="harbor_agent:NativePi", model_name=MODEL, kwargs=options, override_timeout_sec=NO_AGENT_DEADLINE_SEC, override_setup_timeout_sec=NO_AGENT_DEADLINE_SEC)
     else:
-        agent = AgentConfig(import_path="harbor_agent:ChungusPi", model_name=MODEL, override_timeout_sec=NO_AGENT_DEADLINE_SEC,
+        agent = AgentConfig(import_path="harbor_agent:ChungusPi", model_name=MODEL, override_timeout_sec=NO_AGENT_DEADLINE_SEC, override_setup_timeout_sec=NO_AGENT_DEADLINE_SEC,
             kwargs={**options, "package_root": str(ROOT), "version_label": plan["version"], "calls": plan["budgetCalls"]})
     return TrialConfig(task=TaskConfig(path=output / "task"), trial_name=name, trials_dir=output / "trials",
-        agent=agent, environment=EnvironmentConfig(type="docker", delete=True, force_build=False))
+        agent=agent, environment=EnvironmentConfig(type="docker", delete=True, force_build=False), **NO_DEADLINES)
 
 
 def receipt(output, plan, name):
@@ -214,12 +222,12 @@ def main():
     parser.add_argument("--version")
     parser.add_argument("--calls", type=int)
     parser.add_argument("--confirm-live", action="store_true",
-        help="Explicitly approve native model calls; the model-turn ceiling is not a hard dollar cap")
+        help="Explicitly approve native model calls; there is no turn, time or dollar limit unless --calls was given at prepare")
     args = parser.parse_args()
     output = args.output.resolve()
     if args.phase == "prepare":
-        if args.release is None or args.version is None or args.calls is None:
-            parser.error("prepare requires --release, --version and --calls")
+        if args.release is None or args.version is None:
+            parser.error("prepare requires --release and --version (--calls is optional)")
         print(json.dumps(prepare_release(args.release.resolve(), output, args.version, args.calls), indent=2))
         refresh_report(output)
     else:

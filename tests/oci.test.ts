@@ -10,7 +10,7 @@ const image = `local/sandbox@sha256:${"a".repeat(64)}`;
 const signal = new AbortController().signal;
 
 /** A stand-in OCI runtime that answers like Docker and records what it was asked to do. */
-async function fakeRuntime(t: TestContext) {
+async function fakeRuntime(t: TestContext, behaviour: { createDelayMs?: number; outputBytes?: number } = {}) {
   const root = await mkdtemp(join(tmpdir(), "chungus-fake-oci-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const log = join(root, "log.jsonl");
@@ -21,11 +21,11 @@ const args = process.argv.slice(2);
 const record = (entry) => appendFileSync(${JSON.stringify(log)}, JSON.stringify(entry) + "\\n");
 const [scope, action] = args;
 if (scope === "image") process.stdout.write(JSON.stringify({ Id: "sha256:" + "c".repeat(64), Os: "linux", Config: {} }));
-else if (action === "create") { record({ create: args }); process.stdout.write("b".repeat(64)); }
+else if (action === "create") setTimeout(() => { record({ create: args }); process.stdout.write("b".repeat(64)); }, ${behaviour.createDelayMs ?? 0});
 else if (action === "start") {
   let bytes = 0;
   process.stdin.on("data", (chunk) => { bytes += chunk.length; });
-  process.stdin.on("end", () => { record({ stdinBytes: bytes }); process.stdout.write("ok"); });
+  process.stdin.on("end", () => { record({ stdinBytes: bytes }); process.stdout.write(${behaviour.outputBytes ?? 0} ? Buffer.alloc(${behaviour.outputBytes ?? 0}, 97) : "ok"); });
 } else if (action === "inspect") process.stdout.write(JSON.stringify({ Status: "exited", Error: "", ExitCode: 0 }));
 else if (action !== "rm") process.exit(2);
 `);
@@ -68,4 +68,16 @@ test("sandbox accepts large and streamed inputs and can run without a timeout", 
   assert.equal((await runOci({ image, runtime }, { entrypoint: "sh", args: [], stdin: streamed }, signal)).status, "exit");
   const received = (await entries()).flatMap((entry) => typeof entry.stdinBytes === "number" ? [entry.stdinBytes] : []);
   assert.deepEqual(received, [large.length, byteLength]);
+});
+
+test("slow container-runtime control commands are waited for, not timed out", async (t) => {
+  const { runtime } = await fakeRuntime(t, { createDelayMs: 5_500 });
+  assert.equal((await runOci({ image, runtime }, { entrypoint: "sh", args: [], stdin: "" }, signal)).status, "exit");
+});
+
+test("a program's large output is kept and never ends the program", async (t) => {
+  const { runtime } = await fakeRuntime(t, { outputBytes: 3 * 1024 * 1024 });
+  const result = await runOci({ image, runtime }, { entrypoint: "sh", args: [], stdin: "" }, signal);
+  assert.equal(result.status, "exit");
+  assert.equal(result.stdout.length, 3 * 1024 * 1024);
 });

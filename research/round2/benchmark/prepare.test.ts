@@ -63,7 +63,7 @@ test("matched controls require explicit budgets, sandbox, same model and appropr
   assert.equal(config.publicSamplePolicy, "strict");
   assert.equal(config.research.context.selection, "full");
   assert.equal(config.research.decision.mode, "disabled");
-  assert.throws(() => conditionConfig({}, "lcb"), /maxCalls/);
+  assert.throws(() => conditionConfig({}, "lcb"), /maxTokens or maxCostUsd/);
   assert.throws(() => conditionConfig({ ...base, models: { roles: { worker: { provider: "x", id: "y" } } } }, "lcb"), /same model/);
   assert.throws(() => conditionConfig(base, "swe"), /repository policy/);
 });

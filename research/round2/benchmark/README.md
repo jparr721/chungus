@@ -55,7 +55,7 @@ repository policy in the SWE config. The tool strips all unrelated fields,
 including gold patches and hidden tests. Public functional samples are
 retained, but Chungus's current public verifier executes stdin samples only.
 
-Use explicit `maxCalls`, `maxCostUsd` and a preloaded pinned sandbox
+Use an explicit `maxCostUsd` (and optionally `maxCalls`) and a preloaded pinned sandbox
 image in the control config. A `maxTokens` ceiling is optional; it counts
 cached input, which multi-call arms re-send, so it binds on them first. Same-model baselines must
 not use per-role model overrides. Prepare the manifest:
@@ -183,10 +183,43 @@ The tests validate public field projection, private label exclusion,
 same-model controls, explicit budgets, frozen manifests and exact Git
 base commits. They consume no provider credentials or untrusted code.
 
+## Full Harbor benchmark
+
+`harbor_benchmark.py` runs every reviewed task × every configuration from
+`benchmarkConditions` in `study.mjs` × attempts. The configurations are
+standalone Pi (Harbor's own Pi agent), each Chungus mode, and every context,
+scheduler and decision-model ablation. Decision configurations use TypeSafe
+`jev-latest` through Pi's native classifier; adaptive effort chooses among
+Luna's supported levels read from Pi's catalog. Each trial runs in the task's
+own container and is graded by its unchanged official verifier.
+
+```sh
+bun run build
+python research/round2/benchmark/harbor_benchmark.py prepare --release /path/to/downloaded-release --output /path/to/run --version LABEL --attempts N
+python research/round2/benchmark/harbor_benchmark.py controls --output /path/to/run --parallel N
+OPENAI_API_KEY=… TYPESAFE_API_KEY=… python research/round2/benchmark/harbor_benchmark.py live --output /path/to/run --parallel N --confirm-live
+python research/round2/benchmark/harbor_benchmark.py report --output /path/to/run
+```
+
+Only tasks whose untouched base scores 0 and whose reference fix scores 1 get
+live trials. Trials interleave tasks and resume after an interruption: settled
+trials are kept, and an interrupted one is moved aside and run again from the
+start. No trial is re-run after it settles. Within a trial, a transient provider
+error (throttling, overload, 5xx, dropped connection, never a context overflow)
+gets standalone Pi's default recovery: up to three consecutive retries with 2 s
+exponential backoff, for Luna roles and Jev decisions alike, each a separate
+receipted request recorded as a `provider_retry` event. No trial or control has a deadline:
+the task spec's agent (3000 s), verifier (3000 s) and image build (1800 s) limits
+are all lifted, while its 1 CPU / 4 GiB environment is kept as published. A provider or infrastructure
+failure counts as an error, never as an unsolved task. Decision requests have
+no call cap. A decision larger than Jev's 64,000-token window is split across
+several requests, and it falls back to the heuristic only when a single
+candidate cannot fit, which is recorded as `context_window`.
+
 ## First native Harbor comparison
 
 The reviewed Pyscn task is a single-task diagnostic: standalone Pi 1.7.0 and
-Chungus, GPT-6 Luna medium, the same explicit model-turn budget and no agent
+Chungus, GPT-6 Luna medium, no model-turn limit (unless `--calls` is given) and no agent
 deadline (both arms override the task's 3000 s limit). It is not a full
 SWE-rebench score. The Harbor-native workspace uses the task's Git object
 database instead of copying a source snapshot. It preserves existing symlinks and gitlinks as immutable entries
@@ -198,7 +231,7 @@ Build the package, then use the Python interpreter for Harbor 0.27.0:
 
 ```sh
 bun run build
-python research/round2/benchmark/harbor_pair.py prepare --release /path/to/downloaded-release --output /path/to/version-run --version version-label --calls 20
+python research/round2/benchmark/harbor_pair.py prepare --release /path/to/downloaded-release --output /path/to/version-run --version version-label
 python research/round2/benchmark/harbor_pair.py controls --output /path/to/version-run
 ```
 
@@ -214,8 +247,8 @@ provider spending limit before running the live phase:
 python research/round2/benchmark/harbor_pair.py live --output /path/to/version-run --confirm-live
 ```
 
-The diagnostic matches the declared model-turn ceiling, not actual dollars or
-wall-clock time. Harbor's completed turns and Chungus's dispatches are accounted for
+Neither arm has a turn, time or dollar ceiling unless `--calls` is given at
+prepare; compare their actual usage in the report. Harbor's completed turns and Chungus's dispatches are accounted for
 separately; estimated costs are labeled. A failed infrastructure trial is not
 a zero benchmark score. Each phase refreshes its local `report.html`. To plot
 matched versions together, pass their run directories in chronological order:

@@ -80,13 +80,34 @@ class HarborPairTest(unittest.TestCase):
                 self.assertEqual(chungus.agent.kwargs[key], expected)
             self.assertEqual(chungus.agent.import_path, "harbor_agent:ChungusPi")
             self.assertEqual(pi.agent.import_path, "harbor_agent:NativePi")
-            # Neither model arm inherits the task's 3000 s agent deadline.
+            # Neither model arm inherits the task's 3000 s agent deadline or Harbor's 360 s install limit.
             self.assertEqual(pi.agent.override_timeout_sec, chungus.agent.override_timeout_sec)
             self.assertGreaterEqual(pi.agent.override_timeout_sec, 7 * 24 * 3600)
+            for trial in (pi, chungus):
+                self.assertGreaterEqual(trial.agent.override_setup_timeout_sec, 7 * 24 * 3600)
+            for name in ("pi", "chungus", "nop", "oracle"):
+                trial = trial_config(root, plan, name)
+                self.assertGreaterEqual(trial.verifier.override_timeout_sec, 7 * 24 * 3600)
+                self.assertGreaterEqual(trial.environment_build_timeout_multiplier, 7 * 24 * 3600)
             self.assertEqual(trial_config(root, plan, "nop").agent.name, "nop")
             self.assertEqual(trial_config(root, plan, "oracle").agent.name, "oracle")
             with self.assertRaises(ValueError):
                 trial_config(root, plan, "other")
+
+    def test_no_model_turn_limit_unless_one_is_requested(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "task").mkdir()
+            plan = {"budgetCalls": None, "version": "fixture"}
+            pi = trial_config(root, plan, "pi")
+            chungus = trial_config(root, plan, "chungus")
+            self.assertNotIn("max_turns", pi.agent.kwargs)
+            self.assertNotIn("max_turns", chungus.agent.kwargs)
+            self.assertIsNone(chungus.agent.kwargs["calls"])
+        options = {"version": PI_VERSION, "reasoning_effort": "medium"}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-not-a-key"}):
+            ChungusPi(logs_dir=Path(directory), model_name=MODEL, package_root=Path(__file__).resolve().parents[3],
+                      version_label="fixture", calls=None, **options)
 
     def test_invalid_native_grades_are_unknown(self):
         result = SimpleNamespace(reward_valid=True, exception_info=None,

@@ -49,6 +49,11 @@ const manifest = {
 
 test("manifest validates exact IDs, mode families, grading fingerprints and bounded repetitions", () => {
   assert.equal(parseBenchmarkManifest(manifest).tasks.length, 2);
+  // A full study is not refused for its size.
+  const large = parseBenchmarkManifest({ schemaVersion: 1, repetitions: 101, graderId: "fixture",
+    tasks: Array.from({ length: 1001 }, (_, i) => ({ id: `t${i}`, taskFile: `t${i}.txt` })),
+    conditions: Array.from({ length: 33 }, (_, i) => ({ id: `c${i}`, mode: "single", configFile: "c.json" })) });
+  assert.equal(large.tasks.length * large.conditions.length * large.repetitions, 1001 * 33 * 101);
   assert.throws(() => parseBenchmarkManifest({ ...manifest, repetitions: 0 }), /repetitions/);
   assert.throws(() => parseBenchmarkManifest({ ...manifest, tasks: [manifest.tasks[0], manifest.tasks[0]] }), /unique/);
   assert.throws(() => parseBenchmarkManifest({ ...manifest, conditions: [{ ...manifest.conditions[0], mode: "pi-standard" }, manifest.conditions[1]] }), /separate/);

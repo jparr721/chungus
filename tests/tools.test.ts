@@ -8,9 +8,14 @@ import type { TestContext } from "node:test";
 import { repositoryTools } from "../src/pi/tools.ts";
 import { openRepository, resolveRepository } from "../src/pi/workspace.ts";
 
-const FILES = 200;
+// Enough matching lines to need more than one 50 KB page of search results.
+const FILES = 800;
 
 async function searchTool(t: TestContext) {
+  return (await repositoryFixture(t)).tool("repo_search");
+}
+
+async function repositoryFixture(t: TestContext, extra: Readonly<Record<string, string>> = {}) {
   const root = await mkdtemp(join(tmpdir(), "chungus-tools-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const source = join(root, "source");
@@ -18,6 +23,7 @@ async function searchTool(t: TestContext) {
   for (let i = 0; i < FILES; i++) {
     await writeFile(join(source, "src", `file${i}.ts`), `// header\nconst needle = ${i};\nother\nreturn needle + needful;\n`);
   }
+  for (const [name, text] of Object.entries(extra)) await writeFile(join(source, "src", name), text);
   const git = (...args: string[]) => execFileSync("git", ["-C", source, "-c", "core.hooksPath=/dev/null",
     "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args],
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
@@ -25,13 +31,25 @@ async function searchTool(t: TestContext) {
   git("add", "--", "src");
   git("commit", "--quiet", "-m", "fixture");
   const workspace = await openRepository(await resolveRepository(source), join(root, "workspace"), { allowedPaths: ["src"], protectedPaths: [] });
-  const search = repositoryTools(workspace, false, () => undefined, [], async () => ({})).find((tool) => tool.name === "repo_search");
-  assert.ok(search);
-  return async (params: Record<string, unknown>) => {
-    const output = await search.execute("search", params as never);
-    return output.content.map((part) => part.type === "text" ? part.text : "").join("");
+  const tools = repositoryTools(workspace, false, () => undefined, [], async () => ({}));
+  return {
+    tool(name: string) {
+      const selected = tools.find((tool) => tool.name === name);
+      assert.ok(selected);
+      return async (params: Record<string, unknown>) => {
+        const output = await selected.execute(name, params as never);
+        return output.content.map((part) => part.type === "text" ? part.text : "").join("");
+      };
+    },
   };
 }
+
+test("one read returns a whole file up to native Pi's 50 KB tool-output size", async (t) => {
+  const text = Array.from({ length: 800 }, (_, i) => `line ${i} ${"x".repeat(50)}`).join("\n") + "\n";
+  assert.ok(text.length > 40_000 && text.length < 51_200);
+  const read = (await repositoryFixture(t, { "large.txt": text })).tool("repo_read");
+  assert.equal(await read({ path: "src/large.txt" }), text);
+});
 
 const matches = (output: string) => output.split("\n").slice(1).filter(Boolean);
 function nextOffset(output: string): number | undefined {
