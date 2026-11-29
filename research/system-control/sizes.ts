@@ -9,7 +9,7 @@ import { cacheRepository, readDevsetSources, systemControlCache } from "./fetch.
 import type { DevelopmentSource } from "./fetch.ts";
 
 const builderIds = ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"];
-const outputTokensPerFile = 150;
+export const outputTokensPerFile = 150;
 type Prices = Readonly<Record<string, { input: number; output: number }>>;
 type Snapshot = DevelopmentSource & { readonly files: readonly TrackedFile[] };
 

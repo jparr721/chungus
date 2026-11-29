@@ -48,7 +48,9 @@ Use `--model provider/id` for a model-built map. The development commands are
 `/chungus map build-devset --model provider/id` and
 `/chungus map evaluate --builder provider/id --variant plain`. Both accept
 `--snapshot owner/repo@SHA` to select a development snapshot. Map building also
-accepts `--categories source,test,docs,generated`.
+accepts `--categories source,test,docs,generated`. Add `--maintain provider/id`
+to evaluation to compare a maintained map with a fresh map of the same patched
+tree. Pi shows the estimate and asks before paid inference.
 
 When maps for the reviewed cohort are available, add
 `--map-builder provider/id` (or `none`) to the full benchmark command to compare

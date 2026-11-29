@@ -6,9 +6,9 @@ import { clampThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { cacheRepository, readDevsetSources, systemControlCache } from "../research/system-control/fetch.ts";
 import type { DevelopmentSource } from "../research/system-control/fetch.ts";
-import { costReport } from "../research/system-control/sizes.ts";
+import { costReport, outputTokensPerFile } from "../research/system-control/sizes.ts";
 import { parseConfig } from "../src/config.ts";
-import { createDecisionRanker } from "../src/decision.ts";
+import { CHARS_PER_TOKEN, createDecisionRanker } from "../src/decision.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import { git } from "../src/pi/workspace.ts";
 import { startRun } from "../src/run.ts";
@@ -20,9 +20,10 @@ import type { DevelopmentTask } from "../src/system-control/evaluate.ts";
 import { buildFloor } from "../src/system-control/floor.ts";
 import { maintainMap } from "../src/system-control/maintain.ts";
 import { parseMap, serializeMap } from "../src/system-control/map.ts";
+import type { MapHeader } from "../src/system-control/map.ts";
 import { builderKey, mapPath, modelParts } from "../src/system-control/paths.ts";
 import { withReferenceSnapshot } from "../src/system-control/reference.ts";
-import { fileCategories, trackedFiles } from "../src/system-control/tree.ts";
+import { fileCategories, fileCategory, trackedFiles } from "../src/system-control/tree.ts";
 import type { FileCategory } from "../src/system-control/tree.ts";
 
 export interface SystemControlDirectories { maps: string; research: string; runs: string }
@@ -141,14 +142,15 @@ async function startBuild(args: string[], ctx: ExtensionCommandContext, director
   });
 }
 
-async function developmentTasks(path: string): Promise<DevelopmentTask[]> {
-  const value: { tasks?: DevelopmentTask[] } = JSON.parse(await readFile(path, "utf8"));
-  if (!Array.isArray(value.tasks)) throw new Error("Invalid development manifest");
+async function developmentTasks(path: string) {
+  const bytes = await readFile(path);
+  const value: { schemaVersion?: number; tasks?: DevelopmentTask[] } = JSON.parse(bytes.toString("utf8"));
+  if (value.schemaVersion !== 1 || !Array.isArray(value.tasks)) throw new Error("Invalid development manifest");
   for (const row of value.tasks) {
     if (!row || typeof row.id !== "string" || typeof row.statement !== "string" || !Array.isArray(row.goldFiles) ||
         !row.goldFiles.every(path => typeof path === "string")) throw new Error("Invalid development task");
   }
-  return value.tasks;
+  return { tasks: value.tasks, devsetSha256: sha256(bytes) };
 }
 
 async function startEvaluation(args: string[], ctx: ExtensionCommandContext, directories: SystemControlDirectories) {
@@ -158,7 +160,8 @@ async function startEvaluation(args: string[], ctx: ExtensionCommandContext, dir
   const builder = values.builder;
   const variant = values.variant ?? "plain";
   if (!builder || (variant !== "plain" && variant !== "criticality")) throw new Error("Use --builder provider/model|none and --variant plain|criticality");
-  const tasks = selectSources(await developmentTasks(join(directories.research, "devset.json")), values.snapshot);
+  const manifest = await developmentTasks(join(directories.research, "devset.json"));
+  const tasks = selectSources(manifest.tasks, values.snapshot);
   if (!tasks.length) throw new Error("No development tasks selected");
   const id = values.jev ?? "jev-latest";
   if (!ctx.model || !ctx.modelRegistry.findOfType("classifier", "typesafe", id))
@@ -173,15 +176,23 @@ async function startEvaluation(args: string[], ctx: ExtensionCommandContext, dir
   const freshBuilder = maintainer && builder !== "none" ? modelSession(builder) : undefined;
   if (values.release && !maintainer) throw new Error("--release applies only to a maintenance evaluation");
   const release = values.release ? resolve(ctx.cwd, values.release) : join(homedir(), ".cache", "chungus", "benchmarks", "swe-rebench-07-2026");
+  const frozenMaps = new Map<string, { sha256: string; categories: MapHeader["categories"] }>();
   async function load({ repository, baseCommit }: DevelopmentSource) {
     const path = mapPath(directories.maps, repository, baseCommit, builder!);
-    const map = parseMap(await readFile(path, "utf8"));
+    const bytes = await readFile(path);
+    const key = selector({ repository, baseCommit });
+    const digest = sha256(bytes);
+    const frozen = frozenMaps.get(key);
+    if (frozen && digest !== frozen.sha256) throw new Error(`System Control map changed after confirmation: ${key}`);
+    const map = parseMap(bytes.toString("utf8"));
     if (map.header.repository !== repository || map.header.commit !== baseCommit || map.header.builder !== builder)
-      throw new Error(`Map does not match ${repository}@${baseCommit} and ${builder}`);
+      throw new Error(`Map does not match ${key} and ${builder}`);
+    if (!frozen) frozenMaps.set(key, { sha256: digest, categories: map.header.categories });
     return map;
   }
   for (const task of new Map(tasks.map(task => [selector(task), task])).values()) await load(task);
   const patches = new Map<string, string>();
+  let maintainedUsd = 0, freshUsd = 0;
   if (maintainer) {
     for (const task of tasks) {
       if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/.test(task.id)) throw new Error("Invalid reference task ID");
@@ -189,10 +200,26 @@ async function startEvaluation(args: string[], ctx: ExtensionCommandContext, dir
       if (metadata.instance_id !== task.id || metadata.repo !== task.repository || metadata.base_commit !== task.baseCommit ||
           typeof metadata.patch !== "string" || !metadata.patch.trim()) throw new Error(`Reference patch does not match ${task.id}`);
       patches.set(task.id, metadata.patch);
+      const categories = frozenMaps.get(selector(task))!.categories ?? fileCategories;
+      const repo = cacheRepository(join(directories.research, "repos"), task.repository);
+      await withReferenceSnapshot(repo, task.baseCommit, metadata.patch, async snapshot => {
+        const changed = snapshot.changes.flatMap(({ path, content }) =>
+          content && categories.includes(fileCategory(path)) && !content.subarray(0, 8000).includes(0) ? [content] : []);
+        const input = Math.ceil(changed.reduce((sum, content) => sum + content.length, 0) / CHARS_PER_TOKEN);
+        const price = maintainer.model.cost;
+        maintainedUsd += (input * price.input + changed.length * outputTokensPerFile * price.output) / 1e6;
+        if (freshBuilder) {
+          const files = await trackedFiles(snapshot.repo, snapshot.commit);
+          const cost = freshBuilder.model.cost;
+          const size = await costReport([{ ...task, files }], { [builder]: cost });
+          freshUsd += estimate(size.snapshots, categories, cost);
+        }
+      });
     }
   }
   const scope = `Compare ${builder} using the ${variant} variant on ${tasks.length} development tasks. This calls TypeSafe/${id}.`;
-  const extra = maintainer ? ` Also describe changed files with ${values.maintain} and rebuild ${tasks.length} fresh maps using ${builder}.` : "";
+  const extra = maintainer ? `\nEstimated cost before cache reuse, excluding Jev: $${maintainedUsd.toFixed(2)} to maintain and ` +
+    `$${freshUsd.toFixed(2)} to build ${tasks.length} fresh maps.` : "";
   if (!await ctx.ui.confirm(maintainer ? "Run the paid System Control maintenance comparison?" : "Run System Control localization with Jev?",
     scope + extra)) return;
   return startRun("pi-standard", parseConfig({ output: directories.runs }), { work: "system-control:evaluate", builder, variant }, async (run: RunContext) => {
@@ -208,11 +235,17 @@ async function startEvaluation(args: string[], ctx: ExtensionCommandContext, dir
         return { maintained, fresh };
       });
     }, { variant }, run.signal) : await evaluateBuilder(rank, tasks, load, { variant }, run.signal);
-    const reportPath = join(directories.research, "eval", builderKey(builder), variant +
+    const latestPath = join(directories.research, "eval", builderKey(builder), variant +
       (values.maintain ? "-maintain-" + builderKey(values.maintain) : "") + ".json");
-    await mkdir(dirname(reportPath), { recursive: true, mode: 0o700 });
-    await atomicWrite(reportPath, JSON.stringify({ builder, variant, jev: id, ...(values.maintain ? { maintainer: values.maintain } : {}),
-      ...result }, null, 2) + "\n");
+    const reportPath = join(run.store.attempt, "system-control-evaluation.json");
+    const receipt = JSON.stringify({ builder, variant, jev: id, devsetSha256: manifest.devsetSha256,
+      maps: Object.fromEntries(frozenMaps), scope: tasks.map(task => task.id),
+      ...(values.maintain ? { maintainer: values.maintain, maintainedEstimateUsd: maintainedUsd, freshEstimateUsd: freshUsd,
+        patches: Object.fromEntries([...patches].map(([task, patch]) => [task, sha256(patch)])) } : {}),
+      ...result }, null, 2) + "\n";
+    await atomicWrite(reportPath, receipt);
+    await mkdir(dirname(latestPath), { recursive: true, mode: 0o700 });
+    await atomicWrite(latestPath, receipt);
     return { reportPath, ...result.summary };
   });
 }
