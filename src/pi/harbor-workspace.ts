@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, realpath, rm } from "node:fs/promises";
+import { lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import type { RepoPolicy } from "../config.ts";
 import { containsPath, git, gitPathRows, repositoryPath, accessPolicy } from "./workspace.ts";
@@ -14,16 +14,39 @@ const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const text = (data: Buffer) => decoder.decode(data);
 const regular = (entry: Entry) => entry.mode === "100644" || entry.mode === "100755";
 const same = (a?: Entry, b?: Entry) => a?.mode === b?.mode && a?.oid === b?.oid;
+const indexRow = (path: string, entry?: Entry) => entry ? `${entry.mode} ${entry.oid}\t${path}\0` : `0 ${"0".repeat(40)}\t${path}\0`;
+type Run = (args: readonly string[], input?: Buffer, index?: string) => Promise<Buffer>;
 
-export async function resolveHarborRepository(repo: string, expectedBase: string): Promise<RepositorySource> {
+// The checkout as the image left a tracked path, or undefined if the image deleted it.
+// Every parent is checked so a link in the checkout is never followed on the host.
+async function preparedEntry(run: Run, root: string, path: string): Promise<Entry | undefined> {
+  const parts = path.split("/");
+  for (let depth = 1; depth <= parts.length; depth++) {
+    const stat = await lstat(join(root, ...parts.slice(0, depth))).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (!stat) return undefined;
+    if (depth < parts.length ? !stat.isDirectory() : !stat.isFile())
+      throw new Error(`Harbor prepared ${path} as something other than a regular file`);
+    if (depth === parts.length) {
+      const oid = text(await run(["hash-object", "-w", "--", path])).trim();
+      if (!/^[a-f0-9]{40}$/.test(oid)) throw new Error("Invalid Harbor prepared file object");
+      return { mode: stat.mode & 0o100 ? "100755" : "100644", oid };
+    }
+  }
+}
+
+export async function resolveHarborRepository(repo: string, expectedBase: string): Promise<Required<RepositorySource>> {
   const root = await realpath(repo);
   const top = await realpath(text(await git(root, ["rev-parse", "--show-toplevel"])).trim());
   const base = text(await git(root, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
   if (root !== top || base !== expectedBase) throw new Error("Harbor checkout does not match the frozen task base");
-  // Prebuilt dependencies may be untracked and gitlinks may be uninitialized;
-  // regular tracked source must nevertheless match the same task base.
-  await git(root, ["diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "HEAD", "--"]);
-  return { root, base };
+  // Prebuilt dependencies may be untracked and gitlinks may be uninitialized.
+  // Tracked files the image itself changed are where standalone Pi starts too.
+  const prepared = gitPathRows(await git(root, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+    "--ignore-submodules=all", "HEAD", "--"])).map(repositoryPath).sort();
+  return { root, base, prepared };
 }
 
 export async function openHarborWorkspace(source: RepositorySource, destination: string,
@@ -31,9 +54,10 @@ export async function openHarborWorkspace(source: RepositorySource, destination:
   const directory = resolve(destination);
   const distance = relative(source.root, directory);
   if (!distance || (!distance.startsWith("../") && distance !== "..")) throw new Error("Harbor artifacts must be outside the checkout");
-  await resolveHarborRepository(source.root, source.base);
+  const { prepared } = await resolveHarborRepository(source.root, source.base);
+  if (prepared.join("\0") !== (source.prepared ?? []).join("\0")) throw new Error("Harbor checkout changed after it was resolved");
   await mkdir(directory, { recursive: false, mode: 0o700 });
-  const run = (args: readonly string[], input: Buffer = empty, index?: string) => git(source.root, args, input, index);
+  const run: Run = (args, input = empty, index) => git(source.root, args, input, index);
   const original = new Map<string, Entry>();
   for (const row of gitPathRows(await run(["ls-tree", "-rz", "--full-tree", source.base]))) {
     const split = row.indexOf("\t");
@@ -42,6 +66,22 @@ export async function openHarborWorkspace(source: RepositorySource, destination:
     if (!mode || !oid || !["100644", "100755", "120000", "160000"].includes(mode) || !/^[a-f0-9]{40}$/.test(oid))
       throw new Error("Invalid Harbor base tree entry");
     original.set(path, { mode, oid });
+  }
+  let rows = "";
+  for (const path of prepared) {
+    const entry = await preparedEntry(run, source.root, path);
+    if (entry) original.set(path, entry);
+    else original.delete(path);
+    rows += indexRow(path, entry);
+  }
+  const start = join(directory, "start-index");
+  let startTree: string;
+  try {
+    await run(["read-tree", source.base], empty, start);
+    await run(["update-index", "-z", "--index-info"], Buffer.from(rows), start);
+    startTree = text(await run(["write-tree"], empty, start)).trim();
+  } finally {
+    await rm(start, { force: true });
   }
   // A separate index never stages or changes the actual checkout.
   let files = new Map(original);
@@ -95,14 +135,10 @@ export async function openHarborWorkspace(source: RepositorySource, destination:
       if (!changed.length) return { text: "", digest: createHash("sha256").update("").digest("hex"), files: changed };
       const index = join(directory, "candidate-index"), proof = join(directory, "proof-index");
       try {
-        await run(["read-tree", source.base], empty, index);
-        const updates = changed.map(p => {
-          const entry = files.get(p);
-          return entry ? `${entry.mode} ${entry.oid}\t${p}\0` : `0 ${"0".repeat(40)}\t${p}\0`;
-        }).join("");
-        await run(["update-index", "-z", "--index-info"], Buffer.from(updates), index);
-        const patch = await run(["diff", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", source.base], empty, index);
-        await run(["read-tree", source.base], empty, proof);
+        await run(["read-tree", startTree], empty, index);
+        await run(["update-index", "-z", "--index-info"], Buffer.from(changed.map(p => indexRow(p, files.get(p))).join("")), index);
+        const patch = await run(["diff", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", startTree], empty, index);
+        await run(["read-tree", startTree], empty, proof);
         await run(["apply", "--cached", "--binary", "--whitespace=nowarn", "-"], patch, proof);
         if (text(await run(["write-tree"], empty, proof)) !== text(await run(["write-tree"], empty, index)))
           throw new Error("Harbor patch did not reproduce its candidate tree");

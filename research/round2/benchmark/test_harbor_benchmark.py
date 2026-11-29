@@ -145,6 +145,10 @@ class ChungusAgentTest(unittest.TestCase):
         self.assertNotIn("OTHER_SECRET", env)
         self.assertIn(("/tmp/chungus-diagnostic/condition.json", '{"research": {}}'), uploads)
         self.assertIn(("/tmp/chungus-diagnostic/task.md", "x"), uploads)
+        # Like standalone Pi's edits, the candidate lands in the working tree Harbor prepared, not the index.
+        apply = next(command for command, _ in calls if "git apply" in command)
+        self.assertRegex(apply, r'^test "\$\(git rev-parse --verify HEAD\)" = b{40} && '
+                                r"if test -s (\S+); then git apply --check -- \1 && git apply -- \1; fi$")
 
     def test_the_instruction_harbor_passes_is_checked_not_the_raw_task_file(self):
         instruction = "line one\nline two\n"

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import type { TestContext } from "node:test";
 import { openHarborWorkspace, resolveHarborRepository } from "../src/pi/harbor-workspace.ts";
 import { decisionOutcomes, diagnosticUsage, preserveRunEvidence, requireReviewedInstruction, scopeSha256 } from "../src/harbor-diagnostic.ts";
 import { sha256 } from "../src/storage/runs.ts";
@@ -51,7 +53,80 @@ test("Harbor preserves large trees, ordinary file changes and immutable nonregul
   await workspace.remove("src/value.txt");
   await workspace.restoreCheckpoint();
   assert.equal((await workspace.patch()).digest, patch.digest);
+  assert.deepEqual((await resolveHarborRepository(source, base)).prepared, []);
   await assert.rejects(resolveHarborRepository(source, first), /does not match/);
+});
+
+async function preparedFixture(t: TestContext, files: Record<string, string>) {
+  const root = await mkdtemp(join(tmpdir(), "chungus-prepared-harbor-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, "source");
+  await mkdir(source);
+  const git = (...args: string[]) => execFileSync("git", ["-C", source, "-c", "core.hooksPath=/dev/null",
+    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+  for (const [path, contents] of Object.entries(files)) await writeFile(join(source, path), contents);
+  git("init", "--quiet");
+  git("add", "--", ".");
+  git("commit", "--quiet", "-m", "base");
+  return { root, source, git, base: git("rev-parse", "HEAD") };
+}
+
+test("Harbor starts from the checkout as the image prepared it and patches relative to it", async t => {
+  const { root, source, git, base } = await preparedFixture(t, { "a.txt": "one\n", "b.txt": "two\n" });
+  await writeFile(join(source, "a.txt"), "prepared\n");
+  const resolved = await resolveHarborRepository(source, base);
+  assert.deepEqual(resolved, { root: await realpath(source), base, prepared: ["a.txt"] });
+  const policy = { allowedPaths: ["*"], protectedPaths: [] };
+  const other = await openHarborWorkspace(resolved, join(root, "other"), policy);
+  assert.equal(await other.read("a.txt"), "prepared\n");
+  assert.deepEqual(await other.patch(), { text: "", digest: createHash("sha256").update("").digest("hex"), files: [] });
+  await other.write("b.txt", "edited\n");
+  const unrelated = await other.patch();
+  assert.deepEqual(unrelated.files, ["b.txt"]);
+  assert.doesNotMatch(unrelated.text, /a\.txt/);
+  const workspace = await openHarborWorkspace(resolved, join(root, "overlay"), policy);
+  await workspace.write("a.txt", "final\n");
+  const patch = await workspace.patch();
+  assert.match(patch.text, /^-prepared$/m);
+  assert.match(patch.text, /^\+final$/m);
+  assert.equal(git("diff", "--cached", "--name-only"), "", "the real index is never staged");
+  for (const candidate of [unrelated, patch]) {
+    await writeFile(join(root, "candidate.patch"), candidate.text);
+    git("apply", "--check", "--", join(root, "candidate.patch"));
+    git("apply", "--", join(root, "candidate.patch"));
+  }
+  assert.equal(await readFile(join(source, "a.txt"), "utf8"), "final\n");
+  assert.equal(await readFile(join(source, "b.txt"), "utf8"), "edited\n");
+});
+
+test("prepared deletions and executable bits carry into the start tree; other prepared kinds fail loudly", async t => {
+  const { root, source, git, base } = await preparedFixture(t, { "gone.txt": "gone\n", "run.sh": "echo\n", "keep.txt": "keep\n" });
+  await rm(join(source, "gone.txt"));
+  await chmod(join(source, "run.sh"), 0o755);
+  const resolved = await resolveHarborRepository(source, base);
+  assert.deepEqual(resolved.prepared, ["gone.txt", "run.sh"]);
+  const workspace = await openHarborWorkspace(resolved, join(root, "overlay"), { allowedPaths: ["*"], protectedPaths: [] });
+  assert.deepEqual(await workspace.list(), ["keep.txt", "run.sh"]);
+  await assert.rejects(workspace.read("gone.txt"), /does not exist/);
+  await workspace.write("run.sh", "echo changed\n");
+  const patch = await workspace.patch();
+  assert.deepEqual(patch.files, ["run.sh"]);
+  assert.match(patch.text, /^index [0-9a-f]{40}\.\.[0-9a-f]{40} 100755$/m);
+  assert.doesNotMatch(patch.text, /mode/);
+  await writeFile(join(root, "candidate.patch"), patch.text);
+  git("apply", "--", join(root, "candidate.patch"));
+  assert.equal(await readFile(join(source, "run.sh"), "utf8"), "echo changed\n");
+
+  await rm(join(source, "keep.txt"));
+  await symlink("run.sh", join(source, "keep.txt"));
+  await assert.rejects(openHarborWorkspace(await resolveHarborRepository(source, base), join(root, "link"),
+    { allowedPaths: ["*"], protectedPaths: [] }), /Harbor prepared keep\.txt as something other than a regular file/);
+  await rm(join(source, "keep.txt"));
+  await mkdir(join(source, "keep.txt"));
+  await writeFile(join(source, "keep.txt", "inside"), "x\n");
+  await assert.rejects(openHarborWorkspace(await resolveHarborRepository(source, base), join(root, "directory"),
+    { allowedPaths: ["*"], protectedPaths: [] }), /Harbor prepared keep\.txt as something other than a regular file/);
 });
 
 test("diagnostic usage reports cache-inclusive input and leaves unknown cost unknown", () => {

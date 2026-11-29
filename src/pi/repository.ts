@@ -93,6 +93,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   const workspace = harbor
     ? await openHarborWorkspace(source, join(context.store.attempt, "workspace"), policy)
     : await openRepository(source, join(context.store.attempt, "workspace"), policy);
+  if (source.prepared?.length) context.store.event("harbor_checkout_prepared", { paths: source.prepared });
   const rollbackEnabled = (mode === "pi-task-driven" || mode === "pi-single-budgeted") && config.research?.rollback !== false;
   const research = mode === "pi-task-driven" ? config.research : undefined;
   const contextPolicy = research?.context;

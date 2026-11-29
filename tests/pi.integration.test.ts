@@ -156,6 +156,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   await mkdir(join(source, "src"), { recursive: true });
   const original = join(source, "src", "value.txt");
   await writeFile(original, "before\n");
+  await writeFile(join(source, "src", "setup.txt"), "committed\n");
   const git = (...args: string[]) => execFileSync("git", ["-C", source, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args],
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
   git("init", "--template="); git("add", "src"); git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture");
@@ -174,7 +175,8 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal(git("status", "--porcelain"), "");
 
   // Exercise the Harbor workspace through the actual native Pi role runner,
-  // without a provider request or an actual Harbor/Docker trial.
+  // without a provider request or an actual Harbor/Docker trial, on a checkout the image changed.
+  await writeFile(join(source, "src", "setup.txt"), "prepared\n");
   faux.setResponses([
     fauxAssistantMessage(JSON.stringify({ plan: "Update the file", tasks: [{ id: "update", description: "Update value", dependsOn: [] }] })),
     fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "harbor candidate\n" }), { stopReason: "toolUse" }),
@@ -186,8 +188,12 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal(harborResult.state, "completed", JSON.stringify(harborResult.summary));
   const harborPatch = join(harborResult.directory, "attempts", "initial", "candidate", "change.patch");
   assert.match(await readFile(harborPatch, "utf8"), /\+harbor candidate/);
-  git("apply", "--check", "--index", "--", harborPatch);
+  git("apply", "--check", "--", harborPatch);
   assert.equal(await readFile(original, "utf8"), "before\n");
+  const harborEvents = (await readFile(join(harborResult.directory, "events.jsonl"), "utf8")).trim().split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.deepEqual(harborEvents.filter(({ type }) => type === "harbor_checkout_prepared").map(({ paths }) => paths), [["src/setup.txt"]]);
+  git("checkout", "--", "src/setup.txt");
 
   // Invalid model metadata is a measured failed attempt, not an evaluator outage.
   // A malformed second worker may not replace the last previously accepted patch.

@@ -133,7 +133,7 @@ class ChungusPi(Pi):
         patch = shlex.quote(f"{log_dir}/chungus-candidate.patch")
         await self.exec_as_agent(environment, cwd=repo, command=(
             f"test \"$(git rev-parse --verify HEAD)\" = {self.base_commit} && "
-            f"if test -s {patch}; then git apply --check --index -- {patch} && git apply --index -- {patch}; fi"
+            f"if test -s {patch}; then git apply --check -- {patch} && git apply -- {patch}; fi"
         ))
         # Harbor now runs the unchanged official verifier.
 

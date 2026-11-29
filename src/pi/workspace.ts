@@ -24,6 +24,8 @@ const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 export interface RepositorySource {
   readonly root: string;
   readonly base: string;
+  /** Tracked paths a Harbor image changed before the run, which the run starts from. */
+  readonly prepared?: readonly string[];
 }
 
 export interface RepositoryWorkspace {
