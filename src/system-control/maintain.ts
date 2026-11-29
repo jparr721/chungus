@@ -39,11 +39,12 @@ export async function maintainMap(host: PiSession, run: RunContext, map: SystemM
     const blob = gitBlobId(map.header.commit, content);
     if (blob === entries.get(path)?.blob) continue;
     const binary = content.subarray(0, 8000).includes(0);
-    if (entries.get(path)?.status === "excluded") {
+    const category = fileCategory(path);
+    if (map.header.categories && !map.header.categories.includes(category)) {
       entries.set(path, { path, blob, status: binary ? "binary" : "excluded" });
       continue;
     }
-    files.push({ path, blob, bytes: content.length, binary, category: fileCategory(path) });
+    files.push({ path, blob, bytes: content.length, binary, category });
     blobs.set(blob, content);
   }
   const descriptions = files.length ? (await describeMapFiles(host, run, files, async () => blobs,

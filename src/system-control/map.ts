@@ -2,6 +2,8 @@ import { keys, requiredText } from "../config.ts";
 import { OBJECT_ID, repositoryPath } from "../pi/workspace.ts";
 import { tokenMetrics } from "../usage.ts";
 import type { TokenMetric } from "../usage.ts";
+import { fileCategories } from "./tree.ts";
+import type { FileCategory } from "./tree.ts";
 
 export interface MapUsage {
   readonly calls: number;
@@ -17,6 +19,7 @@ export interface MapHeader {
   readonly repository: string;
   readonly commit: string;
   readonly builder: string;
+  readonly categories?: readonly FileCategory[];
   readonly promptSha256: string;
   readonly files: number;
   readonly usage: MapUsage | null;
@@ -75,9 +78,13 @@ export function parseMapUsage(value: unknown): MapUsage | null {
 }
 
 function parseHeader(value: unknown): MapHeader {
-  const row = keys(value, "map header", ["kind", "version", "repository", "commit", "builder", "promptSha256", "files", "usage"]);
+  const row = keys(value, "map header", ["kind", "version", "repository", "commit", "builder", "promptSha256", "files", "usage", "categories"]);
   if (row.kind !== "chungus-system-map" || row.version !== 1) throw new Error("Unrecognized System Control map format");
+  const categories = row.categories === undefined ? undefined : texts(row.categories, "map categories");
+  if (categories && (new Set(categories).size !== categories.length ||
+      !categories.every(category => fileCategories.includes(category as FileCategory)))) throw new Error("Invalid map file categories");
   return { kind: row.kind, version: row.version, repository: requiredText(row.repository, "map repository"),
+    ...(categories === undefined ? {} : { categories: categories as FileCategory[] }),
     commit: matched(row.commit, "map commit", OBJECT_ID), builder: requiredText(row.builder, "map builder"),
     promptSha256: matched(row.promptSha256, "map prompt hash", /^[0-9a-f]{64}$/),
     files: count(row.files, "map file count"), usage: parseMapUsage(row.usage) };

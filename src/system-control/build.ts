@@ -247,7 +247,7 @@ export async function buildMap(host: PiSession, run: RunContext, options: BuildM
   const linked = linkEntries(entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   run.store.event("system_control_map_built", { repository, commit, files: files.length, droppedLinks: linked.droppedLinks });
   return { header: { kind: "chungus-system-map", version: 1, repository, commit,
-    builder: `${host.model.provider}/${host.model.id}`, promptSha256, files: linked.entries.length, usage },
+    builder: `${host.model.provider}/${host.model.id}`, ...(categories ? { categories } : {}), promptSha256, files: linked.entries.length, usage },
     entries: linked.entries };
 }
 

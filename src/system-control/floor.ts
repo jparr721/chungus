@@ -97,5 +97,5 @@ export async function buildFloor({ repo, repository, commit, categories }: Floor
     return { ...identity, status: "described", purpose, symbols, behavior: [], criticality: null, assumptions: [], dependsOn: [], usedBy: [] };
   });
   return { header: { kind: "chungus-system-map", version: 1, repository: name, commit, builder: "none",
-    promptSha256: floorIdentity, files: entries.length, usage: null }, entries };
+    ...(categories ? { categories } : {}), promptSha256: floorIdentity, files: entries.length, usage: null }, entries };
 }
