@@ -163,7 +163,7 @@ export function bindSweRebenchWorkspaceAudit(rawSnapshot: unknown, auditBytes: B
   const controls = new Map<string, Record<string, unknown>>();
   for (const value of scope.tasks) {
     const row = record(value, "control task"), id = safeId(row.id), source = sourceById.get(id);
-    if (!source || controls.has(id) || !["taskSha256", "statementSha256", "verifierSha256", "harborTaskChecksum", "harborTaskName", "image"]
+    if (!source || controls.has(id) || !["taskSha256", "statementSha256", "instructionSha256", "verifierSha256", "harborTaskChecksum", "harborTaskName", "image"]
         .every(key => row[key] === source[key])) throw new Error("Control cohort differs from the inspected task");
     digest(row.offlineTaskChecksum, "offline task checksum");
     digest(row.offlineTaskSha256, "offline task package");

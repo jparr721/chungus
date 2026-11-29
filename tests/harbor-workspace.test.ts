@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { openHarborWorkspace, resolveHarborRepository } from "../src/pi/harbor-workspace.ts";
-import { decisionOutcomes, diagnosticUsage, preserveRunEvidence, requireReviewedInstruction } from "../src/harbor-diagnostic.ts";
+import { decisionOutcomes, diagnosticUsage, preserveRunEvidence, requireReviewedInstruction, scopeSha256 } from "../src/harbor-diagnostic.ts";
 import { sha256 } from "../src/storage/runs.ts";
 
 test("Harbor preserves large trees, ordinary file changes and immutable nonregular entries", async t => {
@@ -72,8 +72,12 @@ test("diagnostic usage reports cache-inclusive input and leaves unknown cost unk
   assert.equal(diagnosticUsage(unknown)?.costUsd, null);
 });
 
+test("the diagnostic pins the committed cohort file", async () => {
+  const cohort = await readFile(new URL("../research/round2/benchmark/swe-rebench-control-cohort.json", import.meta.url));
+  assert.equal(scopeSha256, sha256(cohort));
+});
+
 test("the diagnostic checks the instruction Harbor passes, not the raw task file", () => {
-  // Harbor reads instruction.md as text, so a CRLF file reaches the agent with LF line endings.
   const instruction = "line one\nline two\n", raw = instruction.replaceAll("\n", "\r\n");
   const scope = { tasks: [{ id: "task", statementSha256: sha256(raw), instructionSha256: sha256(instruction) }] };
   requireReviewedInstruction(scope, "task", instruction);

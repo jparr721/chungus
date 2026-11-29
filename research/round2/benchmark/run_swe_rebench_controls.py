@@ -38,7 +38,7 @@ def validate_source(root, scope):
     by_id = {task["id"]: task for task in inventory["tasks"]}
     for task in scope["tasks"]:
         source = by_id[task["id"]]
-        for key in ("taskSha256", "statementSha256", "verifierSha256",
+        for key in ("taskSha256", "statementSha256", "instructionSha256", "verifierSha256",
                     "harborTaskChecksum", "harborTaskName", "image"):
             if source[key] != task[key]:
                 raise ValueError("Control task differs from reviewed package")

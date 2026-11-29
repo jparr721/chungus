@@ -22,14 +22,14 @@ export const diagnosticTask = Object.freeze({
   model: "openai/gpt-6-luna",
   thinking: "medium",
 });
-const scopeSha256 = "bde5dbaa38d029b52547a3a52e5b67e4254094c0728b3a98eb136a89c6b2c995";
+export const scopeSha256 = "bde5dbaa38d029b52547a3a52e5b67e4254094c0728b3a98eb136a89c6b2c995";
 
 /** Harbor passes the agent `Task.instruction`, which reads instruction.md as text (CRLF arrives as LF),
  * so check that text's reviewed hash, not the raw file's `statementSha256`. */
 export function requireReviewedInstruction(scope: { tasks: readonly { id: string; instructionSha256: string }[] },
-    taskId: string, task: string): void {
+    taskId: string, instruction: string): void {
   const expected = scope.tasks.find(row => row.id === taskId);
-  if (!expected || sha256(task) !== expected.instructionSha256) throw new Error("Task statement differs from the reviewed cohort");
+  if (!expected || sha256(instruction) !== expected.instructionSha256) throw new Error("Task statement differs from the reviewed cohort");
 }
 
 /** Chungus counts uncached input and both cache categories separately; Harbor

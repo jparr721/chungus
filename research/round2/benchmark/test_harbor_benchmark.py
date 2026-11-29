@@ -147,7 +147,6 @@ class ChungusAgentTest(unittest.TestCase):
         self.assertIn(("/tmp/chungus-diagnostic/task.md", "x"), uploads)
 
     def test_the_instruction_harbor_passes_is_checked_not_the_raw_task_file(self):
-        # Harbor reads instruction.md as text, so a CRLF file reaches the agent with LF line endings.
         instruction = "line one\nline two\n"
         row = {"statementSha256": sha256(instruction.replace("\n", "\r\n")), "instructionSha256": sha256(instruction)}
         calls, _ = self.run_reviewed(instruction, **row)

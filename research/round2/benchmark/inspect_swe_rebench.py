@@ -164,7 +164,7 @@ def inspect(root):
             "harborTaskChecksum": checksum,
             "taskSha256": tree_digest(path),
             "statementSha256": sha(read_regular(path / "instruction.md")),
-            # What agents receive: Harbor reads the file as text, so CRLF line endings arrive as LF.
+            # What agents receive: Harbor turns CRLF line endings into LF and strips leading canary lines.
             "instructionSha256": sha(official.instruction.encode("utf-8")),
             "verifierSha256": tree_digest(path / "tests"),
         })
