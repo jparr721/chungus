@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
 import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
@@ -61,31 +61,35 @@ function gitBlobId(oid: string, bytes: Buffer): string {
   return createHash(oid.length === 40 ? "sha1" : "sha256").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 }
 
-/** Git plumbing with no output-size or wall-clock ceiling unless a caller sets one. */
-export function git(directory: string, args: readonly string[], input: Buffer | Iterable<Buffer> | AsyncIterable<Buffer> = EMPTY, index?: string, maxBuffer = Infinity, timeoutMs = 0): Promise<Buffer> {
-  return new Promise((resolveOutput, reject) => {
-    const child = execFile("git", [
+function gitInvocation(directory: string, args: readonly string[], index?: string) {
+  return {
+    args: [
       "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
       "-c", "core.untrackedCache=false", "-c", "core.attributesFile=/dev/null",
       "-c", "core.excludesFile=/dev/null", ...args,
-    ], {
-      cwd: directory,
-      encoding: "buffer",
-      maxBuffer,
-      timeout: timeoutMs,
-      env: {
-        PATH: process.env.PATH,
-        LC_ALL: "C",
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: "/dev/null",
-        GIT_TERMINAL_PROMPT: "0",
-        GIT_OPTIONAL_LOCKS: "0",
-        GIT_NO_REPLACE_OBJECTS: "1",
-        GIT_NO_LAZY_FETCH: "1",
-        GIT_ATTR_NOSYSTEM: "1",
-        GIT_ALLOW_PROTOCOL: "",
-        ...(index === undefined ? {} : { GIT_INDEX_FILE: index }),
-      },
+    ],
+    options: { cwd: directory, env: {
+      PATH: process.env.PATH,
+      LC_ALL: "C",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_OPTIONAL_LOCKS: "0",
+      GIT_NO_REPLACE_OBJECTS: "1",
+      GIT_NO_LAZY_FETCH: "1",
+      GIT_ATTR_NOSYSTEM: "1",
+      GIT_ALLOW_PROTOCOL: "",
+      ...(index === undefined ? {} : { GIT_INDEX_FILE: index }),
+    } },
+  };
+}
+
+/** Git plumbing with no output-size or wall-clock ceiling unless a caller sets one. */
+export function git(directory: string, args: readonly string[], input: Buffer | Iterable<Buffer> | AsyncIterable<Buffer> = EMPTY, index?: string, maxBuffer = Infinity, timeoutMs = 0): Promise<Buffer> {
+  const invocation = gitInvocation(directory, args, index);
+  return new Promise((resolveOutput, reject) => {
+    const child = execFile("git", invocation.args, {
+      ...invocation.options, encoding: "buffer", maxBuffer, timeout: timeoutMs,
     }, (error, stdout) => {
       if (error) reject(new Error("Git could not " + args[0] + " the repository snapshot", { cause: error }));
       else resolveOutput(stdout);
@@ -102,6 +106,28 @@ export function git(directory: string, args: readonly string[], input: Buffer | 
       });
     }
   });
+}
+
+/** Stream Git output with backpressure instead of buffering a whole object batch. */
+export async function* gitStream(directory: string, args: readonly string[], input: Iterable<Buffer>): AsyncIterable<Buffer> {
+  const invocation = gitInvocation(directory, args);
+  const child = spawn("git", invocation.args, { ...invocation.options, stdio: ["pipe", "pipe", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-2000); });
+  const closed = new Promise<Error | undefined>(resolve => {
+    child.once("error", resolve);
+    child.once("close", code => resolve(code === 0 ? undefined : new Error(stderr.trim() || `Git exited with status ${code}`)));
+  });
+  const written = pipeline(Readable.from(input), child.stdin).then(() => undefined, (error: unknown) => error);
+  try {
+    for await (const chunk of child.stdout) yield chunk as Buffer;
+    const error = (await closed) ?? (await written);
+    if (error) throw new Error(`Git could not ${args[0]} the repository snapshot`, { cause: error });
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await closed;
+    await written;
+  }
 }
 
 function portable(path: string): string {
