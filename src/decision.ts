@@ -8,7 +8,7 @@ import type { RunContext } from "./run.ts";
 import { UnsupportedRun } from "./run.ts";
 import { sha256 } from "./storage/runs.ts";
 
-export type DecisionPurpose = "file_relevance" | "context_relevance" | "context_compaction" | "next_action" | "continue" | "entry_route" | "reasoning_effort";
+export type DecisionPurpose = "file_relevance" | "handoff_relevance" | "context_relevance" | "context_compaction" | "next_action" | "continue" | "entry_route" | "reasoning_effort";
 export type DecisionCandidate = { readonly id: string; readonly text: string };
 export type DecisionScores = Readonly<Record<string, number>>;
 interface DecisionObserver { onRequest(): void }
@@ -24,6 +24,7 @@ const WINDOW_SHARE = 0.9;
 
 const instructions: Record<DecisionPurpose, string> = {
   file_relevance: "Is this file likely to need reading or changing to complete the task?",
+  handoff_relevance: "Would giving this file entry or prior finding to the next role help it complete its assignment?",
   context_relevance: "Is this information useful to the current task or role?",
   context_compaction: "Is this observation valuable enough to keep its full content in the immediate context?",
   next_action: "Is this eligible action appropriate and useful as the next step?",
@@ -164,6 +165,7 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
     const fallback = (reason: string) => {
       signal.throwIfAborted();
       if (purpose === "file_relevance") throw new Error(`System Control localization could not obtain model scores (${reason})`);
+      if (purpose === "handoff_relevance") throw new Error(`System Control handoff could not obtain model scores (${reason})`);
       // Lexical relevance is meaningful for context and task order. For cost/effort/routing decisions it is not
       // evidence of utility: abstain rather than accidentally stop work or choose an execution mode.
       // An empty context score set explicitly delegates to that policy's own baseline, without applying model thresholds.

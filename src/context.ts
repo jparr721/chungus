@@ -11,10 +11,17 @@ export interface ContextPolicy {
   readonly minScore: number;
 }
 
+export interface ContextArtifactOrigin {
+  readonly role: string;
+  readonly revision: string;
+  readonly taskId?: string;
+}
+
 export interface ContextArtifact {
   readonly id: string;
   readonly text: string;
   readonly semanticText?: string;
+  readonly origin?: ContextArtifactOrigin;
 }
 
 export type ContextRanker = (purpose: "context_relevance" | "context_compaction", query: string,
@@ -29,8 +36,9 @@ export interface ContextProjection {
   readonly projectedChars: number;
 }
 
-export function contextArtifact(text: string, semanticText?: string): ContextArtifact {
-  return { id: createHash("sha256").update(text).digest("hex"), text, ...(semanticText === undefined ? {} : { semanticText }) };
+export function contextArtifact(text: string, semanticText?: string, origin?: ContextArtifactOrigin): ContextArtifact {
+  return { id: createHash("sha256").update(text).digest("hex"), text,
+    ...(semanticText === undefined ? {} : { semanticText }), ...(origin === undefined ? {} : { origin }) };
 }
 
 function distinct(artifacts: readonly ContextArtifact[]): ContextArtifact[] {

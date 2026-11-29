@@ -85,3 +85,11 @@ test("System Control validates an absolute map path and requires model-backed lo
   assert.throws(() => parseConfig({ research: { decision, systemControl: { ...systemControl, map: "map.jsonl" } } }), /absolute/);
   assert.throws(() => parseConfig({ research: { decision, systemControl: { ...systemControl, extra: false } } }), /unknown.*extra/i);
 });
+
+test("the joint handoff budget accepts zero and requires System Control localization", () => {
+  const decision = { mode: "native-classifier", model: { provider: "typesafe", id: "jev" } };
+  const systemControl = { map: "/fixture/map.jsonl", localize: true, handoffTokens: 0 };
+  assert.equal(parseConfig({ research: { systemControl, decision } }).research?.systemControl?.handoffTokens, 0);
+  assert.throws(() => parseConfig({ research: { decision, systemControl: { ...systemControl, handoffTokens: -1 } } }), /handoffTokens/);
+  assert.throws(() => parseConfig({ research: { decision, systemControl: { ...systemControl, localize: false } } }), /requires.*localization/i);
+});

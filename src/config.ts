@@ -58,6 +58,7 @@ export interface SchedulerPolicy {
 export interface SystemControlPolicy {
   readonly map: string;
   readonly localize: boolean;
+  readonly handoffTokens?: number;
   readonly variant?: "plain" | "criticality";
   readonly maintain?: ModelSpec;
 }
@@ -175,13 +176,16 @@ function parseModels(input: unknown): ModelPolicy {
 
 function parseSystemControl(input: unknown, decision: DecisionPolicy): SystemControlPolicy {
   const label = "research.systemControl";
-  const row = keys(input, label, ["map", "localize", "variant", "maintain"]);
+  const row = keys(input, label, ["map", "localize", "variant", "maintain", "handoffTokens"]);
   const map = requiredText(row.map, `${label}.map`);
   if (!isAbsolute(map) || map.includes("\0")) throw new Error(`${label}.map must be an absolute path`);
   const localize = boolean(row.localize, `${label}.localize`);
+  const handoffTokens = row.handoffTokens === undefined ? undefined
+    : integer(row.handoffTokens, `${label}.handoffTokens`, 0, Number.MAX_SAFE_INTEGER);
+  if (handoffTokens !== undefined && !localize) throw new Error("A joint handoff requires System Control localization");
   if (localize && decision.mode !== "native-classifier" && decision.mode !== "chat-json")
     throw new Error("System Control localization requires a model-backed research.decision");
-  return { map, localize,
+  return { map, localize, ...(handoffTokens === undefined ? {} : { handoffTokens }),
     ...(row.variant === undefined ? {} : { variant: choice(row.variant, `${label}.variant`, ["plain", "criticality"] as const) }),
     ...(row.maintain === undefined ? {} : { maintain: parseModel(row.maintain, `${label}.maintain`) }) };
 }
