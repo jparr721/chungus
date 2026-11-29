@@ -16,6 +16,12 @@ PI_VERSION = "1.7.0"
 REMOTE = "/tmp/chungus-diagnostic"
 
 
+def pinned_lock(root):
+    # npm package installations do not retain a root package-lock.json. The
+    # build packages its exact copy alongside the headless diagnostic.
+    return root / "dist/src/harbor-package-lock.json"
+
+
 class ChungusPi(Pi):
     # Native Pi's session resume and trajectory converter do not describe
     # Chungus's separate role sessions. Only claim supported capabilities.
@@ -46,11 +52,12 @@ class ChungusPi(Pi):
         await super().install(environment)
         with tempfile.TemporaryDirectory(prefix="chungus-harbor-") as temp:
             stage = Path(temp)
-            for relative in ("package.json", "package-lock.json", "configs/research.json",
+            for relative in ("package.json", "configs/research.json",
                              "research/round2/benchmark/swe-rebench-control-cohort.json"):
                 target = stage / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(self.package_root / relative, target)
+            shutil.copyfile(pinned_lock(self.package_root), stage / "package-lock.json")
             shutil.copytree(self.package_root / "dist/src", stage / "dist/src")
             await environment.upload_dir(stage, REMOTE)
         if environment.default_user is not None:

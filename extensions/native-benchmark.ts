@@ -266,6 +266,103 @@ export interface SweRebenchControlHandle {
   cancel(): void;
 }
 
+export const HARBOR_DIAGNOSTIC = Object.freeze({
+  provider: "openai", model: "gpt-6-luna", thinking: "medium", calls: 20,
+  task: "ludo-technologies__pyscn-500",
+});
+export interface HarborDiagnosticHandle {
+  readonly directory: string;
+  readonly result: Promise<{ report: string }>;
+  cancel(): void;
+}
+
+type DiagnosticPhase = "prepare" | "controls" | "live";
+type PhaseRunner = (phase: DiagnosticPhase, args: readonly string[], env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<void>;
+
+/** No credential is passed to either preparation or the no-model controls. */
+export async function runHarborDiagnosticPhases(options: {
+  directory: string; release: string; version: string; calls: number; environment: NodeJS.ProcessEnv;
+  signal: AbortSignal; onStage: (line: string) => void; run: PhaseRunner;
+}): Promise<void> {
+  const { directory, release, version, calls, signal, onStage, run, environment } = options;
+  const key = environment.OPENAI_API_KEY;
+  if (!key?.trim()) throw new Error("Launch Pi with the OpenAI API key available in its environment. No paid attempts started.");
+  const env = preparationEnvironment(environment);
+  signal.throwIfAborted();
+  onStage("Preparing the reviewed SWE-rebench diagnostic");
+  await run("prepare", ["--release", release, "--output", directory, "--version", version, "--calls", String(calls)], env, signal);
+  signal.throwIfAborted();
+  onStage("Validating the official no-model controls");
+  await run("controls", ["--output", directory], env, signal);
+  signal.throwIfAborted();
+  onStage("Controls passed. Starting the paired native model trials.");
+  await run("live", ["--output", directory, "--confirm-live"], { ...env, OPENAI_API_KEY: key }, signal);
+}
+
+/** The interactive extension starts the same frozen Harbor diagnostic that
+ * the standalone driver supports. Harbor, not the active Pi conversation,
+ * owns the two independent trials and the official grader. */
+export function startNativeHarborDiagnostic(options: {
+  version: string; calls: number; onStage: (line: string) => void;
+}): HarborDiagnosticHandle {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(options.version) || !Number.isSafeInteger(options.calls)
+    || options.calls < 1 || options.calls > 1000) throw new Error("Invalid diagnostic version or model-turn budget");
+  const helper = "research/round2/benchmark/harbor_pair.py";
+  const root = benchmarkRoot(import.meta.dirname, [helper, "research/round2/benchmark/harbor_agent.py",
+    "research/round2/benchmark/harbor-report.mjs", "dist/src/harbor-diagnostic.js", "dist/src/harbor-package-lock.json"]);
+  const cache = join(homedir(), ".cache", "chungus", "benchmarks");
+  const directory = join(cache, "swe-rebench-july-2026", "diagnostics", randomUUID());
+  const controller = new AbortController();
+  const result = (async () => {
+    const python = await harborPython();
+    await runHarborDiagnosticPhases({ directory, release: join(cache, "swe-rebench-07-2026"),
+      version: options.version, calls: options.calls, environment: process.env,
+      signal: controller.signal, onStage: options.onStage,
+      async run(phase, args, env, signal) {
+        await new Promise<void>((resolvePromise, reject) => {
+          signal.throwIfAborted();
+          const child = spawn(python, ["-B", join(root, helper), phase, ...args],
+            { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+          let buffer = "", stderr = "", launchError: Error | undefined;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          child.stdout.on("data", (chunk: Buffer) => {
+            const lines = (buffer + chunk.toString("utf8")).split("\n");
+            buffer = lines.pop()!.slice(-4096);
+            for (const line of lines) {
+              if (/^Starting Harbor (nop|oracle|pi|chungus)$/.test(line.trim()) ||
+                  /^(nop|oracle|pi|chungus): reward (0|1|None)(?:\.0)?$/.test(line.trim()))
+                options.onStage(textLine(line));
+            }
+          });
+          child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-4096); });
+          const cancel = () => {
+            child.kill("SIGTERM");
+            timer = setTimeout(() => child.kill("SIGKILL"), 35000).unref();
+          };
+          signal.addEventListener("abort", cancel, { once: true });
+          if (signal.aborted) cancel();
+          child.once("error", error => { launchError = error; });
+          child.once("close", code => {
+            signal.removeEventListener("abort", cancel);
+            if (timer) clearTimeout(timer);
+            if (signal.aborted) { reject(signal.reason); return; }
+            if (launchError) { reject(new Error("Could not start the Harbor diagnostic")); return; }
+            if (stderr.includes("Docker is not accessible to the Pi process")) {
+              reject(new Error("Docker is not accessible to Pi. No paid attempts started.")); return;
+            }
+            if (code !== 0) { reject(new Error(`Harbor diagnostic ${phase} failed. Inspect the local trial artifacts.`)); return; }
+            resolvePromise();
+          });
+        });
+      },
+    });
+    const report = join(directory, "report.html");
+    if (!existsSync(report)) throw new Error("Harbor finished without a diagnostic report");
+    return { report };
+  })();
+  return { directory, result, cancel: () => controller.abort(new DOMException("Diagnostic cancelled", "AbortError")) };
+}
+
 /** Run only the fixed, reviewed no-model Harbor controls. No inference keys,
  * model selection or arbitrary task/agent configuration are accepted here. */
 export function startSweRebenchControls(options: { onStage: (line: string) => void }): SweRebenchControlHandle {

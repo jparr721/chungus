@@ -16,6 +16,24 @@ To make Chungus available in later Pi sessions, run `pi install "$PWD"` from the
 
 ## SWE-rebench July 2026
 
+Launch the first paired diagnostic from interactive Pi, with the OpenAI API
+key supplied to Pi at startup and GPT-6 Luna selected at medium thinking:
+
+```text
+/chungus benchmark swe-rebench run
+/chungus-status
+/chungus-cancel
+/chungus-inspect
+```
+
+The command prepares the reviewed task, runs the official no-model controls,
+then runs standalone Pi and Chungus in independent Harbor trials after
+confirmation. Open the reported `report.html` to see the version's results.
+The default diagnostic has 20 declared model turns per condition; optional
+`--calls N` and `--version LABEL` flags set the experiment budget and label.
+This is a one-task diagnostic, not a full SWE-rebench score. It requires
+Docker accessible from Pi and Harbor 0.27.0 on Pi's PATH.
+
 `/chungus benchmark swe-rebench` currently performs a read-only readiness review of a locally reviewed July 2026 inventory and its official control receipts. It cannot start inference. The real dataset archive, compatible base snapshots, and independent Harbor evaluator still need verification against the actual release; a fixture or a self-reported reward is not a substitute.
 
 The review binds the selected Luna model and medium effort to the documented cutoff, requires an explicit disposition for all 111 published problems, checks dates of the original issue and solution PR, and checks pinned task, verifier, image and control receipt identities. Only reviewed ordinary non-security engineering tasks are eligible. The cost-tier plan reports the number of paired attempts and nominal settled cost against the declared approval; identical ceilings are not evidence of identical realized compute.

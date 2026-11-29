@@ -9,6 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import signal
 import subprocess
 import tempfile
 import warnings
@@ -17,7 +18,7 @@ from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfi
 from harbor.models.trial.result import TrialResult
 from harbor.trial.trial import Trial
 
-from harbor_agent import TASK_ID, BASE, MODEL, PI_VERSION
+from harbor_agent import TASK_ID, BASE, MODEL, PI_VERSION, pinned_lock
 from inspect_swe_rebench import Task, read_regular, sha, tree_digest
 from run_swe_rebench_controls import load_scope, materialize_control, require_docker, validate_source
 
@@ -32,9 +33,10 @@ def implementation_identity(root):
     if not files or not (root / "dist/src/harbor-diagnostic.js").is_file():
         raise ValueError("Build the pinned Chungus package first")
     entries = [[p.relative_to(root).as_posix(), hashlib.sha256(p.read_bytes()).hexdigest()] for p in files]
-    for name in ("package.json", "package-lock.json", "configs/research.json",
+    for name in ("package.json", "configs/research.json",
                  "research/round2/benchmark/harbor_agent.py", "research/round2/benchmark/harbor_pair.py"):
         entries.append([name, hashlib.sha256((root / name).read_bytes()).hexdigest()])
+    entries.append(["package-lock.json", hashlib.sha256(pinned_lock(root).read_bytes()).hexdigest()])
     return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -188,6 +190,18 @@ async def run_phase(output, phase):
         raise ValueError("Official control did not give its expected reward")
 
 
+async def run_managed_phase(output, phase):
+    # Give Harbor a chance to clean up its current trial when cancelled from
+    # the interactive Pi command. Do not start another trial after cancellation.
+    loop = asyncio.get_running_loop()
+    current = asyncio.current_task()
+    loop.add_signal_handler(signal.SIGTERM, current.cancel)
+    try:
+        await run_phase(output, phase)
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("prepare", "controls", "live"))
@@ -208,7 +222,7 @@ def main():
         if args.phase == "live" and not args.confirm_live:
             parser.error("live requires explicit --confirm-live after provider-budget approval")
         try:
-            asyncio.run(run_phase(output, args.phase))
+            asyncio.run(run_managed_phase(output, args.phase))
         finally:
             if (output / "pair-plan.json").is_file():
                 refresh_report(output, check=False)
