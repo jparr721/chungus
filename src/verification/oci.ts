@@ -250,7 +250,7 @@ export async function runOci(options: OciOptions, request: OciRequest, signal: A
     if (archive.kind !== "reviewed-repository-archive" || !isReviewedRepositoryArchive(archive) || !profile ||
         profile.taskId !== archive.profile.taskId || options.image !== profile.image || !Number.isSafeInteger(archive.byteLength) ||
         archive.byteLength < 1024 ||
-        archive.byteLength > profile.bytes + 16 * 1024 * 1024 + (profile.files + 4096) * 4096 + 1024)
+        archive.byteLength > profile.storageMb * 1024 * 1024)
       throw new OciInfrastructureError("Repository archive is outside the reviewed source capacity");
     async function* verifiedChunks() {
       let bytes = 0;

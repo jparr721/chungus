@@ -19,6 +19,7 @@ import { bounded, repositoryTools } from "./tools.ts";
 import { runTaskDriven } from "./task-driven.ts";
 import { openRepository, resolveRepository } from "./workspace.ts";
 import type { RepositorySource } from "./workspace.ts";
+import { openHarborWorkspace, resolveHarborRepository } from "./harbor-workspace.ts";
 
 export type RepositoryMode = Extract<Mode, `pi-${string}`>;
 type RepositoryChecker = ReturnType<typeof createRepositoryChecker>;
@@ -28,6 +29,7 @@ interface RepositoryOptions {
   readonly task: string;
   readonly pi: PiSession;
   readonly expectedBaseCommit?: string;
+  readonly harbor?: { readonly storageBytes: number; readonly timeoutMs: number };
 }
 
 async function repositoryOutput(config: Config, repo: string): Promise<string> {
@@ -80,9 +82,13 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
   const pi = options.pi;
   if (!policy) throw new Error("Provide a repository tool policy");
   if (!options.task.trim()) throw new Error("Provide a repository task");
+  if (options.harbor && (!options.expectedBaseCommit || policy.checks.length || config.sandbox))
+    throw new Error("Harbor's diagnostic uses a frozen base and the independent verifier, not nested OCI checks");
   const checker = config.sandbox ? createRepositoryChecker(config.sandbox) : undefined;
   if (policy.checks.length && !checker) throw new UnsupportedRun("Repository checks require a configured OCI sandbox");
-  const source = await resolveRepository(options.repo);
+  const source = options.harbor
+    ? await resolveHarborRepository(options.repo, options.expectedBaseCommit!)
+    : await resolveRepository(options.repo);
   if (options.expectedBaseCommit !== undefined && source.base !== options.expectedBaseCommit) throw new Error("Repository base does not match frozen task");
   const output = await repositoryOutput(config, source.root);
   return startRun(mode, { ...config, output }, {
@@ -92,7 +98,7 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
     try {
       const rank = mode === "pi-task-driven" && config.research ? createDecisionRanker(pi, context, config.research.decision) : undefined;
       return await runRepository(mode, context, source, config, policy, options.task, checker, pi,
-        createPiRoleRunner(pi, context, config.models, true), rank);
+        createPiRoleRunner(pi, context, config.models, true), rank, options.harbor);
     } finally {
       await rm(join(context.store.attempt, "workspace"), { recursive: true, force: true });
     }
@@ -100,8 +106,11 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
 }
 
 async function runRepository(mode: RepositoryMode, context: RunContext, source: RepositorySource, config: Config,
-  policy: RepoPolicy, task: string, checker: RepositoryChecker | undefined, pi: PiSession, runRole: RunRole, rank?: DecisionRanker) {
-  const workspace = await openRepository(source, join(context.store.attempt, "workspace"), policy);
+  policy: RepoPolicy, task: string, checker: RepositoryChecker | undefined, pi: PiSession, runRole: RunRole, rank?: DecisionRanker,
+  harbor?: { storageBytes: number; timeoutMs: number }) {
+  const workspace = harbor
+    ? await openHarborWorkspace(source, join(context.store.attempt, "workspace"), policy, harbor)
+    : await openRepository(source, join(context.store.attempt, "workspace"), policy);
   const rollbackEnabled = (mode === "pi-task-driven" || mode === "pi-single-budgeted") && config.research?.rollback !== false;
   const research = mode === "pi-task-driven" ? config.research : undefined;
   const contextPolicy = research?.context;

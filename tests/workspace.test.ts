@@ -5,9 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import { openRepository, resolveRepository } from "../src/pi/workspace.ts";
+import { limitsFor, openRepository, resolveRepository, REPOSITORY_WORKSPACE_LIMITS } from "../src/pi/workspace.ts";
 import { reviewedWorkspaceProfileByTask, reviewedWorkspaceProfile } from "../src/pi/workspace-profile.ts";
 import { runOci } from "../src/verification/oci.ts";
+import { sha256, sha256File } from "../src/storage/runs.ts";
 
 const binary = Buffer.from([0x00, 0xff, 0x01, 0x7f]);
 
@@ -130,6 +131,11 @@ test("large ordinary benchmark profiles bind to exact upstream Git trees, not ar
   const profile = reviewedWorkspaceProfileByTask("mikro-orm__mikro-orm-7799", "184cfde5c581e31379b69a391c3af80baeb2428e")!;
   assert.equal(profile.bytes, 208683821);
   assert.equal(profile.maxBlobBytes, 73562934);
+  const limits = limitsFor(profile);
+  assert.equal(limits.maxFileBytes, profile.storageMb * 1024 * 1024);
+  assert.equal(limits.maxTreeBytes, profile.storageMb * 1024 * 1024);
+  assert.equal(limits.maxFiles, Number.MAX_SAFE_INTEGER);
+  assert.equal(limitsFor(), REPOSITORY_WORKSPACE_LIMITS);
   assert.equal(reviewedWorkspaceProfile(profile.baseCommit, profile.baseTree), profile);
   assert.equal(reviewedWorkspaceProfile(profile.baseCommit, "0".repeat(40)), undefined);
   assert.equal(reviewedWorkspaceProfile("0".repeat(40), profile.baseTree), undefined);
@@ -138,4 +144,14 @@ test("large ordinary benchmark profiles bind to exact upstream Git trees, not ar
     async *chunks() { throw new Error("must not consume an unverified stream"); } };
   await assert.rejects(runOci({ image: profile.image }, { entrypoint: "python3", args: [], stdin: archive, timeoutMs: 1000 },
     new AbortController().signal), /outside the reviewed source capacity/);
+});
+
+test("large frozen artifacts use streaming hashes up to the reviewed storage allocation", async t => {
+  const root = await mkdtemp(join(tmpdir(), "chungus-patch-digest-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, "candidate.patch");
+  const body = Buffer.alloc(5 * 1024 * 1024, "a");
+  await writeFile(path, body);
+  assert.equal(await sha256File(path, 10 * 1024 * 1024 * 1024), sha256(body));
+  await assert.rejects(sha256File(path, 4 * 1024 * 1024), /storage budget/);
 });

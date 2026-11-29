@@ -1,0 +1,102 @@
+"""Harbor's native lifecycle, with Chungus as the reviewed diagnostic agent."""
+import hashlib
+import json
+from pathlib import Path
+import shlex
+import shutil
+import tempfile
+
+from harbor.agents.capabilities import AgentCapabilities
+from harbor.agents.installed.pi import Pi
+
+TASK_ID = "ludo-technologies__pyscn-500"
+BASE = "da2236d79042a50fae7f8549791f871fe22af140"
+MODEL = "openai/gpt-6-luna"
+PI_VERSION = "1.7.0"
+REMOTE = "/tmp/chungus-diagnostic"
+
+
+class ChungusPi(Pi):
+    # Native Pi's session resume and trajectory converter do not describe
+    # Chungus's separate role sessions. Only claim supported capabilities.
+    capabilities = AgentCapabilities(reasoning_effort=True)
+
+    def __init__(self, *args, package_root, version_label, calls, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.package_root = Path(package_root).resolve()
+        self.version_label = version_label
+        self.calls = calls
+        if self.model_name != MODEL or self.options.reasoning_effort != "medium":
+            raise ValueError("The reviewed diagnostic uses Luna medium")
+        if type(calls) is not int or not 1 <= calls <= 1000:
+            raise ValueError("The diagnostic requires an explicit matched model-call budget")
+        scope_bytes = (self.package_root / "research/round2/benchmark/swe-rebench-control-cohort.json").read_bytes()
+        if hashlib.sha256(scope_bytes).hexdigest() != "e5896a29596d4ce412fa22a8aaf057a9ceeab64d29d448fd3c401277b8adaf8d":
+            raise ValueError("Reviewed task scope changed")
+        scope = json.loads(scope_bytes)
+        self.task = next(row for row in scope["tasks"] if row["id"] == TASK_ID)
+
+    @staticmethod
+    def name():
+        return "chungus-pi-diagnostic"
+
+    async def install(self, environment):
+        # Reuse Harbor's normal pinned Pi installation; do not copy the
+        # operator's auth files or local platform-specific node_modules.
+        await super().install(environment)
+        with tempfile.TemporaryDirectory(prefix="chungus-harbor-") as temp:
+            stage = Path(temp)
+            for relative in ("package.json", "package-lock.json", "configs/research.json",
+                             "research/round2/benchmark/swe-rebench-control-cohort.json"):
+                target = stage / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(self.package_root / relative, target)
+            shutil.copytree(self.package_root / "dist/src", stage / "dist/src")
+            await environment.upload_dir(stage, REMOTE)
+        if environment.default_user is not None:
+            await self.exec_as_root(environment, command=f"chown -R {shlex.quote(str(environment.default_user))} {shlex.quote(REMOTE)}")
+        await self.exec_as_agent(environment,
+            command=f". ~/.nvm/nvm.sh; cd {shlex.quote(REMOTE)} && npm ci --ignore-scripts")
+
+    async def run(self, instruction, environment, context):
+        if hashlib.sha256(instruction.encode()).hexdigest() != self.task["statementSha256"]:
+            raise ValueError("Instruction is outside the reviewed diagnostic")
+        repo = (await self.exec_as_agent(environment, command="git rev-parse --show-toplevel")).stdout.strip()
+        if not repo.startswith("/") or not repo or "\n" in repo:
+            raise ValueError("Expected the official Harbor checkout")
+        if (await self.exec_as_agent(environment, command="git rev-parse --verify HEAD", cwd=repo)).stdout.strip() != BASE:
+            raise ValueError("Unexpected source commit")
+        await self._upload_config_text(environment, content=instruction,
+            remote_path=f"{REMOTE}/task.md", filename="task.md")
+        log_dir = str(self.environment_logs_dir)
+        args = ["node", f"{REMOTE}/dist/src/harbor-diagnostic.js", "--repo", repo, "--task", f"{REMOTE}/task.md",
+                "--output", f"{REMOTE}/runs", "--logs", log_dir, "--version", self.version_label,
+                "--calls", str(self.calls), "--live"]
+        # Harbor resolves the provider credential through its existing agent
+        # auth flow. No credential is copied into a package or result file.
+        await self.exec_as_agent(environment, command=". ~/.nvm/nvm.sh; " + shlex.join(args),
+            cwd=repo, env=dict(self.model_connection.env))
+        patch = shlex.quote(f"{log_dir}/chungus-candidate.patch")
+        await self.exec_as_agent(environment, cwd=repo, command=(
+            f"test \"$(git rev-parse --verify HEAD)\" = {BASE} && "
+            f"if test -s {patch}; then git apply --check --index -- {patch} && git apply --index -- {patch}; fi"
+        ))
+        # Harbor now runs the unchanged official verifier.
+
+    def populate_context_post_run(self, context):
+        path = self.logs_dir / "chungus-usage.json"
+        if not path.is_file():
+            return
+        receipt = json.loads(path.read_text())
+        if (receipt.get("taskId"), receipt.get("baseCommit"), receipt.get("model"),
+                receipt.get("thinking"), receipt.get("budgetCalls"), receipt.get("version")) != (
+                TASK_ID, BASE, MODEL, "medium", self.calls, self.version_label):
+            raise ValueError("Chungus usage receipt identity changed")
+        context.metadata = {**(context.metadata or {}), "chungus": receipt}
+        usage = receipt.get("usage")
+        if not isinstance(usage, dict):
+            return
+        context.n_input_tokens = usage.get("inputTokens")
+        context.n_cache_tokens = usage.get("cachedInputTokens")
+        context.n_output_tokens = usage.get("outputTokens")
+        context.cost_usd = usage.get("costUsd")

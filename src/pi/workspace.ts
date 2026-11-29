@@ -15,11 +15,14 @@ interface WorkspaceLimits { readonly maxFiles: number; readonly maxFileBytes: nu
 export const REPOSITORY_WORKSPACE_LIMITS: WorkspaceLimits = Object.freeze({
   maxFiles: 4096, maxFileBytes: 4 * 1024 * 1024, maxTreeBytes: 16 * 1024 * 1024, regularFilesOnly: true,
 });
-const { maxFiles: MAX_FILES, maxFileBytes: MAX_FILE_BYTES, maxTreeBytes: MAX_TREE_BYTES } = REPOSITORY_WORKSPACE_LIMITS;
-function limitsFor(profile?: ReviewedWorkspaceProfile) {
+export function limitsFor(profile?: ReviewedWorkspaceProfile): WorkspaceLimits {
   if (!profile) return REPOSITORY_WORKSPACE_LIMITS;
-  return { maxFiles: profile.files + MAX_FILES, maxFileBytes: Math.max(profile.maxBlobBytes, MAX_FILE_BYTES),
-    maxTreeBytes: profile.bytes + MAX_TREE_BYTES, regularFilesOnly: true };
+  // Reviewed benchmark tasks have a published storage allocation. Do not impose
+  // an unrelated file-count ceiling, original-largest-blob ceiling, or 16 MiB
+  // edit allowance on top of that allocation.
+  const storageBytes = profile.storageMb * 1024 * 1024;
+  return { maxFiles: Number.MAX_SAFE_INTEGER, maxFileBytes: storageBytes,
+    maxTreeBytes: storageBytes, regularFilesOnly: true };
 }
 export interface ReviewedRepositoryArchive {
   readonly kind: "reviewed-repository-archive";
@@ -63,7 +66,7 @@ interface Entry {
   readonly blob: string;
 }
 
-function git(directory: string, args: readonly string[], input: Buffer | Iterable<Buffer> | AsyncIterable<Buffer> = EMPTY, index?: string, maxBuffer = 64 * 1024 * 1024): Promise<Buffer> {
+export function git(directory: string, args: readonly string[], input: Buffer | Iterable<Buffer> | AsyncIterable<Buffer> = EMPTY, index?: string, maxBuffer = 64 * 1024 * 1024, timeoutMs = 25_000): Promise<Buffer> {
   return new Promise((resolveOutput, reject) => {
     const child = execFile("git", [
       "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
@@ -73,7 +76,7 @@ function git(directory: string, args: readonly string[], input: Buffer | Iterabl
       cwd: directory,
       encoding: "buffer",
       maxBuffer,
-      timeout: 25_000,
+      timeout: timeoutMs,
       env: {
         PATH: process.env.PATH,
         LC_ALL: "C",
@@ -109,7 +112,7 @@ function portable(path: string): string {
   return path.normalize("NFKC").toLowerCase();
 }
 
-function repositoryPath(path: string): string {
+export function repositoryPath(path: string): string {
   if (LONE_SURROGATE.test(path) || Buffer.byteLength(path) > 1024 || /[\\\x00-\x1f\x7f]/.test(path)
     || path.split("/").some((part) => !part || [".", "..", ".git"].includes(portable(part)))) {
     throw new Error("Use a checkout-relative path without traversal or Git metadata");
@@ -117,7 +120,7 @@ function repositoryPath(path: string): string {
   return path;
 }
 
-function containsPath(parent: string, child: string): boolean {
+export function containsPath(parent: string, child: string): boolean {
   return parent === child || child.startsWith(parent + "/");
 }
 
@@ -126,7 +129,7 @@ function containsDirectory(parent: string, child: string): boolean {
   return !suffix || (!isAbsolute(suffix) && suffix !== ".." && !suffix.startsWith(".." + sep));
 }
 
-function assertDirectoryLayout(paths: Iterable<string>): void {
+export function assertDirectoryLayout(paths: Iterable<string>): void {
   const entries = new Map<string, { path: string; directory: boolean }>();
   for (const path of paths) {
     const parts = path.split("/");
@@ -149,7 +152,7 @@ function assertTreeSize(count: number, bytes: number, limits: WorkspaceLimits = 
   }
 }
 
-function gitPathRows(data: Buffer): string[] {
+export function gitPathRows(data: Buffer): string[] {
   if (!data.length) return [];
   const lines = utf8.decode(data).split("\0");
   if (lines.pop() !== "") throw new Error("Incomplete Git path listing");
@@ -375,7 +378,7 @@ async function freezePatch(
     }
     const bytes = await git(privateGit, [
       "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", from, to,
-    ], EMPTY, undefined, profile ? Math.max(64 * 1024 * 1024, 4 * limitsFor(profile).maxTreeBytes) : undefined);
+    ], EMPTY, undefined, profile ? limitsFor(profile).maxTreeBytes : undefined);
     const index = join(privateGit, "proof-index");
     await git(privateGit, ["read-tree", from], EMPTY, index);
     await git(privateGit, ["apply", "--cached", "--binary", "--whitespace=nowarn", "-"], bytes, index);

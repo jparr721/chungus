@@ -3,12 +3,11 @@
     "allowedPaths": ["src"],
     "protectedPaths": ["tests"],
     "checks": [],
-    "maxToolCallsPerSlot": 80,
-    "roleTimeoutMs": 120000
+    "maxToolCallsPerSlot": 80
   },
   "maxRounds": 10,
   "maxCalls": 50,
-  "timeoutMs": 1200000,
+  "timeoutMs": 3000000,
   "research": {
     "rollback": true,
     "scheduler": {

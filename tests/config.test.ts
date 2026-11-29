@@ -9,6 +9,12 @@ test("existing policy configurations do not enable research interventions or ove
   assert.equal(config.maxCostUsd, undefined);
 });
 
+test("repository roles inherit the configured run deadline unless explicitly bounded", () => {
+  const repo = { allowedPaths: ["src"] };
+  assert.equal(parseConfig({ timeoutMs: 3_000_000, repo }).repo?.roleTimeoutMs, 3_000_000);
+  assert.equal(parseConfig({ timeoutMs: 3_000_000, repo: { ...repo, roleTimeoutMs: 90_000 } }).repo?.roleTimeoutMs, 90_000);
+});
+
 test("experiment policies independently configure models, scheduler, context and limits", () => {
   const config = parseConfig({
     models: { default: { provider: "host", id: "main", thinkingLevel: "medium" }, roles: { worker: { provider: "other", id: "cheap" } } },

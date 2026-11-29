@@ -181,3 +181,49 @@ node --experimental-strip-types --test research/round2/benchmark/prepare.test.ts
 The tests validate public field projection, private label exclusion,
 same-model controls, explicit budgets, frozen manifests and exact Git
 base commits. They consume no provider credentials or untrusted code.
+
+## First native Harbor comparison
+
+The reviewed Pyscn task is a single-task diagnostic: standalone Pi 1.7.0 and
+Chungus, GPT-6 Luna medium, the same explicit model-turn budget and Harbor task
+deadline. It is not a full SWE-rebench score. The Harbor-native workspace uses
+the task's Git object database instead of copying a size-limited source
+snapshot. It preserves existing symlinks and gitlinks as immutable entries
+without following them; this pilot does not edit submodule contents. Public
+repository checks are not wired into this diagnostic; only Harbor's original
+independent grader determines success.
+
+Build the package, then use the Python interpreter for Harbor 0.27.0:
+
+```sh
+npm run build
+python research/round2/benchmark/harbor_pair.py prepare --release /path/to/downloaded-release --output /path/to/version-run --version version-label --calls 20
+python research/round2/benchmark/harbor_pair.py controls --output /path/to/version-run
+```
+
+Preparation freezes the task, verifier, model and implementation identity.
+The official untouched-base and reference-solution controls must produce 0
+and 1 respectively. The setup phase requires Harbor's supported phase-specific
+network policy; benchmark sources are not exposed to agent networking. The
+actual Docker image, dependency installation, configured provider credential,
+and official controls must work before live execution. Explicitly approve the
+provider spending limit before running the live phase:
+
+```sh
+python research/round2/benchmark/harbor_pair.py live --output /path/to/version-run --confirm-live
+```
+
+The diagnostic matches declared model-turn and time ceilings, not actual
+dollars. Harbor's completed turns and Chungus's dispatches are accounted for
+separately; estimated costs are labeled. A failed infrastructure trial is not
+a zero benchmark score. Each phase refreshes its local `report.html`. To plot
+matched versions together, pass their run directories in chronological order:
+
+```sh
+node research/round2/benchmark/harbor-report.mjs history.html /path/to/version-a /path/to/version-b
+```
+
+Reports compare official success, cache-inclusive input, output, cached tokens,
+inference cost, and agent execution time. Missing receipts stay unknown.
+Different task identities, models, reasoning levels or budgets cannot be
+combined into the same version history.

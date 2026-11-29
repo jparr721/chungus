@@ -10,12 +10,12 @@ import { VERSION } from "@earendil-works/pi-coding-agent";
 import { launch } from "../src/application.ts";
 import { runBenchmark } from "../src/benchmark.ts";
 import type { BenchmarkProgress } from "../src/benchmark.ts";
-import { atomicWrite, sha256 } from "../src/storage/runs.ts";
+import { atomicWrite, sha256, sha256File } from "../src/storage/runs.ts";
 import type { PiSession } from "../src/pi/session.ts";
 import { waitForRun } from "../src/run.ts";
 import { preflight } from "../research/round2/benchmark/run.ts";
 import type { IndependentGrader } from "../research/round2/benchmark/run.ts";
-import { auditSweRebenchCandidate, auditSweRebenchControls, bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit, SWEREBENCH_CONTROL_COHORT_SHA256 } from "../research/round2/benchmark/swe-rebench-review.ts";
+import { auditSweRebenchCandidate, auditSweRebenchControls, bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit, SWEREBENCH_CONTROL_COHORT_SHA256, SWEREBENCH_STORAGE_BYTES } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 export const LCB_SMOKE = Object.freeze({ tasks: 5, repetitions: 1, conditions: 4, attempts: 20, maxCostUsd: 0.5, nominalUsd: 10 });
 const expectedModes = ["single", "single-budgeted", "gvs5h-v2", "task-driven-raw"];
@@ -343,8 +343,8 @@ export async function gradeSweRebenchCandidate(task: { id: string; baseCommit: s
     throw new Error("Candidate task outside the frozen ordinary-engineering cohort");
   const candidateInfo = await stat(candidate.path);
   if (!/^[a-f0-9]{40}$/.test(task.baseCommit) || !/^[a-f0-9]{64}$/.test(candidate.sha256) ||
-      !candidateInfo.isFile() || candidateInfo.size > 4 * 1024 * 1024 || await realpath(candidate.path) !== resolve(candidate.path) ||
-      sha256(await readFile(candidate.path)) !== candidate.sha256) throw new Error("Candidate identity or frozen digest changed");
+      !candidateInfo.isFile() || candidateInfo.size > SWEREBENCH_STORAGE_BYTES || await realpath(candidate.path) !== resolve(candidate.path) ||
+      await sha256File(candidate.path, SWEREBENCH_STORAGE_BYTES) !== candidate.sha256) throw new Error("Candidate identity or frozen digest changed");
   const dataRoot = join(homedir(), ".cache", "chungus", "benchmarks");
   const directory = join(dataRoot, "swe-rebench-july-2026", "candidate-grades", randomUUID());
   const python = await harborPython();

@@ -27,6 +27,8 @@ NETWORK_REQUIRED = {
 }
 MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_TREE_BYTES = 64 * 1024 * 1024
+# Published storage allocation for each pinned July 2026 task.
+MAX_CANDIDATE_BYTES = 10 * 1024 * 1024 * 1024
 
 
 def sha(data):
@@ -39,7 +41,26 @@ def read_regular(path):
     return path.read_bytes()
 
 
-def tree_digest(root):
+def candidate_digest(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Invalid frozen candidate file")
+    size = path.stat().st_size
+    if size > MAX_CANDIDATE_BYTES:
+        raise ValueError("Frozen candidate exceeds the task storage allocation")
+    digest = hashlib.sha256()
+    count = 0
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            count += len(chunk)
+            if count > size:
+                raise ValueError("Frozen candidate changed while hashing")
+            digest.update(chunk)
+    if count != size:
+        raise ValueError("Frozen candidate changed while hashing")
+    return size, digest.hexdigest()
+
+
+def tree_digest(root, *, candidate_package=False):
     # Stable path+size+content hash; unlike the Harbor checksum this pins every
     # file in the downloaded tree, including the official verifier artifacts.
     if root.is_symlink() or not root.is_dir():
@@ -51,11 +72,16 @@ def tree_digest(root):
             raise ValueError("Benchmark packages must not contain symlinks")
         if path.is_dir():
             continue
+        relative = path.relative_to(root).as_posix()
+        if candidate_package and relative == "solution/candidate.patch":
+            size, digest = candidate_digest(path)
+            entries.append([relative, size, digest])
+            continue
         data = read_regular(path)
         total += len(data)
         if total > MAX_TREE_BYTES:
             raise ValueError("Benchmark package exceeds the inventory size limit")
-        entries.append([path.relative_to(root).as_posix(), len(data), sha(data)])
+        entries.append([relative, len(data), sha(data)])
     return sha(json.dumps(entries, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
 
 

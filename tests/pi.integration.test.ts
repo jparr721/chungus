@@ -144,6 +144,23 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal(await readFile(original, "utf8"), "before\n");
   assert.equal(git("status", "--porcelain"), "");
 
+  // Exercise the Harbor workspace through the actual native Pi role runner,
+  // without a provider request or an actual Harbor/Docker trial.
+  faux.setResponses([
+    fauxAssistantMessage(JSON.stringify({ plan: "Update the file", tasks: [{ id: "update", description: "Update value", dependsOn: [] }] })),
+    fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "harbor candidate\n" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(JSON.stringify({ status: "done", notes: "Updated", summary: "Changed the text" })),
+  ]);
+  const harborRun = await startRepository("pi-task-driven", parseConfig({ output, maxCalls: 5, repo: { allowedPaths: ["src"] } }),
+    { repo: source, task: "Update the value", pi: host, expectedBaseCommit: git("rev-parse", "HEAD").trim(),
+      harbor: { storageBytes: 10 * 1024 * 1024 * 1024, timeoutMs: 3_000_000 } });
+  const harborResult = await harborRun.result;
+  assert.equal(harborResult.state, "completed", JSON.stringify(harborResult.summary));
+  const harborPatch = join(harborResult.directory, "attempts", "initial", "candidate", "change.patch");
+  assert.match(await readFile(harborPatch, "utf8"), /\+harbor candidate/);
+  git("apply", "--check", "--index", "--", harborPatch);
+  assert.equal(await readFile(original, "utf8"), "before\n");
+
   // Invalid model metadata is a measured failed attempt, not an evaluator outage.
   // A malformed second worker may not replace the last previously accepted patch.
   const protocolConfig = parseConfig({ output, maxCalls: 12, repo: { allowedPaths: ["src"] } });

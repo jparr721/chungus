@@ -1,0 +1,72 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { openHarborWorkspace, resolveHarborRepository } from "../src/pi/harbor-workspace.ts";
+import { diagnosticUsage } from "../src/harbor-diagnostic.ts";
+
+test("Harbor preserves large trees, ordinary file changes and immutable nonregular entries", async t => {
+  const root = await mkdtemp(join(tmpdir(), "chungus-native-harbor-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, "source");
+  await mkdir(join(source, "src"), { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", ["-C", source, "-c", "core.hooksPath=/dev/null",
+    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+  await writeFile(join(source, "src", "value.txt"), "original\n");
+  await writeFile(join(source, "src", "large.txt"), Buffer.alloc(17 * 1024 * 1024, "a"));
+  const many = join(source, "src", "many");
+  await mkdir(many);
+  for (let start = 0; start < 4100; start += 64)
+    await Promise.all(Array.from({ length: Math.min(64, 4100 - start) }, (_, i) =>
+      writeFile(join(many, String(start + i) + ".txt"), "fixture\n")));
+  await symlink("value.txt", join(source, "src", "link"));
+  git("init", "--quiet");
+  git("add", "--", "src");
+  git("commit", "--quiet", "-m", "base");
+  const first = git("rev-parse", "HEAD");
+  git("update-index", "--add", "--cacheinfo", `160000,${first},vendor/module`);
+  git("commit", "--quiet", "-m", "pinned submodule");
+  const base = git("rev-parse", "HEAD");
+  const workspace = await openHarborWorkspace(await resolveHarborRepository(source, base), join(root, "overlay"),
+    { allowedPaths: ["src"], protectedPaths: [] }, { storageBytes: 10 * 1024 * 1024 * 1024, timeoutMs: 3_000_000 });
+  assert.equal((await workspace.read("src/large.txt")).length, 17 * 1024 * 1024);
+  assert.equal((await workspace.list("src/many")).length, 4100);
+  assert.equal(await workspace.read("src/link"), "value.txt");
+  assert.match(await workspace.read("vendor/module"), new RegExp(first));
+  await assert.rejects(workspace.write("src/link", "changed"), /immutable/);
+  await assert.rejects(workspace.write("src/link/child", "changed"));
+  await assert.rejects(workspace.write("../outside", "changed"));
+  await workspace.write("src/value.txt", "edited\n");
+  await workspace.write("src/added.txt", "new\n");
+  const patch = await workspace.patch();
+  assert.deepEqual(patch.files, ["src/added.txt", "src/value.txt"]);
+  assert.match(patch.text, /\+edited/);
+  assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "original\n");
+  assert.equal(git("rev-parse", "HEAD"), base);
+  await workspace.checkpoint();
+  await workspace.remove("src/value.txt");
+  await workspace.restoreCheckpoint();
+  assert.equal((await workspace.patch()).digest, patch.digest);
+  await assert.rejects(resolveHarborRepository(source, first), /does not match/);
+});
+
+test("diagnostic usage reports cache-inclusive input and leaves unknown cost unknown", () => {
+  const events = [
+    { type: "run_start" }, { type: "inference_start", id: "a", role: "worker" },
+    { type: "inference_end", id: "a", usage: { inputTokens: 12, cacheReadTokens: 30, cacheWriteTokens: 4,
+      outputTokens: 9, reasoningTokens: 3, estimatedUsd: 0.01 } },
+    { type: "run_end", calls: 1, state: "completed", elapsedMs: 123 },
+  ];
+  const usage = diagnosticUsage(events)!;
+  assert.equal(usage.inputTokens, 46);
+  assert.equal(usage.outputTokens, 9);
+  assert.equal(usage.reasoningTokens, 3);
+  assert.equal(usage.costKind, "estimated");
+  assert.equal(diagnosticUsage(events.slice(0, -1)), null);
+  const unknown = structuredClone(events) as any[];
+  delete unknown[2].usage.estimatedUsd;
+  assert.equal(diagnosticUsage(unknown)?.costUsd, null);
+});

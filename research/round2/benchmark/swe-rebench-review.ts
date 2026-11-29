@@ -1,12 +1,15 @@
 import { readFile, realpath, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { record, requiredText } from "../../../src/config.ts";
-import { sha256 } from "../../../src/storage/runs.ts";
+import { sha256, sha256File } from "../../../src/storage/runs.ts";
 import { REPOSITORY_WORKSPACE_LIMITS } from "../../../src/pi/workspace.ts";
 import { reviewedWorkspaceProfile } from "../../../src/pi/workspace-profile.ts";
 
 export const SWEREBENCH_SNAPSHOT = "ibragim-badertdinov/swe-rebench-07-2026";
 export const SWEREBENCH_PUBLISHED_TASKS = 111;
+// The pinned July release declares 10 GiB of storage per task. Candidate
+// artifacts may use that allocation rather than the metadata-file size cap.
+export const SWEREBENCH_STORAGE_BYTES = 10 * 1024 * 1024 * 1024;
 export const SWEREBENCH_WORKSPACE_AUDIT_SHA256 = "0005e4597e2730157a2991332c846425f5be1a347c18ab826d1d38dd2cfd23f2";
 export const SWEREBENCH_CONTROL_COHORT_SHA256 = "e5896a29596d4ce412fa22a8aaf057a9ceeab64d29d448fd3c401277b8adaf8d";
 // Model identity and cutoff are research inputs, not a reasoning-level policy.
@@ -458,8 +461,10 @@ export async function auditSweRebenchCandidate(path: string, scopeBytes: Buffer,
   digest(index.derivedTaskSha256, "derived candidate package");
   if (derivedChecksum === task.offlineTaskChecksum || derivedChecksum === task.harborTaskChecksum)
     throw new Error("A reference control is not a candidate trial");
+  const patch = join(root, "package/solution/candidate.patch");
+  if (await realpath(patch) !== patch || await sha256File(patch, SWEREBENCH_STORAGE_BYTES) !== candidateSha)
+    throw new Error("Candidate patch differs from its frozen receipt");
   const artifacts = [
-    ["package/solution/candidate.patch", candidateSha],
     ["package/solution/solve.sh", digest(index.applyScriptSha256, "fixed candidate apply script")],
     ["package/task.toml", task.offlineConfigSha256],
     ["package/instruction.md", task.statementSha256],

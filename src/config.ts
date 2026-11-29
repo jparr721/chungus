@@ -208,7 +208,7 @@ function parseSandbox(input: unknown): NonNullable<Config["sandbox"]> {
     ...(row.runtime === undefined ? {} : { runtime: requiredText(row.runtime, "sandbox.runtime") }) };
 }
 
-function parseRepository(input: unknown): RepoPolicy {
+function parseRepository(input: unknown, runTimeoutMs: number): RepoPolicy {
   const row = keys(input, "repo", ["allowedPaths", "protectedPaths", "checks", "maxToolCallsPerRole", "maxToolCallsPerSlot",
     "roleTimeoutMs", "instructions"]);
   const inputs = row.checks ?? [];
@@ -229,18 +229,19 @@ function parseRepository(input: unknown): RepoPolicy {
     ...(row.maxToolCallsPerSlot === undefined ? {} : {
       maxToolCallsPerSlot: integer(row.maxToolCallsPerSlot, "repo.maxToolCallsPerSlot", 1, 1000),
     }),
-    roleTimeoutMs: integer(row.roleTimeoutMs ?? 120_000, "repo.roleTimeoutMs", 1, 3_600_000),
+    roleTimeoutMs: integer(row.roleTimeoutMs ?? runTimeoutMs, "repo.roleTimeoutMs", 1, 3_600_000),
   };
 }
 
 export function parseConfig(input: unknown): Config {
   const row = keys(input, "config", ["sandbox", "repo", "maxRounds", "maxCalls", "timeoutMs", "output", "models", "research", "maxCostUsd", "maxTokens", "singleReview", "bestOfN", "publicSamplePolicy"]);
+  const timeoutMs = integer(row.timeoutMs ?? 600_000, "timeoutMs", 1, 3_600_000);
   return {
     sandbox: row.sandbox === undefined ? undefined : parseSandbox(row.sandbox),
-    repo: row.repo === undefined ? undefined : parseRepository(row.repo),
+    repo: row.repo === undefined ? undefined : parseRepository(row.repo, timeoutMs),
     maxRounds: integer(row.maxRounds ?? 10, "maxRounds", 1, 100),
     maxCalls: integer(row.maxCalls ?? 34, "maxCalls", 1, 1000),
-    timeoutMs: integer(row.timeoutMs ?? 600_000, "timeoutMs", 1, 3_600_000),
+    timeoutMs,
     output: requiredText(row.output ?? "runs", "output"),
     ...(row.models === undefined ? {} : { models: parseModels(row.models) }),
     ...(row.research === undefined ? {} : { research: parseResearch(row.research) }),
