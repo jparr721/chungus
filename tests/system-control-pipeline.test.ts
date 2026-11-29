@@ -192,3 +192,85 @@ test("returning to an accepted candidate restores that revision's saved map", as
   const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line));
   assert.equal(events.filter(event => event.type === "inference_start" && event.role === "system-control:maintain").length, 2);
 });
+
+test("fresh workers jointly rank current files and prior findings, then retrieve an omitted finding", async t => {
+  const { repo, output, map, faux, pi, provider } = await fixture(t);
+  const config = parseConfig({ output, repo: { allowedPaths: ["*"] }, research: {
+    systemControl: { map, localize: true, handoffTokens: 240, maintain: { provider, id: "model" } },
+    decision: { mode: "chat-json", model: { provider, id: "model" } },
+  } });
+  const hidden = "omitted-needle " + "verbose prior observation ".repeat(150);
+  const summary = "Compact finding about a.ts";
+  const firstTask = "Change a.ts";
+  const secondTask = "Verify the new a.ts";
+  type Response = import("@earendil-works/pi-ai").FauxResponseFactory;
+  const userText = (context: Parameters<Response>[0]) => {
+    const content = context.messages.filter(message => message.role === "user").at(-1)?.content;
+    return typeof content === "string" ? content : content?.flatMap(part => part.type === "text" ? [part.text] : []).join("") ?? "";
+  };
+  const rank: Response = context => {
+    const request = JSON.parse(userText(context));
+    assert.equal(request.purpose, "handoff_relevance");
+    if (request.query.includes(secondTask)) {
+      assert.ok(request.candidates.some(({ text }: { text: string }) => text.includes("omitted-needle")));
+      assert.ok(request.candidates.some(({ text }: { text: string }) => text.includes(summary)));
+      assert.ok(request.candidates.some(({ text }: { text: string }) => text.includes("Revision changed a.ts")));
+    }
+    return fauxAssistantMessage(JSON.stringify(request.candidates.map(({ id, text }: { id: string; text: string }) => ({
+      id, score: text.includes("omitted-needle") ? 0.99 : text.includes(summary) ? 0.95 : text.startsWith("File — a.ts") ? 0.9 : 0.1,
+    }))));
+  };
+  const done = fauxAssistantMessage('{"status":"done","notes":"","summary":"Verified the change"}');
+  let inherited = "";
+  faux.setResponses([
+    rank,
+    fauxAssistantMessage(JSON.stringify({ plan: "edit and verify", tasks: [
+      { id: "edit", description: firstTask, dependsOn: [] }, { id: "verify", description: secondTask, dependsOn: ["edit"] },
+    ] })),
+    rank,
+    fauxAssistantMessage(fauxToolCall("repo_write", { path: "a.ts", text: "export const a = 15;\n" }, { id: "edit" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(JSON.stringify({ status: "done", notes: hidden, summary })),
+    context => {
+      const rows = JSON.parse(userText(context));
+      assert.deepEqual(rows.map(({ path }: { path: string }) => path), ["a.ts"]);
+      return fauxAssistantMessage(JSON.stringify([{ path: "a.ts", purpose: "Revision changed a.ts", behavior: [], symbols: [],
+        assumptions: [], dependsOn: [], criticality: { level: "low", why: "fixture" } }]));
+    },
+    rank,
+    context => {
+      inherited = userText(context);
+      assert.match(inherited, /Revision changed a.ts/);
+      assert.match(inherited, /Compact finding about a.ts/);
+      assert.doesNotMatch(inherited, /omitted-needle/);
+      assert.doesNotMatch(JSON.stringify(context.messages), /export const a = 15/);
+      return fauxAssistantMessage(fauxToolCall("context_retrieve", { query: "omitted-needle" }, { id: "find" }), { stopReason: "toolUse" });
+    },
+    context => {
+      const toolResults = context.messages.filter(message => message.role === "toolResult");
+      const match = /([a-f0-9]{64}):.*omitted-needle/.exec(JSON.stringify(toolResults));
+      assert.ok(match?.[1], "retrieval finds the omitted finding by keyword");
+      return fauxAssistantMessage(fauxToolCall("context_retrieve", { id: match[1] }, { id: "read" }), { stopReason: "toolUse" });
+    },
+    context => {
+      assert.match(JSON.stringify(context.messages.filter(message => message.role === "toolResult")), /verbose prior observation/);
+      return done;
+    },
+  ]);
+  const result = await (await startRepository("pi-task-driven", config, { repo, task: "repair the boundary", pi })).result;
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  const revision = (result.summary as { candidateSha256: string }).candidateSha256;
+  assert.ok(inherited.includes(revision));
+  const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  const handoffs = events.filter(event => event.type === "system_control_handoff");
+  assert.deepEqual(handoffs.map(event => event.role), ["planner", "worker:1", "worker:2"]);
+  assert.ok(handoffs.every(event => event.estimatedOptionalTokens <= 240 && event.requests === 1));
+  assert.equal(handoffs[2]!.offered.findings, 2);
+  assert.equal(handoffs[2]!.selectedFindings.length, 1);
+  assert.equal(handoffs[2]!.candidateSha256, revision);
+  const inventory = JSON.parse(await readFile(join(result.directory, "attempts", "initial", "artifacts", "ledger",
+    handoffs[2]!.offeredFileInventory), "utf8"));
+  assert.deepEqual(inventory.map(({ path }: { path: string }) => path), ["a.ts", "b.ts"]);
+  const omitted = handoffs[2]!.offeredFindings.find((id: string) => !handoffs[2]!.selectedFindings.includes(id));
+  assert.ok(events.some(event => event.type === "context_retrieved" && event.method === "id" && event.ids.includes(omitted)));
+  assert.equal(events.filter(event => event.type === "system_control_localized").length, 0);
+});

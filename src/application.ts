@@ -25,6 +25,8 @@ export async function launch(args: readonly string[], environment: {
   const fromCwd = (path?: string) => path ? resolve(environment.cwd, path) : undefined;
   const configuredPath = fromCwd(values.config ?? environment.defaultConfig);
   const loaded = await loadConfig(configuredPath);
+  if (loaded.research?.systemControl?.handoffTokens !== undefined && mode !== "pi-task-driven")
+    throw new Error("Joint System Control handoff requires pi-task-driven");
   const output = fromCwd(values.output ?? (loaded.output !== "runs" ? loaded.output : undefined));
   const config = { ...loaded, output: output ?? (mode.startsWith("pi-") ? "runs" : resolve(environment.cwd, "runs")) };
   const pi = environment.pi ? resolvePiSession(environment.pi, loaded.models?.default) : undefined;

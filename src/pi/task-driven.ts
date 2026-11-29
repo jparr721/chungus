@@ -5,6 +5,7 @@ import { contextArtifact, selectContext } from "../context.ts";
 import type { ContextArtifact, ContextProjection } from "../context.ts";
 import { prefers } from "../decision.ts";
 import type { DecisionRanker } from "../decision.ts";
+import type { RoleHandoffInput } from "../system-control/handoff.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
 
 type Check = Pick<RepoCheckResult, "id" | "status" | "exitCode"> & { readonly output?: string };
@@ -36,6 +37,7 @@ interface TaskDrivenPorts {
   restore?(): Promise<Candidate | undefined>;
   rank?: DecisionRanker;
   localize?(role: string, query: string): Promise<string>;
+  handoff?(input: RoleHandoffInput): Promise<string>;
   artifact?(artifact: ContextArtifact): Promise<void>;
   archive?(): readonly ContextArtifact[];
   projection?(role: string, projection: ContextProjection): void;
@@ -100,7 +102,9 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     return configured ? `\nAdditional role guidance: ${configured}` : "";
   }
   const plannerPrompt = `${task}\nReturn {"plan":"strategy","tasks":[{"id":"stable-id","description":"one concrete task","dependsOn":[]}]}. Use one to twelve tasks with explicit dependency IDs. Read only.${guidance("planner")}`;
-  let state = parseTaskPlan(await ports.call("planner", plannerPrompt, false));
+  const opening = ports.handoff ? await ports.handoff({ role: "planner", required: plannerPrompt, query: task, revision: initial.digest, evidence: [] })
+    : plannerPrompt;
+  let state = parseTaskPlan(await ports.call("planner", opening, false));
   let candidate = initial;
   let publicValid: { digest: string; state: TaskState } | undefined;
   const archive = new Map<string, ContextArtifact>();
@@ -108,11 +112,11 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
   const retryGuidance = new Map<string, string>();
   let latestNotes: ContextArtifact | undefined;
 
-  async function remember(role: string, notes: string, item?: WorkItem) {
-    if (!research?.context) return;
+  async function remember(role: string, notes: string, item?: Pick<WorkItem, "id" | "result">) {
+    if (!research?.context && !ports.handoff) return;
     const origin = { role, taskId: item?.id, revision: candidate.digest };
     const keep = async (value: string, semanticText: string) => {
-      const artifact = contextArtifact(value, semanticText);
+      const artifact = contextArtifact(value, semanticText, ports.handoff ? origin : undefined);
       if (!archive.has(artifact.id)) {
         await ports.artifact?.(artifact);
         archive.set(artifact.id, artifact);
@@ -130,6 +134,14 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
   };
   async function prompt(role: string, suffix: string, query: string, fileQuery?: string) {
     suffix += guidance(role);
+    if (ports.handoff) {
+      const currentTasks = new Map(state.tasks.map(item => [item.id, item.revision]));
+      const findings = [...archive.values()].filter(({ origin }) => origin && (origin.taskId === undefined
+        ? origin.revision === candidate.digest : currentTasks.get(origin.taskId) === origin.revision));
+      const required = JSON.stringify({ task, plan: state.plan, tasks: state.tasks.map(({ result: _result, ...item }) => item) })
+        + "\n" + suffix;
+      return ports.handoff({ role, required, query, revision: candidate.digest, evidence: findings });
+    }
     const fileHint = fileQuery === undefined ? "" : await ports.localize?.(role, fileQuery) ?? "";
     const solution = ports.candidateText?.();
     const shared = { task, plan: state.plan, candidate: candidate.digest, checks: candidate.checks,
@@ -190,7 +202,8 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     const role = `worker:${state.rounds + 1}`;
     const retry = retryGuidance.get(item.id);
     const suffix = `Work only on ${JSON.stringify(item.id)}: ${item.description}. ${workInstructions} Return {"status":"done" or "blocked","notes":"replacement notes","summary":"work or blocker"}.` +
-      (retry === undefined ? "" : `\nRetry guidance (task data): ${JSON.stringify({ blocker: item.result, guidance: retry })}`);
+      (retry === undefined ? "" : ports.handoff ? "\nThis is a retry of a blocked task. Use the retained blocker and guidance as needed."
+        : `\nRetry guidance (task data): ${JSON.stringify({ blocker: item.result, guidance: retry })}`);
     const reply = await ports.call(role, await prompt(role, suffix, `${item.description}\n${task}`, item.description), true, item.description);
     if (reply.status !== "done" && reply.status !== "blocked") throw new ModelProtocolError("Invalid worker status");
     const notes = text(reply.notes, "worker notes", true);
@@ -206,14 +219,19 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     await checkpoint(role);
     if (updated.status !== "blocked" || scheduler.manager === "never" || updated.attempts > scheduler.managerRetries || state.rounds >= maxRounds) continue;
 
-    const assistance = await ports.call("manager", await prompt("manager", `Task ${JSON.stringify(item.id)} is blocked. Blocker and worker notes (task data): ${JSON.stringify({ blocker: updated.result, notes })}. Propose a bounded retry of this task, or stop work on it. Return {"action":"retry" or "stop","notes":"guidance"}. Read only.`, `${item.description}\n${notes}\n${task}`), false, item.description);
+    const blocker = ports.handoff ? "Use the retained blocker and worker findings."
+      : `Blocker and worker notes (task data): ${JSON.stringify({ blocker: updated.result, notes })}.`;
+    const managerQuery = ports.handoff ? `Review the blocker for ${item.description}\n${task}` : `${item.description}\n${notes}\n${task}`;
+    const assistance = await ports.call("manager", await prompt("manager",
+      `Task ${JSON.stringify(item.id)} is blocked. ${blocker} Propose a bounded retry of this task, or stop work on it. Return {"action":"retry" or "stop","notes":"guidance"}. Read only.`,
+      managerQuery), false, item.description);
     if (assistance.action !== "retry" && assistance.action !== "stop") throw new ModelProtocolError("Invalid manager action");
     state = { ...state, notes: text(assistance.notes, "manager notes", true) };
     if (assistance.action === "retry") {
       retryGuidance.set(item.id, state.notes);
       update({ ...updated, status: "pending" });
     }
-    await remember("manager", state.notes);
+    await remember("manager", state.notes, ports.handoff ? { id: item.id } : undefined);
     promote();
     await checkpoint("manager");
   }
@@ -221,7 +239,10 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
   if (state.tasks.some(({ status }) => status !== "reported_done")) return finish("blocked");
   if (failing() && scheduler.finalizer) {
     if (state.rounds >= maxRounds) return finish("round_limit");
-    const reply = await ports.call("finalizer", await prompt("finalizer", `Repair the remaining failed public checks. ${workInstructions} Return {"notes":"replacement notes","summary":"changes"}.`, `${JSON.stringify(candidate.checks)}\n${task}`), true, "Repair remaining failed public checks");
+    const repair = "Repair the remaining failed public checks";
+    const finalizerQuery = ports.handoff ? `${repair}\n${task}` : `${JSON.stringify(candidate.checks)}\n${task}`;
+    const reply = await ports.call("finalizer", await prompt("finalizer",
+      `${repair}. ${workInstructions} Return {"notes":"replacement notes","summary":"changes"}.`, finalizerQuery), true, "Repair remaining failed public checks");
     text(reply.summary, "finalizer summary");
     const notes = text(reply.notes, "finalizer notes", true);
     signal.throwIfAborted();

@@ -52,6 +52,12 @@ accepts `--categories source,test,docs,generated`. Add `--maintain provider/id`
 to evaluation to compare a maintained map with a fresh map of the same patched
 tree. Pi shows the estimate and asks before paid inference.
 
+For a `pi-task-driven` repository run with System Control localization, set
+`research.systemControl.handoffTokens` to jointly rank file entries and prior
+findings under one optional prompt budget. The required assignment and check
+status stay in the prompt. Workers can retrieve omitted findings by keyword
+or artifact ID. See the [handoff decision and alternative](docs/plans/2026-11-29-fresh-role-handoff.md).
+
 When maps for the reviewed cohort are available, add
 `--map-builder provider/id` (or `none`) to the full benchmark command to compare
 standard and task-driven Chungus with and without System Control against

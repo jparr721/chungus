@@ -12,6 +12,8 @@ import type { DecisionRanker } from "../decision.ts";
 import { BudgetExhausted, isBudgetStop, startRun, UnsupportedRun } from "../run.ts";
 import type { RunContext } from "../run.ts";
 import { assertOutside, atomicWrite, defaultRepositoryOutput, sha256 } from "../storage/runs.ts";
+import { selectRoleHandoff } from "../system-control/handoff.ts";
+import type { RoleHandoffInput } from "../system-control/handoff.ts";
 import { localize } from "../system-control/localize.ts";
 import { linkEntries, parseMap, serializeMap } from "../system-control/map.ts";
 import type { SystemMap } from "../system-control/map.ts";
@@ -69,6 +71,8 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
   const pi = options.pi;
   if (!policy) throw new Error("Provide a repository tool policy");
   if (!options.task.trim()) throw new Error("Provide a repository task");
+  if (config.research?.systemControl?.handoffTokens !== undefined && mode !== "pi-task-driven")
+    throw new UnsupportedRun("Joint System Control handoff requires pi-task-driven");
   if (options.harbor && (!options.expectedBaseCommit || policy.checks.length || config.sandbox))
     throw new Error("Harbor's diagnostic uses a frozen base and the independent verifier, not nested OCI checks");
   const checker = config.sandbox ? createRepositoryChecker(config.sandbox) : undefined;
@@ -111,12 +115,13 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
       .map(async path => ({ path, content: await workspace.readBlob(path) })))) : undefined;
   const initialEntries = new Map(initialMap?.entries.map(entry => [entry.path, entry]));
   let systemMap = initialMap;
-  const locate = systemControl?.localize && rank ? (query: string) => {
-    const entries = systemMap!.entries;
-    const visible = policy.protectedPaths.length
-      ? linkEntries(entries.filter(entry => !access?.isProtected(entry.path))).entries : entries;
-    return localize(rank, query, visible, { variant: systemControl.variant }, context.signal);
-  } : undefined;
+  function visibleMapEntries() {
+    const entries = systemMap?.entries ?? [];
+    return policy.protectedPaths.length ? linkEntries(entries.filter(entry => !access?.isProtected(entry.path))).entries : entries;
+  }
+  const handoffTokens = systemControl?.handoffTokens;
+  const locate = systemControl?.localize && rank && handoffTokens === undefined
+    ? (query: string) => localize(rank, query, visibleMapEntries(), { variant: systemControl.variant }, context.signal) : undefined;
   type Localization = Awaited<ReturnType<typeof localize>>;
   let openingLocalization: Localization | undefined;
   function fileHint(role: string, selection: Localization): string {
@@ -152,6 +157,29 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     artifacts.set(artifact.id, artifact);
     context.store.event("context_artifact", { role, id: artifact.id, lastCheckedCandidate: checkedDigest ?? null, ...origin });
   }
+
+  const handoff = handoffTokens === undefined || !rank ? undefined : async (input: RoleHandoffInput) => {
+    if (input.revision !== checkedDigest) throw new Error("Handoff does not match the current checked candidate");
+    const checks = evidence.map(({ id, status, exitCode }) => ({ id, status, exitCode }));
+    const findings = [...input.evidence];
+    for (const { id, status, output } of evidence) {
+      if (status === "pass" || !output) continue;
+      const origin = { role: "verification", revision: input.revision };
+      const artifact = contextArtifact(JSON.stringify({ ...origin, check: id, output }), `Check ${id}: ${output}`, origin);
+      await retain(artifact, "verification", { check: id });
+      findings.push(artifact);
+    }
+    const required = input.required + "\nCurrent candidate and check status (task data): " + JSON.stringify({ candidate: input.revision, checks });
+    const files = visibleMapEntries();
+    const projection = await selectRoleHandoff({ ...input, required, evidence: findings }, files, rank,
+      { maxTokens: handoffTokens, threshold: research!.decision.threshold, variant: systemControl?.variant }, context.signal);
+    const { text, ...metrics } = projection;
+    const offeredFileInventory = await context.artifact(JSON.stringify(files.map(({ path, blob }) => ({ path, blob }))));
+    const offeredFindings = [...new Set(findings.map(({ id }) => id))];
+    context.store.event("system_control_handoff", { role: input.role, candidateSha256: input.revision, maxTokens: handoffTokens,
+      offeredFileInventory, offeredFindings, ...metrics });
+    return text;
+  };
 
   async function writeLedger(phase: string, state: { plan: string; notes: string; tasks: unknown }) {
     await context.ledger({ "task.md": task, "plan.md": state.plan, "notes.md": state.notes,
@@ -282,9 +310,17 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
       const verdict = await checker(await workspace.archive(), selection,
         cancellation ? AbortSignal.any([signal, cancellation]) : signal);
       return { id: verdict.id, status: verdict.status, exitCode: verdict.exitCode };
-    }, useContext && contextPolicy?.retrieve ? {
-      get: (id) => artifacts.get(id)?.text,
-      search: (query) => retrieveContext(query, [...artifacts.values()], contextPolicy.retrievalLimit),
+    }, handoff || (useContext && contextPolicy?.retrieve) ? {
+      get(id) {
+        const artifact = artifacts.get(id);
+        if (handoff && artifact) context.store.event("context_retrieved", { role, method: "id", ids: [id] });
+        return artifact?.text;
+      },
+      search(query) {
+        const found = retrieveContext(query, [...artifacts.values()], contextPolicy?.retrievalLimit ?? 3);
+        if (handoff && found.length) context.store.event("context_retrieved", { role, method: "search", ids: found.map(({ id }) => id) });
+        return found;
+      },
     } : undefined);
     try {
       let thinkingLevel: ThinkingLevel | undefined;
@@ -296,12 +332,13 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
         thinkingLevel = await chooseEffort(rank, eligible, `${task}\nRole: ${role}\n${prompt}`, research.decision.threshold, signal);
         context.store.event("reasoning_effort", { role, thinkingLevel: thinkingLevel ?? selected.thinkingLevel, fallback: thinkingLevel === undefined });
       }
-      const projectContext: RoleSessionInput["projectContext"] | undefined = useContext && contextPolicy ? async (request, requestSignal) => {
-        for (const message of request.messages) if (message.role === "toolResult") {
+      const projectContext: RoleSessionInput["projectContext"] | undefined = useContext || handoff ? async (request, requestSignal) => {
+        for (const message of request.messages) if (message.role === "toolResult" && (!handoff || message.toolName !== "context_retrieve")) {
           // Recall results are derived copies, not new evidence for lexical retrieval.
           const text = message.toolName === "context_retrieve" ? "" : message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
           await retain(contextArtifact(JSON.stringify(message.content), text), role, { toolName: message.toolName, toolCallId: message.toolCallId });
         }
+        if (!useContext || !contextPolicy) return request;
         const projection = await compactObservations(request.messages, activeContextQuery(request.messages, focus ? `${focus}\n${task}` : task), contextPolicy, requestSignal,
           rank, `${role}:${checkedDigest ?? "base"}:${request.messages.length}`);
         for (const artifact of projection.artifacts) await retain(artifact, role);
@@ -404,7 +441,8 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
         ], context.signal);
         if (prefers(scores, "standard", "task-driven", research.decision.threshold)) {
           context.store.event("entry_route", { strategy: "pi-standard" });
-          await call("standard", task, true);
+          const prompt = handoff ? await handoff({ role: "standard", required: task, query: task, revision: base.digest, evidence: [] }) : task;
+          await call("standard", prompt, true);
           await checkCandidate("standard");
           termination = "routed_standard";
         } else context.store.event("entry_route", { strategy: "pi-task-driven" });
@@ -417,9 +455,9 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
         const result = await runTaskDriven(task, config.maxRounds ?? Infinity, candidate(), context.signal, {
           async call(role, prompt, writable, focus) { return parseModelJson(await call(role, prompt, writable, host, focus), role); },
           async check(role) { await checkCandidate(role); return candidate(); },
-          rank,
+          rank, handoff,
           ...(locate ? { async localize(role: string, query: string) { return fileHint(role, await locate(query)); } } : {}),
-          async artifact(artifact) { await retain(artifact, "handoff"); },
+          async artifact(artifact) { await retain(artifact, "handoff", artifact.origin && { origin: artifact.origin }); },
           archive() { return [...artifacts.values()]; },
           projection(role, projection) { context.store.event("context_selection", { role, candidate: checkedDigest ?? null,
             included: projection.included, excluded: projection.excluded, retrieved: projection.retrieved,

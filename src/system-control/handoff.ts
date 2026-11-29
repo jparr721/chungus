@@ -42,9 +42,9 @@ export async function selectRoleHandoff(input: RoleHandoffInput, files: readonly
       const { origin } = artifact;
       const freshness = origin?.revision === input.revision ? "current revision" : "earlier revision";
       const label = origin ? [freshness, origin.role, origin.taskId].filter(Boolean).join(", ") : "unversioned";
-      return { id: `e${index}`, text: `Finding (${label}) — ${preview(artifact.semanticText ?? artifact.text)}`,
-        item: { kind: "finding" as const, id: artifact.id, revision: origin?.revision,
-          earlierRevision: origin?.revision !== input.revision, text: artifact.text } };
+      return { id: `e${index}`, text: preview(`Finding (${label}) — ${artifact.semanticText ?? artifact.text}`),
+        item: { kind: "finding" as const, id: artifact.id, text: artifact.text,
+          ...(origin ? { revision: origin.revision, earlierRevision: origin.revision !== input.revision } : {}) } };
     }),
   ];
   const scores = await rank("handoff_relevance", input.query, candidates.map(({ id, text }) => ({ id, text })),
