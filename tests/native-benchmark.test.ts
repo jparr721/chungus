@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import chungus from "../extensions/index.ts";
-import { benchmarkAssets, HARBOR_DIAGNOSTIC, LCB_SMOKE, preparationEnvironment, validatePreparedSmoke, runHarborDiagnosticPhases, runHarborBenchmarkPhases } from "../extensions/native-benchmark.ts";
+import { benchmarkAssets, HARBOR_DIAGNOSTIC, LCB_SMOKE, preparationEnvironment, validatePreparedSmoke, runHarborDiagnosticPhases, runHarborBenchmarkPhases, runHelper } from "../extensions/native-benchmark.ts";
 import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborDiagnosticHandle } from "../extensions/native-benchmark.ts";
 import { prepare } from "../research/round2/benchmark/prepare.ts";
 import { sha256 } from "../src/storage/runs.ts";
@@ -313,4 +313,25 @@ test("the full benchmark command runs with the chosen defaults, flags override t
   const invalid = await launch("benchmark swe-rebench full --attempts 0");
   assert.equal(invalid.started.length, 0);
   assert.match(invalid.notifications.at(-1)!, /--attempts/);
+});
+
+test("helper processes stream lines, report their exit, and stop on cancellation", async () => {
+  const node = process.execPath, cwd = process.cwd(), env = { PATH: process.env.PATH };
+  const out: string[] = [], err: string[] = [];
+  const exit = await runHelper(node, ["-e", "process.stdout.write('one\\r\\ntwo\\n'); console.error('warn'); process.stdout.write('{\"tail\":1}'); process.exitCode = 3"],
+    { cwd, env, signal: new AbortController().signal, launchMessage: "fixture", onStdout: line => out.push(line), onStderr: line => err.push(line) });
+  assert.deepEqual(out, ["one", "two", '{"tail":1}'], "the unterminated last line is delivered too");
+  assert.deepEqual(err, ["warn"]);
+  assert.deepEqual([exit.code, exit.lastLine, exit.stderrTail.trim()], [3, '{"tail":1}', "warn"]);
+
+  await assert.rejects(runHelper("/nonexistent/helper", [], { cwd, env, signal: new AbortController().signal, launchMessage: "Could not start fixture" }),
+    /^Error: Could not start fixture/);
+
+  const controller = new AbortController();
+  const running = runHelper(node, ["-e", "process.on('SIGTERM', () => { console.log('cleaned up'); process.exit(0); }); console.log('ready'); setInterval(() => {}, 1000)"],
+    { cwd, env, signal: controller.signal, launchMessage: "fixture", onStdout: line => { if (line === "ready") controller.abort(new Error("cancelled")); } });
+  await assert.rejects(running, /cancelled/);
+  const kept = await runHelper(node, ["-e", "process.on('SIGTERM', () => process.exit(0)); console.log('ready'); setInterval(() => {}, 1000)"],
+    { cwd, env, signal: AbortSignal.abort(new Error("already")), launchMessage: "fixture", rejectOnAbort: false });
+  assert.ok("code" in kept, "a caller that audits partial results gets the exit instead of a rejection");
 });

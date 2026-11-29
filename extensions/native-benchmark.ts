@@ -106,48 +106,65 @@ function textLine(value: string): string {
   return value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim().slice(0, 220);
 }
 
-export async function runSmokePreparation(paths: PreparePaths, output: string, cache: string, signal: AbortSignal, onStage: (line: string) => void): Promise<void> {
-  signal.throwIfAborted();
-  await new Promise<void>((resolvePromise, reject) => {
-    const child = spawn("python3", [paths.helper, "--repo", paths.root, "--preparer", paths.preparer, "--oci-module", paths.oci,
-      "--out", output, "--cache-dir", cache, "--max-cost-usd", String(LCB_SMOKE.maxCostUsd)], {
-      cwd: paths.root, env: preparationEnvironment(), stdio: ["ignore", "pipe", "pipe"],
-    });
-    let latestError = "", stdout = "", stderr = "";
+export interface HelperExit { readonly code: number | null; readonly lastLine: string; readonly stderrTail: string }
+
+/** Run a helper process to completion, delivering stdout and stderr line by line. Cancellation sends SIGTERM
+ * so the helper can stop its own children and containers, then SIGKILL after 35 s. Rejects when the process
+ * cannot start, and (unless `rejectOnAbort` is false) when `signal` aborted; otherwise resolves with its exit. */
+export function runHelper(command: string, args: readonly string[], options: {
+  cwd: string; env: NodeJS.ProcessEnv; signal: AbortSignal; launchMessage: string;
+  onStdout?: (line: string) => void; onStderr?: (line: string) => void; rejectOnAbort?: boolean;
+}): Promise<HelperExit> {
+  const { signal } = options;
+  return new Promise((resolvePromise, reject) => {
+    if (options.rejectOnAbort !== false && signal.aborted) { reject(signal.reason); return; }
+    const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "", stderrTail = "", lastLine = "", launchError: Error | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const report = (line: string) => { const clean = textLine(line); if (clean) { try { onStage(clean); } catch { /* UI must not affect a benchmark. */ } } };
-    const append = (chunk: Buffer, error: boolean) => {
-      const data = (error ? stderr : stdout) + chunk.toString("utf8");
-      const rows = data.split(/\r\n|\r|\n/);
-      const rest = rows.pop()!.slice(-4096);
-      if (error) stderr = rest; else stdout = rest;
-      for (const row of rows) {
-        if (error && textLine(row)) latestError = textLine(row);
-        report(row);
-      }
+    const deliver = (line: string, error: boolean) => {
+      if (error) options.onStderr?.(line);
+      else { if (line.trim()) lastLine = line.trim(); options.onStdout?.(line); }
     };
-    child.stdout.on("data", (chunk: Buffer) => append(chunk, false));
-    child.stderr.on("data", (chunk: Buffer) => append(chunk, true));
-    const abort = () => {
-      // The preparation helper cooperatively cancels its active child/grader and gives OCI cleanup time.
-      child.kill("SIGTERM");
-      timer = setTimeout(() => child.kill("SIGKILL"), 35000).unref();
+    const split = (pending: string, chunk: Buffer, error: boolean) => {
+      const rows = (pending + chunk.toString("utf8")).split(/\r\n|\r|\n/);
+      const rest = rows.pop()!.slice(-65536);
+      for (const row of rows) deliver(row, error);
+      return rest;
     };
-    signal.addEventListener("abort", abort, { once: true });
-    if (signal.aborted) abort();
-    let launchError: Error | undefined;
+    child.stdout.on("data", (chunk: Buffer) => { stdout = split(stdout, chunk, false); });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4096);
+      stderr = split(stderr, chunk, true);
+    });
+    const cancel = () => { child.kill("SIGTERM"); timer = setTimeout(() => child.kill("SIGKILL"), 35000).unref(); };
+    signal.addEventListener("abort", cancel, { once: true });
+    if (signal.aborted) cancel();
     child.once("error", error => { launchError = error; });
-    child.once("close", (code) => {
-      signal.removeEventListener("abort", abort);
+    child.once("close", code => {
+      signal.removeEventListener("abort", cancel);
       if (timer) clearTimeout(timer);
-      if (stdout) report(stdout);
-      if (stderr) { latestError = textLine(stderr) || latestError; report(stderr); }
-      if (signal.aborted) reject(signal.reason);
-      else if (launchError) reject(new Error(`Could not launch benchmark preparation: ${launchError.message}`));
-      else if (code !== 0) reject(new Error(`LiveCodeBench preparation failed${latestError ? `: ${latestError}` : ` (exit ${code})`}`));
-      else resolvePromise();
+      if (stdout) deliver(stdout, false);
+      if (stderr) deliver(stderr, true);
+      if (launchError) reject(new Error(`${options.launchMessage}: ${launchError.message}`, { cause: launchError }));
+      else if (options.rejectOnAbort !== false && signal.aborted) reject(signal.reason);
+      else resolvePromise({ code, lastLine, stderrTail });
     });
   });
+}
+
+const DOCKER_UNAVAILABLE = "Docker is not accessible to the Pi process";
+
+export async function runSmokePreparation(paths: PreparePaths, output: string, cache: string, signal: AbortSignal, onStage: (line: string) => void): Promise<void> {
+  signal.throwIfAborted();
+  let latestError = "";
+  const report = (line: string) => { const clean = textLine(line); if (clean) { try { onStage(clean); } catch { /* UI must not affect a benchmark. */ } } };
+  // The preparation helper cooperatively cancels its active child/grader and gives OCI cleanup time.
+  const { code } = await runHelper("python3", [paths.helper, "--repo", paths.root, "--preparer", paths.preparer, "--oci-module", paths.oci,
+    "--out", output, "--cache-dir", cache, "--max-cost-usd", String(LCB_SMOKE.maxCostUsd)], {
+    cwd: paths.root, env: preparationEnvironment(), signal, launchMessage: "Could not launch benchmark preparation",
+    onStdout: report, onStderr: line => { if (textLine(line)) latestError = textLine(line); report(line); },
+  });
+  if (code !== 0) throw new Error(`LiveCodeBench preparation failed${latestError ? `: ${latestError}` : ` (exit ${code})`}`);
 }
 
 function obj(value: unknown, what: string): Record<string, unknown> {
@@ -326,41 +343,13 @@ export function startNativeHarborDiagnostic(options: {
       environment: options.apiKey?.trim() ? { ...process.env, OPENAI_API_KEY: options.apiKey } : process.env,
       signal: controller.signal, onStage: options.onStage,
       async run(phase, args, env, signal) {
-        await new Promise<void>((resolvePromise, reject) => {
-          signal.throwIfAborted();
-          const child = spawn(python, ["-B", join(root, helper), phase, ...args],
-            { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
-          let buffer = "", stderr = "", launchError: Error | undefined;
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          child.stdout.on("data", (chunk: Buffer) => {
-            const lines = (buffer + chunk.toString("utf8")).split("\n");
-            buffer = lines.pop()!.slice(-4096);
-            for (const line of lines) {
-              if (/^Starting Harbor (nop|oracle|pi|chungus)$/.test(line.trim()) ||
-                  /^(nop|oracle|pi|chungus): reward (0|1|None)(?:\.0)?$/.test(line.trim()))
-                options.onStage(textLine(line));
-            }
-          });
-          child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-4096); });
-          const cancel = () => {
-            child.kill("SIGTERM");
-            timer = setTimeout(() => child.kill("SIGKILL"), 35000).unref();
-          };
-          signal.addEventListener("abort", cancel, { once: true });
-          if (signal.aborted) cancel();
-          child.once("error", error => { launchError = error; });
-          child.once("close", code => {
-            signal.removeEventListener("abort", cancel);
-            if (timer) clearTimeout(timer);
-            if (signal.aborted) { reject(signal.reason); return; }
-            if (launchError) { reject(new Error("Could not start the Harbor diagnostic")); return; }
-            if (stderr.includes("Docker is not accessible to the Pi process")) {
-              reject(new Error("Docker is not accessible to Pi. No paid attempts started.")); return;
-            }
-            if (code !== 0) { reject(new Error(`Harbor diagnostic ${phase} failed. Inspect the local trial artifacts.`)); return; }
-            resolvePromise();
-          });
-        });
+        const exit = await runHelper(python, ["-B", join(root, helper), phase, ...args], { cwd: root, env, signal,
+          launchMessage: "Could not start the Harbor diagnostic", onStdout(line) {
+            if (/^Starting Harbor (nop|oracle|pi|chungus)$/.test(line.trim()) ||
+                /^(nop|oracle|pi|chungus): reward (0|1|None)(?:\.0)?$/.test(line.trim())) options.onStage(textLine(line));
+          } });
+        if (exit.stderrTail.includes(DOCKER_UNAVAILABLE)) throw new Error("Docker is not accessible to Pi. No paid attempts started.");
+        if (exit.code !== 0) throw new Error(`Harbor diagnostic ${phase} failed. Inspect the local trial artifacts.`);
       },
     });
     const report = join(directory, "report.html");
@@ -419,33 +408,16 @@ export function startNativeHarborBenchmark(options: {
     const outcome = await runHarborBenchmarkPhases({ directory, release: join(cache, "swe-rebench-07-2026"), version: options.version,
       attempts: options.attempts, parallel: options.parallel, environment: process.env, openaiKey: options.apiKey,
       decisionKey: options.decisionKey, signal: controller.signal, onStage: options.onStage, confirm: options.confirm,
-      run: (phase, args, env, signal) => new Promise<string>((resolvePromise, reject) => {
-        signal.throwIfAborted();
-        const child = spawn(python, ["-B", join(root, helper), phase, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
-        let buffer = "", last = "", stderr = "", launchError: Error | undefined;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        child.stdout.on("data", (chunk: Buffer) => {
-          const lines = (buffer + chunk.toString("utf8")).split("\n");
-          buffer = lines.pop()!.slice(-65536);
-          for (const line of lines) {
-            if (line.trim()) last = line.trim();
+      async run(phase, args, env, signal) {
+        const exit = await runHelper(python, ["-B", join(root, helper), phase, ...args], { cwd: root, env, signal,
+          launchMessage: "Could not start the Harbor benchmark", onStdout(line) {
             if (/^(control |controls: |trial \d+\/\d+ |trial \S+ could not run|report: )/.test(line.trim())) options.onStage(textLine(line));
-          }
-        });
-        child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-4096); });
-        const cancel = () => { child.kill("SIGTERM"); timer = setTimeout(() => child.kill("SIGKILL"), 35000).unref(); };
-        signal.addEventListener("abort", cancel, { once: true });
-        if (signal.aborted) cancel();
-        child.once("error", error => { launchError = error; });
-        child.once("close", code => {
-          signal.removeEventListener("abort", cancel);
-          if (timer) clearTimeout(timer);
-          if (signal.aborted) { reject(signal.reason); return; }
-          if (launchError) { reject(new Error("Could not start the Harbor benchmark")); return; }
-          if (code !== 0) { reject(new Error(`Harbor benchmark ${phase} failed: ${textLine(stderr.split("\n").filter(Boolean).at(-1) ?? "see the run directory")}`)); return; }
-          resolvePromise(buffer.trim() || last);
-        });
-      }),
+          } });
+        if (exit.stderrTail.includes(DOCKER_UNAVAILABLE)) throw new Error("Docker is not accessible to Pi. No paid attempts started.");
+        if (exit.code !== 0)
+          throw new Error(`Harbor benchmark ${phase} failed: ${textLine(exit.stderrTail.split("\n").filter(Boolean).at(-1) ?? "see the run directory")}`);
+        return exit.lastLine;
+      },
     });
     if (outcome === "declined") throw new Error("Benchmark not started. No paid attempts ran.");
     const report = join(directory, "report.html");
@@ -469,42 +441,23 @@ export function startSweRebenchControls(options: { onStage: (line: string) => vo
     if (sha256(scopeBytes) !== SWEREBENCH_CONTROL_COHORT_SHA256) throw new Error("Installed control cohort changed");
     const python = await harborPython();
     controller.signal.throwIfAborted();
-    const exit = await new Promise<number | null>((resolvePromise, reject) => {
-      const child = spawn(python, ["-B", join(root, helper), join(dataRoot, "swe-rebench-07-2026"), directory, join(root, scope)],
-        { cwd: root, env: preparationEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let buffer = "", stderr = "", launchError: Error | undefined;
-      child.stdout.on("data", (chunk: Buffer) => {
-        const lines = (buffer + chunk.toString("utf8")).split("\n");
-        buffer = lines.pop()!.slice(-4096);
-        for (const line of lines) {
-          if (!line.startsWith("CHUNGUS_CONTROL ")) continue;
-          try {
-            const row = obj(JSON.parse(line.slice("CHUNGUS_CONTROL ".length)), "control progress");
-            if (Number.isInteger(row.done) && row.total === 48 && typeof row.task === "string" &&
-                typeof row.kind === "string" && typeof row.state === "string") {
-              options.onStage(textLine(`${row.done}/48 · ${row.task} · ${row.kind} · ${row.state}`));
-            }
-          } catch { /* Ignore malformed or private grader output. */ }
-        }
-      });
-      child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-4096); });
-      const cancel = () => {
-        child.kill("SIGTERM");
-        timer = setTimeout(() => child.kill("SIGKILL"), 35000).unref();
-      };
-      controller.signal.addEventListener("abort", cancel, { once: true });
-      if (controller.signal.aborted) cancel();
-      child.once("error", error => { launchError = error; });
-      child.once("close", code => {
-        controller.signal.removeEventListener("abort", cancel);
-        if (timer) clearTimeout(timer);
-        if (launchError) { reject(new Error("Could not start Harbor control validation")); return; }
-        if (stderr.includes("Docker is not accessible to the Pi process")) {
-          reject(new Error("Docker is not accessible to Pi. No trials or paid calls started.")); return;
-        }
-        resolvePromise(code);
-      });
+    const exit = await runHelper(python, ["-B", join(root, helper), join(dataRoot, "swe-rebench-07-2026"), directory, join(root, scope)], {
+      cwd: root, env: preparationEnvironment(), signal: controller.signal, launchMessage: "Could not start Harbor control validation",
+      // A cancelled run still audits the controls that settled.
+      rejectOnAbort: false,
+      onStdout(line) {
+        if (!line.startsWith("CHUNGUS_CONTROL ")) return;
+        try {
+          const row = obj(JSON.parse(line.slice("CHUNGUS_CONTROL ".length)), "control progress");
+          if (Number.isInteger(row.done) && row.total === 48 && typeof row.task === "string" &&
+              typeof row.kind === "string" && typeof row.state === "string") {
+            options.onStage(textLine(`${row.done}/48 · ${row.task} · ${row.kind} · ${row.state}`));
+          }
+        } catch { /* Ignore malformed or private grader output. */ }
+      },
+    }).then(({ code, stderrTail }) => {
+      if (stderrTail.includes(DOCKER_UNAVAILABLE)) throw new Error("Docker is not accessible to Pi. No trials or paid calls started.");
+      return code;
     });
     if (!existsSync(join(directory, "control-index.json"))) {
       if (controller.signal.aborted) throw controller.signal.reason;
