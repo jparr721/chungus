@@ -2,12 +2,10 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { isReviewedRepositoryArchive, type ReviewedRepositoryArchive } from "../pi/workspace.ts";
-import { reviewedWorkspaceProfile, type ReviewedWorkspaceProfile } from "../pi/workspace-profile.ts";
+import type { RepositoryArchive } from "../pi/workspace.ts";
 
 const CONTROL_TIMEOUT_MS = 5_000;
 const MAX_OUTPUT_BYTES = 1_048_576;
-const MAX_INPUT_BYTES = 32 * 1_048_576;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const IMAGE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}$/;
 const CONTAINER_ID = /^[0-9a-f]{64}$/;
@@ -20,8 +18,10 @@ export interface OciOptions {
 export interface OciRequest {
   entrypoint: string;
   args: readonly string[];
-  stdin: string | Buffer | ReviewedRepositoryArchive;
-  timeoutMs: number;
+  stdin: string | Buffer | RepositoryArchive;
+  /** Optional wall-clock deadline; without one the program runs until it exits. */
+  timeoutMs?: number;
+  /** Optional CPU-time limit, e.g. for contest-style time limits. */
   cpuSeconds?: number;
 }
 
@@ -60,7 +60,7 @@ function runCommand(
   runtime: string,
   args: readonly string[],
   stdin: string | Buffer | AsyncIterable<Buffer>,
-  timeoutMs: number,
+  timeoutMs: number | undefined,
   signal?: AbortSignal,
 ): Promise<CommandResult> {
   if (signal?.aborted) return Promise.resolve({ status: "aborted" });
@@ -102,7 +102,7 @@ function runCommand(
     }
 
     const abort = () => stop("aborted");
-    const timer = setTimeout(() => stop("timeout"), timeoutMs);
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => stop("timeout"), timeoutMs);
     signal?.addEventListener("abort", abort, { once: true });
     child.stdout.on("data", (chunk: Buffer) => capture(chunk, stdout));
     child.stderr.on("data", (chunk: Buffer) => capture(chunk, stderr));
@@ -181,19 +181,17 @@ async function inspectImage(runtime: string, image: string, signal: AbortSignal)
   return data.Id;
 }
 
-function creationArgs(name: string, image: string, request: OciRequest, profile?: ReviewedWorkspaceProfile): string[] {
+/** Isolation (no network, read-only image, unprivileged user, no capabilities) without
+ * resource ceilings: real builds and test suites need processes, files, memory and CPUs. */
+function creationArgs(name: string, image: string, request: OciRequest): string[] {
   const proxies = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "FTP_PROXY", "ALL_PROXY"];
-  const cpuSeconds = request.cpuSeconds ?? Math.ceil(request.timeoutMs / 1_000) + 1;
-  const memory = profile?.memoryMb ?? 256;
-  const storage = profile?.storageMb ?? 16;
-  const tmpfs = profile ? Math.min(memory, storage) : 16;
+  const cpuSeconds = request.cpuSeconds;
   return [
     "container", "create", "--name", name,
     "--pull=never", "--network=none", "--ipc=none", "--cgroupns=private",
-    "--read-only", `--tmpfs=/tmp:rw,exec,nosuid,nodev,size=${tmpfs}m,mode=1777`,
+    "--read-only", "--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777",
     "--user=65532:65532", "--cap-drop=ALL", "--security-opt=no-new-privileges=true",
-    "--pids-limit=32", `--memory=${memory}m`, `--memory-swap=${memory}m`, "--cpus=1",
-    `--ulimit=cpu=${cpuSeconds}:${cpuSeconds}`, `--ulimit=fsize=${storage * 1024 * 1024}:${storage * 1024 * 1024}`, "--ulimit=core=0:0", "--ulimit=nofile=64:64",
+    ...(cpuSeconds === undefined ? [] : [`--ulimit=cpu=${cpuSeconds}:${cpuSeconds}`]), "--ulimit=core=0:0",
     "--log-driver=none", "--no-healthcheck", "--init=false", "--restart=no", "--hostname=chungus-sandbox",
     "--workdir=/tmp", "--interactive",
     "--env=HOME=/tmp", "--env=PATH=/usr/local/bin:/usr/bin:/bin", "--env=LANG=C.UTF-8", "--env=LC_ALL=C.UTF-8",
@@ -230,28 +228,19 @@ export async function runOci(options: OciOptions, request: OciRequest, signal: A
   if (!IMAGE.test(options.image)) {
     throw new OciInfrastructureError("An OCI image reference with a sha256 digest is required");
   }
-  if (request.timeoutMs <= 0 || request.timeoutMs > 2_147_483_647 || !Number.isSafeInteger(request.timeoutMs)) {
+  if (request.timeoutMs !== undefined && (request.timeoutMs <= 0 || request.timeoutMs > 2_147_483_647 || !Number.isSafeInteger(request.timeoutMs))) {
     throw new OciInfrastructureError("The OCI request requires a valid timeout in milliseconds");
   }
   if (request.cpuSeconds !== undefined && (request.cpuSeconds <= 0 || !Number.isSafeInteger(request.cpuSeconds))) {
     throw new OciInfrastructureError("The OCI request requires a valid CPU limit in seconds");
   }
-  let profile: ReviewedWorkspaceProfile | undefined;
   let input: string | Buffer | AsyncIterable<Buffer>;
   if (typeof request.stdin === "string" || Buffer.isBuffer(request.stdin)) {
-    if (Buffer.byteLength(request.stdin) > MAX_INPUT_BYTES)
-      throw new OciInfrastructureError("The OCI input exceeds the ordinary sandbox transfer limit");
     input = request.stdin;
   } else {
     const archive = request.stdin;
-    // Larger streams are available only to the exact reviewed ordinary task
-    // identities, not an arbitrary input or user-selected resource profile.
-    profile = reviewedWorkspaceProfile(archive.profile.baseCommit, archive.profile.baseTree);
-    if (archive.kind !== "reviewed-repository-archive" || !isReviewedRepositoryArchive(archive) || !profile ||
-        profile.taskId !== archive.profile.taskId || options.image !== profile.image || !Number.isSafeInteger(archive.byteLength) ||
-        archive.byteLength < 1024 ||
-        archive.byteLength > profile.storageMb * 1024 * 1024)
-      throw new OciInfrastructureError("Repository archive is outside the reviewed source capacity");
+    if (!Number.isSafeInteger(archive.byteLength) || archive.byteLength < 0)
+      throw new OciInfrastructureError("Repository archive has an invalid declared length");
     async function* verifiedChunks() {
       let bytes = 0;
       for await (const chunk of archive.chunks()) {
@@ -271,7 +260,7 @@ export async function runOci(options: OciOptions, request: OciRequest, signal: A
   let id: string | undefined;
   signal.throwIfAborted();
   try {
-    const result = await runCommand(runtime, creationArgs(name, image, request, profile), "", CONTROL_TIMEOUT_MS, signal);
+    const result = await runCommand(runtime, creationArgs(name, image, request), "", CONTROL_TIMEOUT_MS, signal);
     const created = controlOutput(result, "create the restricted container", signal);
     if (!CONTAINER_ID.test(created)) {
       throw new OciInfrastructureError("The OCI runtime did not return a container ID");

@@ -14,11 +14,16 @@ import tarfile
 
 
 def regular_data(member, destination):
-    if not (member.isdir() or member.isreg()):
-        raise ValueError("The repository snapshot may only contain directories and regular files")
+    if not (member.isdir() or member.isreg() or member.issym()):
+        raise ValueError("The repository snapshot may only contain directories, regular files and symbolic links")
     path = pathlib.PurePosixPath(member.name)
     if path.is_absolute() or ".." in path.parts:
         raise ValueError("The repository snapshot path leaves the checkout")
+    if member.issym():
+        try:
+            return tarfile.data_filter(member, destination)
+        except tarfile.FilterError:
+            return None  # A tracked link that leaves the checkout is not materialized.
     return tarfile.data_filter(member, destination)
 
 

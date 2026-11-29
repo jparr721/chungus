@@ -152,8 +152,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     fauxAssistantMessage(JSON.stringify({ status: "done", notes: "Updated", summary: "Changed the text" })),
   ]);
   const harborRun = await startRepository("pi-task-driven", parseConfig({ output, maxCalls: 5, repo: { allowedPaths: ["src"] } }),
-    { repo: source, task: "Update the value", pi: host, expectedBaseCommit: git("rev-parse", "HEAD").trim(),
-      harbor: { storageBytes: 10 * 1024 * 1024 * 1024, timeoutMs: 3_000_000 } });
+    { repo: source, task: "Update the value", pi: host, expectedBaseCommit: git("rev-parse", "HEAD").trim(), harbor: true });
   const harborResult = await harborRun.result;
   assert.equal(harborResult.state, "completed", JSON.stringify(harborResult.summary));
   const harborPatch = join(harborResult.directory, "attempts", "initial", "candidate", "change.patch");
@@ -203,6 +202,19 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.match(patch, /\+budgeted/);
   assert.equal((cappedResult.summary as { candidateSha256: string }).candidateSha256, sha256(patch));
   assert.equal(await readFile(original, "utf8"), "before\n");
+
+  // A standard role is bounded by its model-call budget, not by a hidden default tool-call ceiling.
+  faux.setResponses([
+    ...Array.from({ length: 25 }, (_, i) =>
+      fauxAssistantMessage(fauxToolCall("repo_list", {}, { id: `list-${i}` }), { stopReason: "toolUse" })),
+    fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "standard candidate\n" }, { id: "write" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("Changed the value"),
+  ]);
+  const standardRun = await startRepository("pi-standard", parseConfig({ output, maxCalls: 30, repo: { allowedPaths: ["src"] } }),
+    { repo: source, task: "Update the value", pi: host });
+  const standardResult = await standardRun.result;
+  assert.equal(standardResult.state, "completed", JSON.stringify(standardResult.summary));
+  assert.match(await readFile(join(standardResult.directory, "attempts", "initial", "candidate", "change.patch"), "utf8"), /\+standard candidate/);
 
   // The original GVS5H sequence must retain its completed code checkpoint after an equal call cutoff.
   const { startReference } = await import("../src/run-reference.ts");

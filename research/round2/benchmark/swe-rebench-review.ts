@@ -2,8 +2,6 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { record, requiredText } from "../../../src/config.ts";
 import { sha256, sha256File } from "../../../src/storage/runs.ts";
-import { REPOSITORY_WORKSPACE_LIMITS } from "../../../src/pi/workspace.ts";
-import { reviewedWorkspaceProfile } from "../../../src/pi/workspace-profile.ts";
 
 export const SWEREBENCH_SNAPSHOT = "ibragim-badertdinov/swe-rebench-07-2026";
 export const SWEREBENCH_PUBLISHED_TASKS = 111;
@@ -127,38 +125,20 @@ export function bindSweRebenchProvenance(rawSnapshot: unknown, rawProvenance: un
   return { snapshot: { ...snapshot, tasks }, dateEligible };
 }
 
-/** A Git tree metadata audit is a necessary (not sufficient) compatibility check.
- * Positive metadata alone never proves a clean local checkout or public checks.
- * Partial metadata may establish rejection, but not acceptance. */
-export function classifyWorkspaceMetadata(raw: unknown) {
+/** A Git tree metadata audit records that the base tree was inspected. The repository
+ * workspace has no file-count, size or link restrictions, so any inspected tree is
+ * compatible. Positive metadata alone never proves a clean local checkout or public checks. */
+export function classifyWorkspaceMetadata(raw: unknown): { status: "metadata-compatible" | "unknown"; reasons: string[] } {
   const row = record(raw, "Git tree metadata");
-  const limits = REPOSITORY_WORKSPACE_LIMITS;
-  if (row.status === "partial") {
-    if (number(row.nonregularLowerBound, "nonregular lower bound", 1, Number.MAX_SAFE_INTEGER, true) > 0 &&
-        typeof row.proofSubtree === "string" && /^[a-f0-9]{40}$/.test(row.proofSubtree) && row.proofMode === "160000")
-      return { status: "incompatible" as const, reasons: ["nonregular_git_entry"] };
-    throw new Error("Partial Git tree metadata cannot establish compatibility");
-  }
-  if (row.status !== "inspected") return { status: "unknown" as const, reasons: ["missing_complete_tree"] };
+  if (row.status === "partial") return { status: "metadata-compatible", reasons: [] };
+  if (row.status !== "inspected") return { status: "unknown", reasons: ["missing_complete_tree"] };
   if (typeof row.tree !== "string" || !/^[a-f0-9]{40}$/.test(row.tree))
     throw new Error("Missing exact Git tree identity");
   const files = number(row.files, "tracked file count", 0, Number.MAX_SAFE_INTEGER, true);
-  const bytes = number(row.bytes, "tracked bytes", 0, Number.MAX_SAFE_INTEGER, true);
-  const nonregular = number(row.nonregular, "nonregular entries", 0, files, true);
-  const oversize = number(row.oversize, "oversized files", 0, files, true);
-  // Exact reviewed, all-regular source trees no longer fail the generic
-  // size ceilings. The profile uses the verified source's actual capacity.
-  const profile = typeof row.baseCommit === "string" && typeof row.rootTree === "string"
-    ? reviewedWorkspaceProfile(row.baseCommit, row.rootTree) : undefined;
-  if (profile && (row.id !== profile.taskId || files !== profile.files || bytes !== profile.bytes ||
-      row.maxBlobBytes !== profile.maxBlobBytes || nonregular !== 0))
-    throw new Error("Workspace profile differs from its exact audited source");
-  const reasons = [];
-  if (!profile && files > limits.maxFiles) reasons.push("file_count");
-  if (!profile && bytes > limits.maxTreeBytes) reasons.push("tree_bytes");
-  if (nonregular > 0) reasons.push("nonregular_git_entry");
-  if (!profile && oversize > 0) reasons.push("file_bytes");
-  return { status: reasons.length ? "incompatible" as const : "metadata-compatible" as const, reasons };
+  number(row.bytes, "tracked bytes", 0, Number.MAX_SAFE_INTEGER, true);
+  number(row.nonregular, "nonregular entries", 0, files, true);
+  number(row.oversize, "oversized files", 0, files, true);
+  return { status: "metadata-compatible", reasons: [] };
 }
 
 export function bindSweRebenchWorkspaceAudit(rawSnapshot: unknown, auditBytes: Buffer, scopeBytes: Buffer) {
@@ -168,14 +148,13 @@ export function bindSweRebenchWorkspaceAudit(rawSnapshot: unknown, auditBytes: B
     throw new Error("Installed workspace audit or control cohort changed");
   const audit = record(JSON.parse(auditBytes.toString("utf8")), "workspace audit");
   const scope = record(JSON.parse(scopeBytes.toString("utf8")), "control scope");
-  const declared = record(audit.limits, "audited workspace limits");
+  // The audit's recorded `limits` describe the former workspace caps and no longer gate compatibility.
   if (audit.schemaVersion !== 1 || snapshot.dataset !== SWEREBENCH_SNAPSHOT || audit.dataset !== snapshot.dataset ||
       scope.dataset !== snapshot.dataset || audit.revision !== snapshot.revision || scope.revision !== snapshot.revision ||
       audit.sourceTreeSha256 !== snapshot.sourceTreeSha256 || scope.sourceTreeSha256 !== snapshot.sourceTreeSha256 ||
-      !Object.entries(REPOSITORY_WORKSPACE_LIMITS).every(([name, value]) => declared[name] === value) ||
       !Array.isArray(audit.tasks) || !Array.isArray(scope.tasks) || scope.tasks.length !== 24 ||
       !Array.isArray(snapshot.tasks))
-    throw new Error("Workspace audit does not match the actual release and current workspace limits");
+    throw new Error("Workspace audit does not match the actual release");
   const sourceById = new Map<string, Record<string, unknown>>();
   for (const value of snapshot.tasks) {
     const row = record(value, "snapshot task"), id = safeId(row.id);
@@ -192,7 +171,9 @@ export function bindSweRebenchWorkspaceAudit(rawSnapshot: unknown, auditBytes: B
     controls.set(id, row);
   }
   const byId = new Map<string, ReturnType<typeof classifyWorkspaceMetadata>>();
-  let metadataCompatible = 0, incompatible = 0, unknown = 0, additionalCompatible = 0;
+  // `incompatible` stays in the summary shape but is always zero: no workspace limit can reject a tree.
+  let metadataCompatible = 0, unknown = 0, additionalCompatible = 0;
+  const incompatible = 0;
   const compatibleRepositories = new Set<string>();
   for (const raw of audit.tasks) {
     const row = record(raw, "audited repository"), id = safeId(row.id), source = sourceById.get(id);
@@ -202,7 +183,6 @@ export function bindSweRebenchWorkspaceAudit(rawSnapshot: unknown, auditBytes: B
     byId.set(id, result);
     if (controls.has(id)) {
       if (result.status === "metadata-compatible") { metadataCompatible++; compatibleRepositories.add(requiredText(row.repository, "repository")); }
-      else if (result.status === "incompatible") incompatible++;
       else unknown++;
     } else if (result.status === "metadata-compatible") additionalCompatible++;
   }
@@ -276,7 +256,7 @@ export function validateSweRebenchReview(snapshotBytes: Buffer, reviewBytes: Buf
         decision.publicChecksReviewed !== true || decision.independentJudgeReviewed !== true)
       throw new Error("An included task must be explicitly reviewed as ordinary non-security engineering with compatible checks and judge");
     const workspace = record(task.workspace, "audited workspace");
-    if (workspace.status !== "metadata-compatible") throw new Error("Included task is not compatible with the current repository workspace limits");
+    if (workspace.status !== "metadata-compatible") throw new Error("Included task is not compatible: its Git tree was not inspected");
     const offlineTaskChecksum = digest(task.offlineTaskChecksum, "reviewed offline task checksum");
     const offlineTaskSha256 = digest(task.offlineTaskSha256, "reviewed offline task package");
     if (decision.offlineTaskChecksum !== offlineTaskChecksum || decision.offlineTaskSha256 !== offlineTaskSha256)

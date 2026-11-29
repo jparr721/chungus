@@ -29,7 +29,8 @@ interface RepositoryOptions {
   readonly task: string;
   readonly pi: PiSession;
   readonly expectedBaseCommit?: string;
-  readonly harbor?: { readonly storageBytes: number; readonly timeoutMs: number };
+  /** Use Harbor's own checkout through a Git overlay instead of a copied snapshot. */
+  readonly harbor?: boolean;
 }
 
 async function repositoryOutput(config: Config, repo: string): Promise<string> {
@@ -107,9 +108,9 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
 
 async function runRepository(mode: RepositoryMode, context: RunContext, source: RepositorySource, config: Config,
   policy: RepoPolicy, task: string, checker: RepositoryChecker | undefined, pi: PiSession, runRole: RunRole, rank?: DecisionRanker,
-  harbor?: { storageBytes: number; timeoutMs: number }) {
+  harbor?: boolean) {
   const workspace = harbor
-    ? await openHarborWorkspace(source, join(context.store.attempt, "workspace"), policy, harbor)
+    ? await openHarborWorkspace(source, join(context.store.attempt, "workspace"), policy)
     : await openRepository(source, join(context.store.attempt, "workspace"), policy);
   const rollbackEnabled = (mode === "pi-task-driven" || mode === "pi-single-budgeted") && config.research?.rollback !== false;
   const research = mode === "pi-task-driven" ? config.research : undefined;
@@ -213,12 +214,15 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     await context.phase(role);
     const limit = new AbortController();
     const shared = policy.maxToolCallsPerSlot;
-    const signal = AbortSignal.any([context.signal, limit.signal, AbortSignal.timeout(policy.roleTimeoutMs)]);
+    const signal = AbortSignal.any([context.signal, limit.signal,
+      ...(policy.roleTimeoutMs === undefined ? [] : [AbortSignal.timeout(policy.roleTimeoutMs)])]);
     let roleToolCalls = 0;
     const useContext = role !== "standard" && contextPolicy !== undefined;
     const tools = repositoryTools(workspace, writable, () => {
       signal.throwIfAborted();
-      const remaining = shared === undefined ? policy.maxToolCallsPerRole - roleToolCalls++ : shared - slotToolCalls++;
+      // Tool calls are unbounded unless a budget is configured; model calls are always bounded by maxCalls.
+      const remaining = shared !== undefined ? shared - slotToolCalls++
+        : policy.maxToolCallsPerRole !== undefined ? policy.maxToolCallsPerRole - roleToolCalls++ : Infinity;
       if (remaining <= 0) {
         const exhausted = new BudgetExhausted(shared === undefined ? `Tool call ceiling reached for ${role}` : "Tool call ceiling reached for slot");
         limit.abort(exhausted);

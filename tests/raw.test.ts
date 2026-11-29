@@ -177,6 +177,17 @@ test("task-driven raw transports complete Python source without JSON escaping", 
   assert.deepEqual(f.protocolFailures, []);
 });
 
+test("task-driven raw keeps long role reports and large programs instead of ending the attempt", async () => {
+  const onePlan = JSON.stringify({ plan: "Plan", tasks: [{ id: "first", description: "Create a solution", dependsOn: [] }] });
+  const large = `${good}\n# ${"x".repeat(300_000)}`;
+  const report = JSON.stringify({ status: "done", notes: "n".repeat(9000), summary: "s".repeat(1500) });
+  const f = fixture("task-driven-raw", [onePlan, `${report}\n${answer(large)}`, finalizer(good)]);
+  const result = await f.run();
+  assert.equal(result.protocolError, undefined);
+  assert.equal(f.checks[0], large);
+  assert.equal(result.candidate.code, good);
+});
+
 test("task-driven raw reports bad planner, manager and finalizer metadata as model protocol errors", async () => {
   const badPlanner = fixture("task-driven-raw", [JSON.stringify({ plan: "Plan", tasks: [{ id: "first", description: "Self-cycle", dependsOn: ["first"] }] })]);
   const planResult = await badPlanner.run();

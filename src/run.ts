@@ -69,7 +69,8 @@ export async function startRun(
 ): Promise<RunHandle> {
   const store = await RunStore.create(config.output, mode, { mode, config, ...identity });
   const controller = new AbortController();
-  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(config.timeoutMs)]);
+  const signal = config.timeoutMs === undefined ? controller.signal
+    : AbortSignal.any([controller.signal, AbortSignal.timeout(config.timeoutMs)]);
   const stopped = () => controller.abort(new DOMException("Run was cancelled", "AbortError"));
   const cancelCheck = setInterval(() => { if (store.cancelRequested) stopped(); }, 100).unref();
   let checkpoint = 0;

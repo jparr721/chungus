@@ -55,8 +55,9 @@ repository policy in the SWE config. The tool strips all unrelated fields,
 including gold patches and hidden tests. Public functional samples are
 retained, but Chungus's current public verifier executes stdin samples only.
 
-Use explicit `maxCalls`, `maxTokens`, `maxCostUsd` and a preloaded
-pinned sandbox image in the control config. Same-model baselines must
+Use explicit `maxCalls`, `maxCostUsd` and a preloaded pinned sandbox
+image in the control config. A `maxTokens` ceiling is optional; it counts
+cached input, which multi-call arms re-send, so it binds on them first. Same-model baselines must
 not use per-role model overrides. Prepare the manifest:
 
 ```sh
@@ -185,10 +186,10 @@ base commits. They consume no provider credentials or untrusted code.
 ## First native Harbor comparison
 
 The reviewed Pyscn task is a single-task diagnostic: standalone Pi 1.7.0 and
-Chungus, GPT-6 Luna medium, the same explicit model-turn budget and Harbor task
-deadline. It is not a full SWE-rebench score. The Harbor-native workspace uses
-the task's Git object database instead of copying a size-limited source
-snapshot. It preserves existing symlinks and gitlinks as immutable entries
+Chungus, GPT-6 Luna medium, the same explicit model-turn budget and no agent
+deadline (both arms override the task's 3000 s limit). It is not a full
+SWE-rebench score. The Harbor-native workspace uses the task's Git object
+database instead of copying a source snapshot. It preserves existing symlinks and gitlinks as immutable entries
 without following them; this pilot does not edit submodule contents. Public
 repository checks are not wired into this diagnostic; only Harbor's original
 independent grader determines success.
@@ -213,8 +214,8 @@ provider spending limit before running the live phase:
 python research/round2/benchmark/harbor_pair.py live --output /path/to/version-run --confirm-live
 ```
 
-The diagnostic matches declared model-turn and time ceilings, not actual
-dollars. Harbor's completed turns and Chungus's dispatches are accounted for
+The diagnostic matches the declared model-turn ceiling, not actual dollars or
+wall-clock time. Harbor's completed turns and Chungus's dispatches are accounted for
 separately; estimated costs are labeled. A failed infrastructure trial is not
 a zero benchmark score. Each phase refreshes its local `report.html`. To plot
 matched versions together, pass their run directories in chronological order:

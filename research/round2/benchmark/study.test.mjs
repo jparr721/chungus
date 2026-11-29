@@ -11,6 +11,17 @@ const model = { provider: "example", id: "cheap", thinkingLevel: "low" };
 const find = (groups, id) => groups.find(g => g.id === id);
 const config = (group, id) => group.conditions.find(c => c.id === id).config;
 
+test("a token ceiling is optional; the call and dollar ceilings remain the declared budget", () => {
+  const { maxTokens: _maxTokens, ...withoutTokens } = base;
+  const groups = buildStudies(withoutTokens, "swe");
+  assert.ok(groups.length > 0);
+  for (const g of groups) {
+    assert.equal(g.budgets.maxTokens, undefined);
+    assert.equal(g.budgets.maxCalls, base.maxCalls);
+    for (const c of g.conditions) assert.equal(c.config.maxTokens, undefined);
+  }
+});
+
 test("repository study uses native modes and isolates each treatment", () => {
   const groups = buildStudies(base, "swe", { decisionModel: model, effortLevels: ["low", "medium"] });
   assert.deepEqual(find(groups, "capability").conditions.map(c => c.mode),

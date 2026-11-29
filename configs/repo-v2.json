@@ -3,10 +3,8 @@
     "allowedPaths": ["src"],
     "protectedPaths": ["tests"],
     "instructions": [],
-    "checks": [],
-    "maxToolCallsPerSlot": 80
+    "checks": []
   },
   "maxRounds": 10,
-  "maxCalls": 100,
-  "timeoutMs": 1200000
+  "maxCalls": 100
 }

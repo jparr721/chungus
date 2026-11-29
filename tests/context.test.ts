@@ -8,7 +8,7 @@ const policy: ContextPolicy = { selection: "full", maxChars: 4000, compaction: "
 const signal = new AbortController().signal;
 const required = "Task: fix the comparator. Protected task and verification rules.";
 
-test("full context keeps original order without model calls and enforces its budget", async () => {
+test("full context keeps original order without model calls and is never cut by the handoff budget", async () => {
   const a = contextArtifact("the first observation");
   const b = contextArtifact("the second observation");
   const rank: ContextRanker = async () => assert.fail("Unexpected rank request");
@@ -18,7 +18,9 @@ test("full context keeps original order without model calls and enforces its bud
   assert.equal(projection.originalChars, projection.projectedChars);
   assert.ok(projection.text.startsWith(required));
   assert.ok(projection.text.indexOf(a.text) < projection.text.indexOf(b.text));
-  await assert.rejects(selectContext(required, "comparator", [a, b], [], { ...policy, maxChars: required.length }, signal), /Full context/);
+  const over = await selectContext(required, "comparator", [a, b], [], { ...policy, maxChars: required.length }, signal);
+  assert.deepEqual(over.included, [a.id, b.id]);
+  assert.equal(over.text, projection.text);
 });
 
 test("heuristic selection preserves required context and includes useful artifacts within exact character limit", async () => {
@@ -32,7 +34,11 @@ test("heuristic selection preserves required context and includes useful artifac
   assert.ok(projection.text.startsWith(required));
   assert.equal(projection.text.length, projection.projectedChars);
   assert.ok(projection.projectedChars <= 250);
-  await assert.rejects(selectContext(required, "comparator", [], [], { ...policy, selection: "heuristic", maxChars: 2 }, signal), /Required context/);
+  // Required context always survives; the budget only limits optional artifacts.
+  const tight = await selectContext(required, "comparator", [short], [], { ...policy, selection: "heuristic", maxChars: 2 }, signal);
+  assert.equal(tight.text, required);
+  assert.deepEqual(tight.included, []);
+  assert.deepEqual(tight.excluded, [short.id]);
 });
 
 test("decision selection uses configurable threshold over supplied IDs and falls back on invalid responses", async () => {

@@ -185,21 +185,20 @@ test("offline Harbor controls bind to the frozen derived package and remain sepa
   await assert.rejects(auditSweRebenchControls(root, scopeBytes), /receipts disagree/);
 });
 
-test("Git tree metadata checks the actual workspace limits without expanding the runner", () => {
-  const row = { status: "inspected", tree: "a".repeat(40), files: 4096, bytes: 16 * 1024 * 1024, nonregular: 0, oversize: 0 };
-  assert.equal(classifyWorkspaceMetadata(row).status, "metadata-compatible");
-  assert.deepEqual(classifyWorkspaceMetadata({ ...row, files: 4097 }).reasons, ["file_count"]);
-  assert.deepEqual(classifyWorkspaceMetadata({ ...row, bytes: row.bytes + 1, nonregular: 1, oversize: 1 }).reasons,
-    ["tree_bytes", "nonregular_git_entry", "file_bytes"]);
+test("Git tree metadata no longer rejects repositories for size, file count, large files or links", () => {
+  const row = { status: "inspected", tree: "a".repeat(40), files: 10_534, bytes: 200 * 1024 * 1024, nonregular: 15, oversize: 2 };
+  assert.deepEqual(classifyWorkspaceMetadata(row), { status: "metadata-compatible", reasons: [] });
+  assert.equal(classifyWorkspaceMetadata({ status: "partial", nonregularLowerBound: 1, proofSubtree: "b".repeat(40), proofMode: "160000" }).status,
+    "metadata-compatible");
   assert.equal(classifyWorkspaceMetadata({ status: "unavailable" }).status, "unknown");
-  assert.equal(classifyWorkspaceMetadata({ status: "partial", nonregularLowerBound: 1, proofSubtree: "b".repeat(40), proofMode: "160000" }).status, "incompatible");
+  assert.throws(() => classifyWorkspaceMetadata({ ...row, tree: undefined }), /tree identity/);
   const { snapshot, review, validate } = fixture();
   snapshot.tasks[0]!.workspace.status = "incompatible";
   review.snapshotSha256 = sha256(json(snapshot));
   assert.throws(validate, /not compatible/);
 });
 
-test("actual pinned source metadata recognizes six regular-file control candidates at their audited capacities", async () => {
+test("actual pinned source metadata finds every control candidate compatible with the unlimited workspace", async () => {
   const scopeBytes = await readFile(new URL("../research/round2/benchmark/swe-rebench-control-cohort.json", import.meta.url));
   const auditBytes = await readFile(new URL("../research/round2/benchmark/swe-rebench-workspace-audit.json", import.meta.url));
   const audit = JSON.parse(auditBytes.toString()) as { dataset: string; revision: string; sourceTreeSha256: string;
@@ -211,8 +210,8 @@ test("actual pinned source metadata recognizes six regular-file control candidat
   const source = { dataset: audit.dataset, revision: audit.revision, sourceTreeSha256: audit.sourceTreeSha256,
     tasks: audit.tasks.map(t => ({ ...byId.get(t.id), id: t.id, repository: t.repository, baseCommit: t.baseCommit })) };
   const result = bindSweRebenchWorkspaceAudit(source, auditBytes, scopeBytes);
-  assert.deepEqual(result.summary, { controlCandidates: 24, metadataCompatible: 6, incompatible: 18, unknown: 0,
-    additionalCompatible: 1, compatibleRepositories: 6, audited: 30 });
+  assert.deepEqual(result.summary, { controlCandidates: 24, metadataCompatible: 24, incompatible: 0, unknown: 0,
+    additionalCompatible: 6, compatibleRepositories: 15, audited: 30 });
   assert.throws(() => bindSweRebenchWorkspaceAudit(source, Buffer.from("{}"), scopeBytes), /changed/);
   source.tasks[0]!.baseCommit = "0".repeat(40);
   assert.throws(() => bindSweRebenchWorkspaceAudit(source, auditBytes, scopeBytes), /base commit differs/);

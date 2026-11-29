@@ -24,7 +24,7 @@ export function sha256(data: string | Buffer): string {
 }
 
 /** Hash large artifacts without buffering their contents or following a link. */
-export async function sha256File(path: string, maxBytes: number): Promise<string> {
+export async function sha256File(path: string, maxBytes = Infinity): Promise<string> {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const info = await file.stat();

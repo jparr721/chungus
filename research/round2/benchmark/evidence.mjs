@@ -112,7 +112,9 @@ export function evaluate(plan, studyId, report) {
   const familySize = plan.studies.filter(s => (s.inferenceFamily ?? s.id) === family)
     .reduce((n, s) => n + frozenComparisons(s).length * 3, 0);
   const budgets = group.budgets ?? plan.budgets;
-  if (![budgets.maxCalls, budgets.maxTokens, budgets.maxCostUsd].every(x => metricValue(x) && x > 0))
+  // Calls and dollars are required ceilings; a token ceiling is optional.
+  const tokenCeiling = budgets.maxTokens !== undefined;
+  if (![budgets.maxCalls, budgets.maxCostUsd, ...(tokenCeiling ? [budgets.maxTokens] : [])].every(x => metricValue(x) && x > 0))
     throw new Error("Missing frozen positive budget ceilings");
   if (!Array.isArray(attempts) || !Array.isArray(report.conditions) || JSON.stringify(report.conditions.map(c => c.id)) !== JSON.stringify(ids))
     throw new Error("Report conditions differ from the frozen plan");
@@ -149,11 +151,11 @@ export function evaluate(plan, studyId, report) {
           if (!validDispatches(u)) missingDispatchReceipts++;
           else { failedDispatches += u.dispatches.failed; unresolvedDispatches += u.dispatches.unresolved; }
           if (u?.estimatedCalls > 0 || u?.billedCalls !== u?.calls) estimated++;
-          if (!metricValue(u?.totalCostUsd) || !metricValue(u?.tokens?.totalTokens) || !Number.isSafeInteger(u?.calls) || u.calls < 0 ||
+          if (!metricValue(u?.totalCostUsd) || (tokenCeiling && !metricValue(u?.tokens?.totalTokens)) || !Number.isSafeInteger(u?.calls) || u.calls < 0 ||
               !Number.isSafeInteger(u.billedCalls) || u.billedCalls < 0 || !Number.isSafeInteger(u.estimatedCalls) || u.estimatedCalls < 0 ||
               u.billedCalls + u.estimatedCalls !== u.calls) missingBudgetReceipts++;
           if (u && ((u.totalCostUsd ?? 0) > budgets.maxCostUsd + 1e-9 ||
-              (u.tokens?.totalTokens ?? 0) > budgets.maxTokens || (u.calls ?? 0) > budgets.maxCalls)) budgetViolations++;
+              (tokenCeiling && (u.tokens?.totalTokens ?? 0) > budgets.maxTokens) || (u.calls ?? 0) > budgets.maxCalls)) budgetViolations++;
         }
       }
       rows.push(summary);

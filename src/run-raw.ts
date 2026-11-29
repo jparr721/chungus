@@ -99,23 +99,24 @@ function parseRoleReply(text: string, writable: boolean): { metadata: Record<str
 /** Check model-supplied fields before the scheduler or verifier sees them. An
  * exception from storage, sampling, or the verifier is not a protocol error. */
 function validateRoleMetadata(role: string, reply: Record<string, unknown>) {
-  function field(key: string, limit: number, allowEmpty = false) {
+  // Length is not a protocol error: the scheduler truncates long handoff text.
+  function field(key: string, allowEmpty = false) {
     const value = reply[key];
-    if (typeof value !== "string" || value.length > limit || (!allowEmpty && !value.trim())) {
+    if (typeof value !== "string" || (!allowEmpty && !value.trim())) {
       throw new Error(`Invalid ${key} metadata`);
     }
   }
   if (role === "planner") { parseTaskPlan(reply); return; }
   if (role.startsWith("worker:")) {
     if (reply.status !== "done" && reply.status !== "blocked") throw new Error("Invalid worker status");
-    field("notes", 8000, true);
-    field("summary", 1000);
+    field("notes", true);
+    field("summary");
   } else if (role === "manager") {
     if (reply.action !== "retry" && reply.action !== "stop") throw new Error("Invalid manager action");
-    field("notes", 8000, true);
+    field("notes", true);
   } else if (role === "finalizer") {
-    field("notes", 8000, true);
-    field("summary", 1000);
+    field("notes", true);
+    field("summary");
   } else {
     throw new Error("Unexpected raw research role");
   }
@@ -224,7 +225,7 @@ export async function runRawResearch(input: RawResearchInput, ports: RawResearch
           parsed = parseRoleReply(response.text, writable);
           validateRoleMetadata(role, parsed.metadata);
           if (writable) {
-            if (parsed.code === undefined || parsed.code.length > 256_000 || Buffer.from(parsed.code).toString("utf8") !== parsed.code ||
+            if (parsed.code === undefined || Buffer.from(parsed.code).toString("utf8") !== parsed.code ||
               (!trimPython(parsed.code) && trimPython(current.code))) {
               throw new Error("Invalid complete candidate program");
             }

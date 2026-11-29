@@ -22,6 +22,9 @@ class HarborPairTest(unittest.TestCase):
                 self.assertEqual(pi.agent.kwargs[key], expected)
                 self.assertEqual(chungus.agent.kwargs[key], expected)
             self.assertEqual(chungus.agent.import_path, "harbor_agent:ChungusPi")
+            # Neither model arm inherits the task's 3000 s agent deadline.
+            self.assertEqual(pi.agent.override_timeout_sec, chungus.agent.override_timeout_sec)
+            self.assertGreaterEqual(pi.agent.override_timeout_sec, 7 * 24 * 3600)
             self.assertEqual(trial_config(root, plan, "nop").agent.name, "nop")
             self.assertEqual(trial_config(root, plan, "oracle").agent.name, "oracle")
             with self.assertRaises(ValueError):

@@ -31,7 +31,7 @@ test("Harbor preserves large trees, ordinary file changes and immutable nonregul
   git("commit", "--quiet", "-m", "pinned submodule");
   const base = git("rev-parse", "HEAD");
   const workspace = await openHarborWorkspace(await resolveHarborRepository(source, base), join(root, "overlay"),
-    { allowedPaths: ["src"], protectedPaths: [] }, { storageBytes: 10 * 1024 * 1024 * 1024, timeoutMs: 3_000_000 });
+    { allowedPaths: ["src"], protectedPaths: [] });
   assert.equal((await workspace.read("src/large.txt")).length, 17 * 1024 * 1024);
   assert.equal((await workspace.list("src/many")).length, 4100);
   assert.equal(await workspace.read("src/link"), "value.txt");

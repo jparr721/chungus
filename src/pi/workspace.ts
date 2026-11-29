@@ -1,39 +1,17 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
-import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { RepoPolicy } from "../config.ts";
-import { reviewedWorkspaceProfile, type ReviewedWorkspaceProfile } from "./workspace-profile.ts";
 
-// Generic workspace edit budgets. An exact, independently reviewed benchmark
-// base has separate immutable source capacity; its data is never truncated.
-interface WorkspaceLimits { readonly maxFiles: number; readonly maxFileBytes: number; readonly maxTreeBytes: number; readonly regularFilesOnly: boolean }
-export const REPOSITORY_WORKSPACE_LIMITS: WorkspaceLimits = Object.freeze({
-  maxFiles: 4096, maxFileBytes: 4 * 1024 * 1024, maxTreeBytes: 16 * 1024 * 1024, regularFilesOnly: true,
-});
-export function limitsFor(profile?: ReviewedWorkspaceProfile): WorkspaceLimits {
-  if (!profile) return REPOSITORY_WORKSPACE_LIMITS;
-  // Reviewed benchmark tasks have a published storage allocation. Do not impose
-  // an unrelated file-count ceiling, original-largest-blob ceiling, or 16 MiB
-  // edit allowance on top of that allocation.
-  const storageBytes = profile.storageMb * 1024 * 1024;
-  return { maxFiles: Number.MAX_SAFE_INTEGER, maxFileBytes: storageBytes,
-    maxTreeBytes: storageBytes, regularFilesOnly: true };
-}
-export interface ReviewedRepositoryArchive {
-  readonly kind: "reviewed-repository-archive";
-  readonly profile: ReviewedWorkspaceProfile;
+/** A streamed tar of the workspace's tracked entries, for isolated checks. */
+export interface RepositoryArchive {
   readonly byteLength: number;
   chunks(): AsyncIterable<Buffer>;
-}
-export type RepositoryArchive = Buffer | ReviewedRepositoryArchive;
-const approvedArchives = new WeakSet<object>();
-export function isReviewedRepositoryArchive(value: ReviewedRepositoryArchive): boolean {
-  return approvedArchives.has(value);
 }
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const LONE_SURROGATE = /[\ud800-\udfff]/u;
@@ -59,14 +37,27 @@ export interface RepositoryWorkspace {
 }
 
 type FileMode = "100644" | "100755";
+type LinkMode = "120000" | "160000";
 interface Entry {
-  readonly mode: FileMode;
+  readonly mode: FileMode | LinkMode;
   readonly size: number;
   readonly digest: string;
+  /** Private content path of a regular file; empty for links. */
   readonly blob: string;
+  /** Exact target bytes of a symbolic link. */
+  readonly target?: Buffer;
+  /** Pinned commit of a submodule. */
+  readonly oid?: string;
+}
+type RegularEntry = Entry & { readonly mode: FileMode };
+const regular = (entry: Entry): entry is RegularEntry => entry.mode === "100644" || entry.mode === "100755";
+
+function gitBlobId(oid: string, bytes: Buffer): string {
+  return createHash(oid.length === 40 ? "sha1" : "sha256").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 }
 
-export function git(directory: string, args: readonly string[], input: Buffer | Iterable<Buffer> | AsyncIterable<Buffer> = EMPTY, index?: string, maxBuffer = 64 * 1024 * 1024, timeoutMs = 25_000): Promise<Buffer> {
+/** Git plumbing with no output-size or wall-clock ceiling unless a caller sets one. */
+export function git(directory: string, args: readonly string[], input: Buffer | Iterable<Buffer> | AsyncIterable<Buffer> = EMPTY, index?: string, maxBuffer = Infinity, timeoutMs = 0): Promise<Buffer> {
   return new Promise((resolveOutput, reject) => {
     const child = execFile("git", [
       "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
@@ -146,12 +137,6 @@ export function assertDirectoryLayout(paths: Iterable<string>): void {
   }
 }
 
-function assertTreeSize(count: number, bytes: number, limits: WorkspaceLimits = REPOSITORY_WORKSPACE_LIMITS): void {
-  if (count > limits.maxFiles || bytes > limits.maxTreeBytes) {
-    throw new Error("Repository workspace exceeds its reviewed resource budget");
-  }
-}
-
 export function gitPathRows(data: Buffer): string[] {
   if (!data.length) return [];
   const lines = utf8.decode(data).split("\0");
@@ -163,7 +148,6 @@ async function sourceSnapshot(path: string, store?: string): Promise<{
   readonly source: RepositorySource;
   readonly files: ReadonlyMap<string, Entry>;
   readonly baseTree: string;
-  readonly profile?: ReviewedWorkspaceProfile;
 }> {
   const directory = await realpath(path);
   const top = utf8.decode(await git(directory, ["rev-parse", "--show-toplevel"])).replace(/\n$/, "");
@@ -173,25 +157,18 @@ async function sourceSnapshot(path: string, store?: string): Promise<{
   if (!OBJECT_ID.test(base)) throw new Error("Git did not return an exact source commit");
   const baseTree = utf8.decode(await git(root, ["rev-parse", "--verify", base + "^{tree}"])).trim();
   if (!OBJECT_ID.test(baseTree)) throw new Error("Git did not return an exact source tree");
-  const profile = reviewedWorkspaceProfile(base, baseTree);
-  const limits = limitsFor(profile);
   const tree = gitPathRows(await git(root, ["ls-tree", "-rlz", base]));
-  const manifest = new Map<string, { mode: FileMode; oid: string; size: number }>();
-  let size = 0;
+  const manifest = new Map<string, { mode: Entry["mode"]; oid: string; size: number }>();
   for (const row of tree) {
     const divider = row.indexOf("\t");
     const [mode, kind, oid, bytes] = row.slice(0, divider).split(/ +/);
     const name = repositoryPath(row.slice(divider + 1));
-    if (mode === "120000" || mode === "160000") throw new Error("Repository symlink and submodule entries are unsupported");
-    if ((mode !== "100644" && mode !== "100755") || kind !== "blob" || !oid || !OBJECT_ID.test(oid)
-      || bytes === undefined || !/^[0-9]+$/.test(bytes)) throw new Error("Unsupported Git tree entry");
-    const fileBytes = Number(bytes);
-    if (fileBytes > limits.maxFileBytes) throw new Error("A tracked repository file exceeds the reviewed file budget");
-    manifest.set(name, { mode, oid, size: fileBytes });
-    size += fileBytes;
-    assertTreeSize(manifest.size, size, limits);
+    // Symlinks and submodules are kept as immutable entries, never followed on the host.
+    const valid = mode === "160000" ? kind === "commit" && bytes === "-"
+      : (mode === "100644" || mode === "100755" || mode === "120000") && kind === "blob" && bytes !== undefined && /^[0-9]+$/.test(bytes);
+    if (!valid || !oid || !OBJECT_ID.test(oid)) throw new Error("Unsupported Git tree entry");
+    manifest.set(name, { mode: mode as Entry["mode"], oid, size: mode === "160000" ? 0 : Number(bytes) });
   }
-  if (profile && (manifest.size !== profile.files || size !== profile.bytes)) throw new Error("Repository tree differs from reviewed source metadata");
   assertDirectoryLayout(manifest.keys());
   // These plumbing commands read the index and object database without checkout filters.
   const index = gitPathRows(await git(root, ["ls-files", "--stage", "-z"]));
@@ -209,6 +186,20 @@ async function sourceSnapshot(path: string, store?: string): Promise<{
   const files = new Map<string, Entry>();
   for (const [name, entry] of manifest) {
     const file = join(root, name);
+    if (entry.mode === "160000") {
+      // Submodule contents belong to another repository; the pinned commit is the entry.
+      files.set(name, { mode: entry.mode, size: 0, digest: entry.oid, blob: "", oid: entry.oid });
+      continue;
+    }
+    if (entry.mode === "120000") {
+      const link = await lstat(file).catch(() => undefined);
+      const target = link?.isSymbolicLink() ? await readlink(file, { encoding: "buffer" }) : undefined;
+      if (!target || target.length !== entry.size || gitBlobId(entry.oid, target) !== entry.oid ||
+          (await realpath(dirname(file))).normalize() !== dirname(file).normalize())
+        throw new Error("Repository checkout must have clean tracked files at the base revision");
+      files.set(name, { mode: entry.mode, size: entry.size, digest: createHash("sha256").update(target).digest("hex"), blob: "", target });
+      continue;
+    }
     const checkout = await lstat(file).catch(() => undefined);
     if (!checkout?.isFile() || checkout.size !== entry.size || Boolean(checkout.mode & 0o100) !== (entry.mode === "100755")
         || (await realpath(file)).normalize() !== file.normalize())
@@ -252,7 +243,7 @@ async function sourceSnapshot(path: string, store?: string): Promise<{
       if (temporary) await rm(temporary, { force: true });
     }
   }
-  return { source: { root, base }, files, baseTree, profile };
+  return { source: { root, base }, files, baseTree };
 }
 
 export async function resolveRepository(path: string): Promise<RepositorySource> {
@@ -294,7 +285,7 @@ function filesystemMode(mode: FileMode): number {
   return mode === "100755" ? 0o755 : 0o644;
 }
 
-async function publishFile(directory: string, file: string, entry: Entry): Promise<void> {
+async function publishFile(directory: string, file: string, entry: RegularEntry): Promise<void> {
   const target = join(directory, file);
   const temporary = join(dirname(target), ".chungus-" + randomUUID());
   await checkParents(directory, file, true);
@@ -319,16 +310,21 @@ function fastImportPath(path: string): string {
 
 async function* gitTree(name: string, files: ReadonlyMap<string, Entry>): AsyncIterable<Buffer> {
   yield Buffer.from("commit refs/heads/" + name + "\ncommitter Chungus <chungus@example.invalid> 0 +0000\ndata 0\n\ndeleteall\n");
-  for (const [path, { mode, size, blob }] of files) {
-    yield Buffer.from("M " + mode + " inline " + fastImportPath(path) + "\ndata " + size + "\n");
-    for await (const bytes of createReadStream(blob)) yield Buffer.from(bytes);
+  for (const [path, entry] of files) {
+    if (entry.mode === "160000") {
+      yield Buffer.from("M 160000 " + entry.oid + " " + fastImportPath(path) + "\n");
+      continue;
+    }
+    yield Buffer.from("M " + entry.mode + " inline " + fastImportPath(path) + "\ndata " + entry.size + "\n");
+    if (entry.target) yield entry.target;
+    else for await (const bytes of createReadStream(entry.blob)) yield Buffer.from(bytes);
     yield Buffer.from("\n");
   }
   yield Buffer.from("\n");
 }
 
 async function binary(entry: Entry | undefined): Promise<boolean> {
-  if (!entry) return false;
+  if (!entry || !regular(entry)) return false;
   const decoder = new TextDecoder("utf-8", { fatal: true });
   try {
     for await (const bytes of createReadStream(entry.blob)) {
@@ -350,7 +346,7 @@ function changedPaths(before: ReadonlyMap<string, Entry>, after: ReadonlyMap<str
 }
 
 async function freezePatch(
-  baseTree: string, before: ReadonlyMap<string, Entry>, after: ReadonlyMap<string, Entry>, profile?: ReviewedWorkspaceProfile,
+  baseTree: string, before: ReadonlyMap<string, Entry>, after: ReadonlyMap<string, Entry>,
 ): ReturnType<RepositoryWorkspace["patch"]> {
   const files = changedPaths(before, after);
   if (!files.length) return { text: "", digest: createHash("sha256").digest("hex"), files };
@@ -378,7 +374,7 @@ async function freezePatch(
     }
     const bytes = await git(privateGit, [
       "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", from, to,
-    ], EMPTY, undefined, profile ? limitsFor(profile).maxTreeBytes : undefined);
+    ]);
     const index = join(privateGit, "proof-index");
     await git(privateGit, ["read-tree", from], EMPTY, index);
     await git(privateGit, ["apply", "--cached", "--binary", "--whitespace=nowarn", "-"], bytes, index);
@@ -391,7 +387,7 @@ async function freezePatch(
   }
 }
 
-function tarHeader(path: string, size: number, mode: number, type = "0"): Buffer {
+function tarHeader(path: string, size: number, mode: number, type = "0", link: Buffer = EMPTY): Buffer {
   const block = Buffer.alloc(512);
   const octal = (value: number, digits: number) => value.toString(8).padStart(digits, "0") + "\0";
   block.write(path, 0, 100);
@@ -402,46 +398,61 @@ function tarHeader(path: string, size: number, mode: number, type = "0"): Buffer
   block.write(octal(0, 11), 136);
   block.fill(32, 148, 156);
   block.write(type, 156);
+  link.copy(block, 157, 0, 100);
   block.write("ustar\0", 257);
   block.write("00", 263);
   block.write(octal(block.reduce((sum, byte) => sum + byte, 0), 6) + " ", 148);
   return block;
 }
 
-function tarEntries(files: ReadonlyMap<string, Entry>) {
-  const entries: { path: string; name: string; entry: Entry; pax?: { name: string; bytes: Buffer } }[] = [];
+function paxRecord(key: string, value: string): string {
+  const data = ` ${key}=${value}\n`;
+  const bytes = Buffer.byteLength(data);
+  let size = bytes;
+  while (size !== bytes + String(size).length) size = bytes + String(size).length;
+  return String(size) + data;
+}
+
+/** Regular files, symlinks (as links) and submodules (as empty directories, like an uninitialized clone). */
+function tarEntries(files: ReadonlyMap<string, Entry>): RepositoryArchive {
+  const entries: { name: string; entry: Entry; type: string; mode: number; size: number; link: Buffer; pax?: { name: string; bytes: Buffer } }[] = [];
   let length = 1024;
   const padded = (n: number) => Math.ceil(n / 512) * 512;
   for (const [index, path] of [...files.keys()].sort().entries()) {
     const entry = files.get(path)!;
-    let name = path;
-    let pax: { name: string; bytes: Buffer } | undefined;
-    if (Buffer.byteLength(path) > 100) {
-      const data = " path=" + path + "\n";
-      const bytes = Buffer.byteLength(data);
-      let size = bytes;
-      while (size !== bytes + String(size).length) size = bytes + String(size).length;
+    const type = entry.mode === "120000" ? "2" : entry.mode === "160000" ? "5" : "0";
+    let name = type === "5" ? path + "/" : path;
+    let link = entry.target ?? EMPTY;
+    const records: string[] = [];
+    if (Buffer.byteLength(name) > 100) {
+      records.push(paxRecord("path", name));
       name = "pax-" + index;
-      pax = { name, bytes: Buffer.from(String(size) + data) };
-      length += 512 + padded(pax.bytes.length);
     }
-    length += 512 + padded(entry.size);
-    entries.push({ path, name, entry, pax });
+    if (link.length > 100) {
+      records.push(paxRecord("linkpath", link.toString("utf8")));
+      link = EMPTY;
+    }
+    const pax = records.length ? { name: "pax-" + index, bytes: Buffer.from(records.join("")) } : undefined;
+    if (pax) length += 512 + padded(pax.bytes.length);
+    const size = regular(entry) ? entry.size : 0;
+    length += 512 + padded(size);
+    entries.push({ name, entry, type, size, link, pax, mode: regular(entry) ? filesystemMode(entry.mode) : type === "2" ? 0o777 : 0o755 });
   }
   async function* chunks() {
-    for (const { name, entry, pax } of entries) {
+    for (const { name, entry, type, mode, size, link, pax } of entries) {
       if (pax) {
         yield tarHeader(pax.name, pax.bytes.length, 0o644, "x");
         yield pax.bytes;
         yield Buffer.alloc(padded(pax.bytes.length) - pax.bytes.length);
       }
-      yield tarHeader(name, entry.size, filesystemMode(entry.mode));
+      yield tarHeader(name, size, mode, type, link);
+      if (!regular(entry)) continue;
       for await (const bytes of createReadStream(entry.blob)) yield Buffer.from(bytes);
-      yield Buffer.alloc(padded(entry.size) - entry.size);
+      yield Buffer.alloc(padded(size) - size);
     }
     yield Buffer.alloc(1024);
   }
-  return { length, chunks };
+  return { byteLength: length, chunks };
 }
 
 export async function openRepository(
@@ -465,14 +476,14 @@ export async function openRepository(
     snapshot = await sourceSnapshot(source.root, store);
     if (source.base !== snapshot.source.base || source.root !== snapshot.source.root)
       throw new Error("Repository checkout changed after resolving its base revision");
-    for (const [name, entry] of snapshot.files) await publishFile(directory, name, entry);
+    // Links stay in the private manifest; only regular files are materialized on the host.
+    for (const [name, entry] of snapshot.files) if (regular(entry)) await publishFile(directory, name, entry);
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
     throw error;
   }
-  const { source: actual, files: original, baseTree, profile } = snapshot;
+  const { source: actual, files: original, baseTree } = snapshot;
   const files = new Map(original);
-  const limits = limitsFor(profile);
 
   let pending: Promise<void> = Promise.resolve();
   let checkpoint: ReadonlyMap<string, Entry> | undefined;
@@ -490,6 +501,8 @@ export async function openRepository(
       throw new Error("The repository path is protected");
     }
     if (!allowed.some((entry) => containsPath(entry, name))) throw new Error("The repository path is outside the write policy");
+    const existing = files.get(name);
+    if (existing && !regular(existing)) throw new Error("Base link and submodule entries are immutable");
     return name;
   }
 
@@ -516,8 +529,9 @@ export async function openRepository(
       await pending;
       const file = files.get(name);
       if (!file) throw new Error("Repository file does not exist");
+      if (file.mode === "160000") return "Pinned submodule commit: " + file.oid;
       try {
-        return utf8.decode(await readFile(file.blob));
+        return utf8.decode(file.target ?? await readFile(file.blob));
       } catch (error) {
         throw new Error("Repository file is not UTF-8 text", { cause: error });
       }
@@ -530,15 +544,14 @@ export async function openRepository(
     },
     async write(path, text) {
       const name = writePath(path);
-      if (LONE_SURROGATE.test(text) || Buffer.byteLength(text) > limits.maxFileBytes) throw new Error("Repository write exceeds the UTF-8 file limit");
+      if (LONE_SURROGATE.test(text)) throw new Error("Repository text must be valid Unicode");
       const bytes = Buffer.from(text);
       await mutate(async () => {
         const existing = files.get(name);
+        if (existing && !regular(existing)) throw new Error("Base link and submodule entries are immutable");
         const digest = createHash("sha256").update(bytes).digest("hex");
         const blob = join(store, digest);
-        const entry: Entry = { mode: existing?.mode ?? "100644", size: bytes.length, digest, blob };
-        const size = [...files.values()].reduce((total, file) => total + file.size, 0);
-        assertTreeSize(files.size + (existing ? 0 : 1), size + bytes.length - (existing?.size ?? 0), limits);
+        const entry: RegularEntry = { mode: existing?.mode ?? "100644", size: bytes.length, digest, blob };
         if (!existing) assertDirectoryLayout([...files.keys(), name]);
         await writeFile(blob, bytes, { mode: 0o600, flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
           if (error.code !== "EEXIST") throw error;
@@ -568,7 +581,7 @@ export async function openRepository(
         }
         for (const name of changed) {
           const entry = checkpoint.get(name);
-          if (!entry) continue;
+          if (!entry || !regular(entry)) continue;
           await publishFile(directory, name, entry);
           files.set(name, entry);
         }
@@ -576,19 +589,11 @@ export async function openRepository(
     },
     async patch() {
       await pending;
-      return freezePatch(baseTree, original, new Map(files), profile);
+      return freezePatch(baseTree, original, new Map(files));
     },
     async archive() {
       await pending;
-      const archive = tarEntries(new Map(files));
-      if (profile) {
-        const input: ReviewedRepositoryArchive = Object.freeze({ kind: "reviewed-repository-archive", profile, byteLength: archive.length, chunks: archive.chunks });
-        approvedArchives.add(input);
-        return input;
-      }
-      const chunks = [];
-      for await (const chunk of archive.chunks()) chunks.push(chunk);
-      return Buffer.concat(chunks);
+      return tarEntries(new Map(files));
     },
   };
 }

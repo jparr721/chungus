@@ -96,6 +96,10 @@ Start with [configs/research.json](configs/research.json), which uses the host's
 | `singleReview` | Default `true`: allow one same-role review if no repair was needed; `false` for the repair-only comparison |
 | `publicSamplePolicy` | `strict` requires successful exit and matching output; `reference` preserves pinned GVS5H semantics (default for `gvs5h-v2`) |
 | `maxCalls`, `maxRounds`, `maxTokens`, `maxCostUsd` | Shared dispatch and round limits; optional settled usage limits |
+| `timeoutMs`, `repo.roleTimeoutMs`, `repo.checks[].timeoutMs` | Optional wall-clock deadlines. Unset means none: a run, role or check continues until it finishes |
+| `repo.maxToolCallsPerRole`, `repo.maxToolCallsPerSlot` | Optional tool-call budgets. Unset means none; model calls are still bounded by `maxCalls` |
+
+Repository workspaces have no file-count, file-size or tree-size limits, and keep symlinks and submodules as read-only entries. The check sandbox isolates programs (no network, read-only image, unprivileged user, no capabilities) but sets no process, file, memory, storage or CPU limits.
 
 The `research` policies apply to task-driven modes, except rollback also applies to budgeted single-role controls. Tool-observation compaction and the explicit recall tool apply to repository agents; raw-code roles use handoff selection and automatic retrieval. The implementation logic lives in `src/pi/task-driven.ts`, `src/context.ts`, and `src/decision.ts`; configure those policies independently before changing code. For model-guided context selection, for example, set these fields within the research config (replace the provider and ID with an available Pi **classifier** model):
 

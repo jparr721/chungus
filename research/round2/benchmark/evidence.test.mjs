@@ -30,6 +30,13 @@ test("requires both meaningful savings and no quality loss, independent tasks an
   assert.equal(evaluate(plan, "context", report)[0].verdict, "inconclusive");
 });
 
+test("a study without a token ceiling is evaluated on its call and dollar ceilings", () => {
+  const { plan, report } = make();
+  delete plan.budgets.maxTokens;
+  report.attempts[0].usage.tokens.totalTokens = 1_000_000;
+  assert.equal(evaluate(plan, "context", report)[0].verdict, "positive");
+});
+
 test("does not turn small runs, missing budget receipts or estimates into confirmed evidence", () => {
   const smaller = make(3);
   assert.equal(evaluate(smaller.plan, "context", smaller.report)[0].verdict, "inconclusive");

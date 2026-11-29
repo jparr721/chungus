@@ -11,17 +11,15 @@ import { waitForRun } from "./run.ts";
 import { atomicWrite, sha256, sha256File } from "./storage/runs.ts";
 import { readBenchmarkEvents } from "./benchmark-telemetry.ts";
 import { accountInferenceEvents } from "./usage.ts";
-import { reviewedWorkspaceProfileByTask } from "./pi/workspace-profile.ts";
 
+// No wall-clock deadline: the model-call budget bounds the run, the same as native Pi's turn budget.
 export const diagnosticTask = Object.freeze({
   id: "ludo-technologies__pyscn-500",
   baseCommit: "da2236d79042a50fae7f8549791f871fe22af140",
   model: "openai/gpt-6-luna",
   thinking: "medium",
-  timeoutMs: 3_000_000,
 });
 const scopeSha256 = "e5896a29596d4ce412fa22a8aaf057a9ceeab64d29d448fd3c401277b8adaf8d";
-const storageBytes = reviewedWorkspaceProfileByTask(diagnosticTask.id, diagnosticTask.baseCommit)!.storageMb * 1024 * 1024;
 
 /** Chungus counts uncached input and both cache categories separately; Harbor
  * counts all of those as input. Reasoning is already part of output. */
@@ -58,10 +56,10 @@ async function main() {
   const logs = resolve(values.logs);
   await mkdir(logs, { recursive: true, mode: 0o700 });
   const config = parseConfig({ ...JSON.parse(await readFile(join(root, "configs/research.json"), "utf8")),
-    output: resolve(values.output), maxCalls: calls, timeoutMs: diagnosticTask.timeoutMs,
+    output: resolve(values.output), maxCalls: calls,
     // No hidden verifier or model-chosen commands are passed to Chungus.
     // The pilot uses official post-run grading only.
-    repo: { allowedPaths: ["internal", "cmd", "pkg"], protectedPaths: [".github"], checks: [], maxToolCallsPerSlot: 80 },
+    repo: { allowedPaths: ["internal", "cmd", "pkg"], protectedPaths: [".github"], checks: [] },
     models: { default: { provider: "openai", id: "gpt-6-luna", thinkingLevel: diagnosticTask.thinking } } });
   const controller = new AbortController();
   const cancel = () => controller.abort();
@@ -75,7 +73,7 @@ async function main() {
     if (!model || VERSION !== "1.7.0") throw new Error("Expected pinned Pi and Luna model");
     const pi = resolvePiSession(createPiSession(registry, model, "medium"), config.models?.default);
     const result = await waitForRun(startRepository("pi-task-driven", config, { repo: values.repo, task, pi,
-      expectedBaseCommit: diagnosticTask.baseCommit, harbor: { storageBytes, timeoutMs: diagnosticTask.timeoutMs } }), controller.signal);
+      expectedBaseCommit: diagnosticTask.baseCommit, harbor: true }), controller.signal);
     const events = await readBenchmarkEvents(result.directory);
     const usage = events ? diagnosticUsage(events.events) : null;
     const summary = record(result.summary, "diagnostic outcome");
@@ -86,7 +84,7 @@ async function main() {
     if (!["completed", "budget_exhausted"].includes(result.state)) throw new Error("Chungus did not settle a diagnostic attempt");
     if (candidateSha256 !== null) {
       const patch = join(result.directory, "attempts", "initial", "candidate", "change.patch");
-      if (await sha256File(patch, storageBytes) !== candidateSha256) throw new Error("Frozen candidate identity changed");
+      if (await sha256File(patch) !== candidateSha256) throw new Error("Frozen candidate identity changed");
       await copyFile(patch, join(logs, "chungus-candidate.patch"));
     }
   } finally {

@@ -42,24 +42,32 @@ interface TaskDrivenPorts {
   candidateText?(): string;
 }
 
+/** Model text fields keep a bounded handoff size by truncation; length alone never ends a run. */
 function text(value: unknown, label: string, limit: number, allowEmpty = false): string {
-  if (typeof value !== "string" || value.length > limit || (!allowEmpty && !value.trim())) {
-    throw new ModelProtocolError(`${label} must be ${allowEmpty ? "a" : "a nonempty"} string of at most ${limit} characters`);
+  if (typeof value !== "string" || (!allowEmpty && !value.trim())) {
+    throw new ModelProtocolError(`${label} must be ${allowEmpty ? "a" : "a nonempty"} string`);
   }
-  return value.trim();
+  const trimmed = value.trim();
+  return trimmed.length > limit ? trimmed.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "") : trimmed;
+}
+
+/** IDs must match exactly across dependencies, so they are never truncated. */
+function identifier(value: unknown, label: string): string {
+  const id = text(value, label, Number.MAX_SAFE_INTEGER);
+  if (/[/\\\x00-\x1f\x7f]/.test(id)) throw new ModelProtocolError(`Invalid ${label}`);
+  return id;
 }
 
 export function parseTaskPlan(reply: Record<string, unknown>): TaskState {
   const plan = text(reply.plan, "plan", 4000);
-  if (!Array.isArray(reply.tasks) || reply.tasks.length < 1 || reply.tasks.length > 12) {
-    throw new ModelProtocolError("Planner requires one to twelve tasks");
+  if (!Array.isArray(reply.tasks) || reply.tasks.length < 1) {
+    throw new ModelProtocolError("Planner requires at least one task");
   }
   const tasks: WorkItem[] = reply.tasks.map((value: unknown) => {
     const row = modelReplyRecord(value, "task");
-    const id = text(row.id, "task.id", 40);
-    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new ModelProtocolError("Invalid task ID");
-    if (!Array.isArray(row.dependsOn) || row.dependsOn.length > 11) throw new ModelProtocolError("Invalid task dependencies");
-    const dependsOn = row.dependsOn.map((dependency: unknown) => text(dependency, "dependency", 40));
+    const id = identifier(row.id, "task ID");
+    if (!Array.isArray(row.dependsOn)) throw new ModelProtocolError("Invalid task dependencies");
+    const dependsOn = row.dependsOn.map((dependency: unknown) => identifier(dependency, "dependency"));
     if (new Set(dependsOn).size !== dependsOn.length) throw new ModelProtocolError("Duplicate task dependency");
     return { id, description: text(row.description, "task.description", 500), dependsOn, status: "pending", attempts: 0 };
   });
@@ -91,7 +99,6 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     return configured ? `\nAdditional role guidance: ${configured}` : "";
   }
   const plannerPrompt = `${task}\nReturn {"plan":"strategy","tasks":[{"id":"stable-id","description":"one concrete task","dependsOn":[]}]}. Use one to twelve tasks with explicit dependency IDs. Read only.${guidance("planner")}`;
-  if (research?.context && plannerPrompt.length > research.context.maxChars) throw new Error("Protected planner prompt exceeds context character budget");
   let state = parseTaskPlan(await ports.call("planner", plannerPrompt, false));
   let candidate = initial;
   let publicValid: { digest: string; state: TaskState } | undefined;

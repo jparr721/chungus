@@ -27,14 +27,13 @@ export async function resolveHarborRepository(repo: string, expectedBase: string
 }
 
 export async function openHarborWorkspace(source: RepositorySource, destination: string,
-  policy: Pick<RepoPolicy, "allowedPaths" | "protectedPaths">, resources: { storageBytes: number; timeoutMs: number }): Promise<RepositoryWorkspace> {
+  policy: Pick<RepoPolicy, "allowedPaths" | "protectedPaths">): Promise<RepositoryWorkspace> {
   const directory = resolve(destination);
   const distance = relative(source.root, directory);
   if (!distance || (!distance.startsWith("../") && distance !== "..")) throw new Error("Harbor artifacts must be outside the checkout");
   await resolveHarborRepository(source.root, source.base);
   await mkdir(directory, { recursive: false, mode: 0o700 });
-  const run = (args: readonly string[], input: Buffer = empty, index?: string) =>
-    git(source.root, args, input, index, resources.storageBytes, resources.timeoutMs);
+  const run = (args: readonly string[], input: Buffer = empty, index?: string) => git(source.root, args, input, index);
   const original = new Map<string, Entry>();
   for (const row of gitPathRows(await run(["ls-tree", "-rz", "--full-tree", source.base]))) {
     const split = row.indexOf("\t");

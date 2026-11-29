@@ -9,16 +9,18 @@ type ThinkingLevel = typeof thinkingLevels[number];
 export interface CheckSpec {
   readonly id: string;
   readonly argv: readonly string[];
-  readonly timeoutMs: number;
+  /** Optional; a check runs until it finishes unless a deadline is configured. */
+  readonly timeoutMs?: number;
 }
 
 export interface RepoPolicy {
   readonly allowedPaths: readonly string[];
   readonly protectedPaths: readonly string[];
   readonly checks: readonly CheckSpec[];
-  readonly maxToolCallsPerRole: number;
+  /** Optional tool-call budgets. Without them only the model-call budget bounds a run. */
+  readonly maxToolCallsPerRole?: number;
   readonly maxToolCallsPerSlot?: number;
-  readonly roleTimeoutMs: number;
+  readonly roleTimeoutMs?: number;
   readonly instructions: readonly string[];
 }
 
@@ -69,7 +71,8 @@ export interface Config {
   readonly repo: RepoPolicy | undefined;
   readonly maxRounds: number;
   readonly maxCalls: number;
-  readonly timeoutMs: number;
+  /** Optional wall-clock deadline for a whole run. */
+  readonly timeoutMs?: number;
   readonly output: string;
   readonly models?: ModelPolicy;
   readonly research?: ResearchPolicy;
@@ -103,6 +106,15 @@ function integer(value: unknown, label: string, min: number, max: number): numbe
     throw new Error(`${label} must be an integer from ${min} through ${max}`);
   }
   return value;
+}
+
+// Node timers fire almost immediately for longer delays, so this is the only deadline ceiling.
+const MAX_TIMER_MS = 2_147_483_647;
+function optionalDeadline(value: unknown, label: string): number | undefined {
+  return value === undefined ? undefined : integer(value, label, 1, MAX_TIMER_MS);
+}
+function optionalCount(value: unknown, label: string): number | undefined {
+  return value === undefined ? undefined : integer(value, label, 1, Number.MAX_SAFE_INTEGER);
 }
 
 function strings(value: unknown, label: string): string[] {
@@ -171,7 +183,7 @@ function parseResearch(input: unknown): ResearchPolicy {
     "observationChars", "recentObservations", "retrieve", "retrievalLimit", "minScore"]);
   const context: ContextPolicy | undefined = c === undefined ? undefined : {
     selection: choice(c.selection ?? "full", "context.selection", ["full", "heuristic", "decision"]),
-    maxChars: integer(c.maxChars ?? 32000, "context.maxChars", 1, 1_000_000),
+    maxChars: integer(c.maxChars ?? 32000, "context.maxChars", 1, Number.MAX_SAFE_INTEGER),
     compaction: choice(c.compaction ?? "off", "context.compaction", ["off", "mask", "decision"]),
     observationChars: integer(c.observationChars ?? 1000, "context.observationChars", 160, 100_000),
     recentObservations: integer(c.recentObservations ?? 2, "context.recentObservations", 0, 100),
@@ -208,7 +220,7 @@ function parseSandbox(input: unknown): NonNullable<Config["sandbox"]> {
     ...(row.runtime === undefined ? {} : { runtime: requiredText(row.runtime, "sandbox.runtime") }) };
 }
 
-function parseRepository(input: unknown, runTimeoutMs: number): RepoPolicy {
+function parseRepository(input: unknown): RepoPolicy {
   const row = keys(input, "repo", ["allowedPaths", "protectedPaths", "checks", "maxToolCallsPerRole", "maxToolCallsPerSlot",
     "roleTimeoutMs", "instructions"]);
   const inputs = row.checks ?? [];
@@ -217,31 +229,33 @@ function parseRepository(input: unknown, runTimeoutMs: number): RepoPolicy {
     const check = keys(value, "check", ["id", "argv", "timeoutMs"]);
     const argv = strings(check.argv, "check.argv");
     if (!argv.length || argv.some((part) => part.includes("\0"))) throw new Error("check.argv must contain a command and usable arguments");
-    return { id: requiredText(check.id, "check.id"), argv,
-      timeoutMs: integer(check.timeoutMs ?? 30_000, "check.timeoutMs", 1, 600_000) };
+    const timeoutMs = optionalDeadline(check.timeoutMs, "check.timeoutMs");
+    return { id: requiredText(check.id, "check.id"), argv, ...(timeoutMs === undefined ? {} : { timeoutMs }) };
   });
   if (new Set(checks.map(({ id }) => id)).size !== checks.length) throw new Error("Repository check IDs must be unique");
+  const maxToolCallsPerRole = optionalCount(row.maxToolCallsPerRole, "repo.maxToolCallsPerRole");
+  const maxToolCallsPerSlot = optionalCount(row.maxToolCallsPerSlot, "repo.maxToolCallsPerSlot");
+  const roleTimeoutMs = optionalDeadline(row.roleTimeoutMs, "repo.roleTimeoutMs");
   return {
     allowedPaths: repositoryPaths(row.allowedPaths, "repo.allowedPaths"),
     protectedPaths: repositoryPaths(row.protectedPaths ?? [], "repo.protectedPaths"),
     instructions: repositoryPaths(row.instructions ?? [], "repo.instructions"),
-    checks, maxToolCallsPerRole: integer(row.maxToolCallsPerRole ?? 20, "repo.maxToolCallsPerRole", 1, 100),
-    ...(row.maxToolCallsPerSlot === undefined ? {} : {
-      maxToolCallsPerSlot: integer(row.maxToolCallsPerSlot, "repo.maxToolCallsPerSlot", 1, 1000),
-    }),
-    roleTimeoutMs: integer(row.roleTimeoutMs ?? runTimeoutMs, "repo.roleTimeoutMs", 1, 3_600_000),
+    checks,
+    ...(maxToolCallsPerRole === undefined ? {} : { maxToolCallsPerRole }),
+    ...(maxToolCallsPerSlot === undefined ? {} : { maxToolCallsPerSlot }),
+    ...(roleTimeoutMs === undefined ? {} : { roleTimeoutMs }),
   };
 }
 
 export function parseConfig(input: unknown): Config {
   const row = keys(input, "config", ["sandbox", "repo", "maxRounds", "maxCalls", "timeoutMs", "output", "models", "research", "maxCostUsd", "maxTokens", "singleReview", "bestOfN", "publicSamplePolicy"]);
-  const timeoutMs = integer(row.timeoutMs ?? 600_000, "timeoutMs", 1, 3_600_000);
+  const timeoutMs = optionalDeadline(row.timeoutMs, "timeoutMs");
   return {
     sandbox: row.sandbox === undefined ? undefined : parseSandbox(row.sandbox),
-    repo: row.repo === undefined ? undefined : parseRepository(row.repo, timeoutMs),
+    repo: row.repo === undefined ? undefined : parseRepository(row.repo),
     maxRounds: integer(row.maxRounds ?? 10, "maxRounds", 1, 100),
     maxCalls: integer(row.maxCalls ?? 34, "maxCalls", 1, 1000),
-    timeoutMs,
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
     output: requiredText(row.output ?? "runs", "output"),
     ...(row.models === undefined ? {} : { models: parseModels(row.models) }),
     ...(row.research === undefined ? {} : { research: parseResearch(row.research) }),

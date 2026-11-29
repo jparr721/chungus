@@ -53,7 +53,8 @@ export function buildStudies(base, kind, settings = {}) {
   if (kind !== "swe" && kind !== "lcb") throw new Error("Expected a reviewed LCB or SWE preparation");
   if (!Number.isFinite(base.maxCostUsd) || base.maxCostUsd <= 0) throw new Error("Set a positive explicit maxCostUsd");
   integer(base.maxCalls, "maxCalls", 1, 1000);
-  integer(base.maxTokens, "maxTokens", 1, 1_000_000_000);
+  // A token ceiling is optional: cached input re-sent by multi-call arms would otherwise bind first.
+  if (base.maxTokens !== undefined) integer(base.maxTokens, "maxTokens", 1, 1_000_000_000);
   if (!/@sha256:[a-f0-9]{64}$/.test(base.sandbox?.image ?? "")) throw new Error("Use a preloaded sandbox image pinned by digest");
   if (Object.keys(base.models?.roles ?? {}).length) throw new Error("Base must not override role models");
   if (kind === "swe" && (!base.repo?.allowedPaths?.length || !base.repo?.checks?.length))

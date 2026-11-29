@@ -26,6 +26,10 @@ ROOT = Path(__file__).resolve().parents[3]
 SCOPE = ROOT / "research/round2/benchmark/swe-rebench-control-cohort.json"
 VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 TRIAL_NAMES = ("nop", "oracle", "pi", "chungus")
+# The task declares a 3000 s agent deadline. Neither model arm is cut off by wall-clock
+# time; the shared model-turn budget bounds both. Harbor needs a finite value here
+# (an infinite one could serialize as null and fall back to the task deadline).
+NO_AGENT_DEADLINE_SEC = 30 * 24 * 3600
 
 
 def implementation_identity(root):
@@ -88,7 +92,7 @@ def prepare_release(release, output, version, calls):
         "baseCommit": BASE, "taskChecksum": checksum, "taskTreeSha256": tree_digest(package),
         "verifierSha256": reviewed["verifierSha256"], "version": version, "implementationSha256": implementation,
         "piVersion": PI_VERSION, "model": MODEL, "thinking": "medium", "budgetCalls": calls,
-        "timeoutSec": 3000, "phase": "diagnostic", "conditions": ["pi", "chungus"]}
+        "timeoutSec": None, "phase": "diagnostic", "conditions": ["pi", "chungus"]}
     (output / "pair-plan.json").write_text(json.dumps(plan, indent=2) + "\n")
     return plan
 
@@ -131,9 +135,9 @@ def trial_config(output, plan, name):
     if name in ("nop", "oracle"):
         agent = AgentConfig(name=name)
     elif name == "pi":
-        agent = AgentConfig(name="pi", model_name=MODEL, kwargs=options)
+        agent = AgentConfig(name="pi", model_name=MODEL, kwargs=options, override_timeout_sec=NO_AGENT_DEADLINE_SEC)
     else:
-        agent = AgentConfig(import_path="harbor_agent:ChungusPi", model_name=MODEL,
+        agent = AgentConfig(import_path="harbor_agent:ChungusPi", model_name=MODEL, override_timeout_sec=NO_AGENT_DEADLINE_SEC,
             kwargs={**options, "package_root": str(ROOT), "version_label": plan["version"], "calls": plan["budgetCalls"]})
     return TrialConfig(task=TaskConfig(path=output / "task"), trial_name=name, trials_dir=output / "trials",
         agent=agent, environment=EnvironmentConfig(type="docker", delete=True, force_build=False))
@@ -210,7 +214,7 @@ def main():
     parser.add_argument("--version")
     parser.add_argument("--calls", type=int)
     parser.add_argument("--confirm-live", action="store_true",
-        help="Explicitly approve native model calls; call/time ceilings are not hard dollar caps")
+        help="Explicitly approve native model calls; the model-turn ceiling is not a hard dollar cap")
     args = parser.parse_args()
     output = args.output.resolve()
     if args.phase == "prepare":
