@@ -1,0 +1,193 @@
+import { mkdir, readFile, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { clampThinkingLevel } from "@earendil-works/pi-ai";
+import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { cacheRepository, readDevsetSources, systemControlCache } from "../research/system-control/fetch.ts";
+import type { DevelopmentSource } from "../research/system-control/fetch.ts";
+import { costReport } from "../research/system-control/sizes.ts";
+import { parseConfig } from "../src/config.ts";
+import { createDecisionRanker } from "../src/decision.ts";
+import { createPiSession } from "../src/pi/session.ts";
+import { git } from "../src/pi/workspace.ts";
+import { startRun } from "../src/run.ts";
+import type { RunContext } from "../src/run.ts";
+import { assertOutside, atomicWrite, defaultRepositoryOutput, sha256 } from "../src/storage/runs.ts";
+import { buildMap } from "../src/system-control/build.ts";
+import { evaluateBuilder } from "../src/system-control/evaluate.ts";
+import type { DevelopmentTask } from "../src/system-control/evaluate.ts";
+import { buildFloor } from "../src/system-control/floor.ts";
+import { parseMap, serializeMap } from "../src/system-control/map.ts";
+import { builderKey, mapPath, modelParts } from "../src/system-control/paths.ts";
+import { fileCategories, trackedFiles } from "../src/system-control/tree.ts";
+import type { FileCategory } from "../src/system-control/tree.ts";
+
+export interface SystemControlDirectories { maps: string; research: string; runs: string }
+const defaults: SystemControlDirectories = { maps: join(homedir(), ".cache", "chungus", "maps"),
+  research: systemControlCache, runs: defaultRepositoryOutput() };
+const selector = (source: DevelopmentSource) => `${source.repository}@${source.baseCommit}`;
+
+function chosenCategories(value?: string): FileCategory[] | undefined {
+  if (value === undefined) return undefined;
+  const categories = [...new Set(value.split(","))];
+  if (!categories.every(category => fileCategories.includes(category as FileCategory)))
+    throw new Error("Use --categories with source,test,docs,generated");
+  return categories as FileCategory[];
+}
+
+function selectSources<T extends DevelopmentSource>(tasks: readonly T[], selections?: readonly string[]): T[] {
+  if (!selections?.length) return [...tasks];
+  const selected = new Set(selections);
+  const matched = tasks.filter(task => selected.has(selector(task)));
+  if (new Set(matched.map(selector)).size !== selected.size) throw new Error("Some --snapshot values are not in the development set");
+  return matched;
+}
+
+async function repoName(repo: string): Promise<string> {
+  const origin = await git(repo, ["config", "--get", "remote.origin.url"]).then(value => value.toString().trim(), () => "");
+  const github = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(origin);
+  if (github?.[1]) return modelParts(github[1]).join("/");
+  return "local/" + basename(repo).replace(/[^A-Za-z0-9_.-]/g, "_") + "-" + sha256(repo).slice(0, 12);
+}
+
+interface SnapshotEstimate extends DevelopmentSource {
+  readonly categories: Partial<Record<FileCategory, { inputTokens: number; outputTokens: number }>>;
+}
+
+function estimate(rows: readonly SnapshotEstimate[], categories: readonly FileCategory[], price: { input: number; output: number }) {
+  let input = 0, output = 0;
+  for (const row of rows) for (const category of categories) {
+    const size = row.categories[category];
+    if (!size || !Number.isSafeInteger(size.inputTokens) || size.inputTokens < 0 ||
+        !Number.isSafeInteger(size.outputTokens) || size.outputTokens < 0) throw new Error("Incomplete development size estimate");
+    input += size.inputTokens;
+    output += size.outputTokens;
+  }
+  return (input * price.input + output * price.output) / 1e6;
+}
+
+async function startBuild(args: string[], ctx: ExtensionCommandContext, directories: SystemControlDirectories, devset: boolean) {
+  const { values } = parseArgs({ args, strict: true, options: {
+    repo: { type: "string" }, commit: { type: "string" }, model: { type: "string" }, categories: { type: "string" },
+    snapshot: { type: "string", multiple: true },
+  } });
+  const builder = values.model;
+  if (!builder) throw new Error("Specify --model provider/model or --model none");
+  const builderParts = builder === "none" ? undefined : modelParts(builder);
+  const model = builderParts && ctx.modelRegistry.find(...builderParts);
+  if (builderParts && !model) throw new Error(`Builder ${builder} is not in Pi's model catalog`);
+  const categories = chosenCategories(values.categories);
+  let jobs: (DevelopmentSource & { repo: string })[];
+  let taskCount = 1;
+  let projectedUsd: number | undefined;
+  if (devset) {
+    if (values.repo || values.commit) throw new Error("Use --snapshot repository@commit to scope a development build");
+    const { tasks, devsetSha256 } = await readDevsetSources(join(directories.research, "devset.json"));
+    const selected = selectSources(tasks, values.snapshot);
+    taskCount = selected.length;
+    jobs = [...new Map(selected.map(task => [selector(task), task])).values()]
+      .map(task => ({ ...task, repo: cacheRepository(join(directories.research, "repos"), task.repository) }));
+    if (model) {
+      const measured: { devsetSha256?: string; snapshots?: SnapshotEstimate[] } = JSON.parse(await readFile(join(directories.research, "sizes.json"), "utf8"));
+      if (measured.devsetSha256 !== devsetSha256 || !Array.isArray(measured.snapshots))
+        throw new Error("The development size report does not match the current manifest");
+      const rows = new Map(measured.snapshots.map(row => [selector(row), row]));
+      projectedUsd = estimate(jobs.map(task => {
+        const row = rows.get(selector(task));
+        if (!row) throw new Error(`Missing size estimate for ${selector(task)}`);
+        return row;
+      }), categories ?? fileCategories, model.cost);
+    }
+  } else {
+    if (!values.repo || !values.commit || values.snapshot) throw new Error("Use --repo DIR --commit SHA with map build");
+    const repo = await realpath(resolve(ctx.cwd, values.repo));
+    const source = { repository: await repoName(repo), baseCommit: values.commit };
+    jobs = [{ ...source, repo }];
+    if (model) {
+      const files = await trackedFiles(repo, source.baseCommit);
+      const report = await costReport([{ ...source, files }], { [builder]: model.cost });
+      projectedUsd = estimate(report.snapshots, categories ?? fileCategories, model.cost);
+    }
+  }
+  if (!jobs.length) throw new Error("No repository snapshots selected");
+  // Resolve prerequisites before asking for provider spending.
+  const prepared = await Promise.all(jobs.map(async job => {
+    const path = mapPath(directories.maps, job.repository, job.baseCommit, builder);
+    await assertOutside(path, await realpath(job.repo), "System Control map output must be outside the checkout");
+    if ((await git(job.repo, ["cat-file", "-t", job.baseCommit])).toString().trim() !== "commit")
+      throw new Error(`Missing Git base for ${selector(job)}`);
+    return { ...job, path };
+  }));
+  const repositories = new Set(jobs.map(job => job.repository)).size;
+  if (model && !await ctx.ui.confirm("Build System Control maps with paid inference?",
+    `${builder} · ${taskCount} tasks · ${jobs.length} snapshots across ${repositories} repositories.\n` +
+    `Estimated build cost before cache reuse: $${projectedUsd!.toFixed(2)}. Scope: ${(categories ?? fileCategories).join(", ")}.`)) return;
+  const host = model && createPiSession(ctx.modelRegistry, model, clampThinkingLevel(model, ctx.thinkingLevel ?? "off"));
+  return startRun("pi-standard", parseConfig({ output: directories.runs }), { work: "system-control:build", builder }, async run => {
+    const maps = [];
+    for (const job of prepared) {
+      await run.phase("system-control:build");
+      const options = { repo: job.repo, repository: job.repository, commit: job.baseCommit, categories,
+        cache: join(directories.research, "builder-cache") };
+      const map = host ? await buildMap(host, run, options) : await buildFloor(options, run.signal);
+      await mkdir(dirname(job.path), { recursive: true, mode: 0o700 });
+      await atomicWrite(job.path, serializeMap(map.header, map.entries));
+      maps.push(job.path);
+    }
+    return { maps, mapPath: maps.length === 1 ? maps[0] : directories.maps };
+  });
+}
+
+async function developmentTasks(path: string): Promise<DevelopmentTask[]> {
+  const value: { tasks?: DevelopmentTask[] } = JSON.parse(await readFile(path, "utf8"));
+  if (!Array.isArray(value.tasks)) throw new Error("Invalid development manifest");
+  for (const row of value.tasks) {
+    if (!row || typeof row.id !== "string" || typeof row.statement !== "string" || !Array.isArray(row.goldFiles) ||
+        !row.goldFiles.every(path => typeof path === "string")) throw new Error("Invalid development task");
+  }
+  return value.tasks;
+}
+
+async function startEvaluation(args: string[], ctx: ExtensionCommandContext, directories: SystemControlDirectories) {
+  const { values } = parseArgs({ args, strict: true, options: { builder: { type: "string" }, variant: { type: "string" },
+    jev: { type: "string" }, snapshot: { type: "string", multiple: true } } });
+  const builder = values.builder;
+  const variant = values.variant ?? "plain";
+  if (!builder || (variant !== "plain" && variant !== "criticality")) throw new Error("Use --builder provider/model|none and --variant plain|criticality");
+  const tasks = selectSources(await developmentTasks(join(directories.research, "devset.json")), values.snapshot);
+  if (!tasks.length) throw new Error("No development tasks selected");
+  const id = values.jev ?? "jev-latest";
+  if (!ctx.model || !ctx.modelRegistry.findOfType("classifier", "typesafe", id))
+    throw new Error("Select a Pi model and configure the requested TypeSafe classifier");
+  const host = createPiSession(ctx.modelRegistry, ctx.model, ctx.thinkingLevel ?? "off");
+  async function load({ repository, baseCommit }: DevelopmentSource) {
+    const path = mapPath(directories.maps, repository, baseCommit, builder!);
+    const map = parseMap(await readFile(path, "utf8"));
+    if (map.header.repository !== repository || map.header.commit !== baseCommit || map.header.builder !== builder)
+      throw new Error(`Map does not match ${repository}@${baseCommit} and ${builder}`);
+    return map;
+  }
+  for (const task of new Map(tasks.map(task => [selector(task), task])).values()) await load(task);
+  if (!await ctx.ui.confirm("Run System Control localization with Jev?",
+    `Compare ${builder} using the ${variant} variant on ${tasks.length} development tasks. This calls TypeSafe/${id}.`)) return;
+  return startRun("pi-standard", parseConfig({ output: directories.runs }), { work: "system-control:evaluate", builder, variant }, async (run: RunContext) => {
+    const rank = createDecisionRanker(host, run, { mode: "native-classifier", model: { provider: "typesafe", id }, threshold: 0.6 })!;
+    const result = await evaluateBuilder(rank, tasks, load, { variant }, run.signal);
+    const reportPath = join(directories.research, "eval", builderKey(builder), variant + ".json");
+    await mkdir(dirname(reportPath), { recursive: true, mode: 0o700 });
+    await atomicWrite(reportPath, JSON.stringify({ builder, variant, jev: id, ...result }, null, 2) + "\n");
+    return { reportPath, ...result.summary };
+  });
+}
+
+export async function startMapCommand(args: string[], ctx: ExtensionCommandContext, directories = defaults) {
+  if (!ctx.hasUI) throw new Error("Start System Control from interactive Pi");
+  const [command, ...rest] = args;
+  switch (command) {
+    case "build": return startBuild(rest, ctx, directories, false);
+    case "build-devset": return startBuild(rest, ctx, directories, true);
+    case "evaluate": return startEvaluation(rest, ctx, directories);
+    default: throw new Error("Use /chungus map build, build-devset, or evaluate");
+  }
+}

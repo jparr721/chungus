@@ -14,6 +14,7 @@ import type { BenchmarkProgress } from "../src/benchmark.ts";
 import { readActiveBenchmarkUsage } from "../src/benchmark-telemetry.ts";
 import type { LiveRunUsage } from "../src/benchmark-telemetry.ts";
 import { clearBenchmarkView, renderBenchmarkFinal, renderBenchmarkView, showBenchmarkView } from "./benchmark-view.ts";
+import { startMapCommand } from "./system-control.ts";
 import { reviewSweRebenchDirectory } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 function wordsOf(input: string): string[] {
@@ -65,7 +66,9 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       const message = checkpoint ? `Chungus exhausted its budget. Frozen candidate at ${
         join(result.directory, "attempts", "initial", "candidate", candidateFilename(result.mode))}`
         : `Chungus ${result.state}. Artifacts at ${result.directory}`;
-      ctx.ui.notify(message, result.state === "completed" ? "info" : "warning");
+      const artifact = summary.mapPath ?? summary.reportPath;
+      ctx.ui.notify(result.state === "completed" && typeof artifact === "string" ? `System Control finished. Artifact: ${artifact}` : message,
+        result.state === "completed" ? "info" : "warning");
     }, (error: unknown) => {
       if (!shutdown) ctx.ui.notify(error instanceof Error ? error.message : "Chungus failed", "error");
     }).finally(() => {
@@ -380,6 +383,18 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       const text = raw.trim();
       if (/^benchmark(?:\s|$)/.test(text)) return startBenchmark(text.slice("benchmark".length), ctx);
       if (active || activeBenchmark || activeControls || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
+      if (/^map(?:\s|$)/.test(text)) {
+        await launching(ctx, "System Control failed to start", async () => {
+          const handle = await startMapCommand(wordsOf(text.slice("map".length)), ctx);
+          if (!handle) return;
+          if (shutdown) handle.cancel();
+          else {
+            recentBenchmark = undefined; recentControls = undefined; recentDiagnostic = undefined;
+            attach(handle, ctx);
+          }
+        });
+        return;
+      }
       if (!raw.trim()) {
         ctx.ui.notify("For the full SWE-rebench benchmark, run /chungus benchmark swe-rebench full.\n" +
           "To continue a cancelled benchmark, run /chungus benchmark swe-rebench resume [DIR].\n" +
