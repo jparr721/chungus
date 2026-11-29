@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -16,6 +17,13 @@ MODEL = "openai/gpt-6-luna"
 PI_VERSION = "1.7.0"
 BUN_VERSION = "1.3.14"
 REMOTE = "/tmp/chungus-diagnostic"
+
+
+def map_digest(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Expected a regular System Control map")
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def pinned_lock(root):
@@ -49,7 +57,8 @@ class ChungusPi(Pi):
     capabilities = AgentCapabilities(reasoning_effort=True, base_url=True)
 
     def __init__(self, *args, package_root, version_label, calls, task_id=TASK_ID, base_commit=BASE,
-                 mode="pi-task-driven", condition=None, config_file=None, decision_key_env=None, **kwargs):
+                 mode="pi-task-driven", condition=None, config_file=None, decision_key_env=None,
+                 map_file=None, map_sha256=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.package_root = Path(package_root).resolve()
         self.version_label = version_label
@@ -59,6 +68,11 @@ class ChungusPi(Pi):
         self.mode = mode
         self.condition = condition or mode
         self.config_text = None if config_file is None else Path(config_file).read_text()
+        self.map_file = None if map_file is None else Path(map_file)
+        self.map_sha256 = map_sha256
+        if (self.map_file is None) != (map_sha256 is None) or (
+                map_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", map_sha256)):
+            raise ValueError("Expected a frozen System Control map and its SHA-256")
         # Only this one extra credential (the decision model's) is forwarded into the trial.
         self.decision_key_env = decision_key_env
         if not mode.startswith("pi-") or (decision_key_env is not None and not decision_key_env.endswith("_API_KEY")):
@@ -94,6 +108,11 @@ class ChungusPi(Pi):
                 shutil.copyfile(self.package_root / relative, target)
             shutil.copyfile(pinned_lock(self.package_root), stage / "bun.lock")
             shutil.copytree(self.package_root / "dist/src", stage / "dist/src")
+            if self.map_file is not None:
+                frozen = stage / "map.jsonl"
+                shutil.copyfile(self.map_file, frozen, follow_symlinks=False)
+                if map_digest(frozen) != self.map_sha256:
+                    raise ValueError(f"Frozen System Control map changed for {self.task['id']}")
             await environment.upload_dir(stage, REMOTE)
         if environment.default_user is not None:
             await self.exec_as_root(environment, command=f"chown -R {shlex.quote(str(environment.default_user))} {shlex.quote(REMOTE)}")
@@ -120,6 +139,7 @@ class ChungusPi(Pi):
                 "--output", f"{REMOTE}/runs", "--logs", log_dir, "--version", self.version_label,
                 "--task-id", self.task["id"], "--base", self.base_commit, "--mode", self.mode, "--condition", self.condition,
                 *([] if self.config_text is None else ["--config", f"{REMOTE}/condition.json"]),
+                *([] if self.map_file is None else ["--map", f"{REMOTE}/map.jsonl", "--map-sha256", self.map_sha256]),
                 *([] if self.calls is None else ["--calls", str(self.calls)]), "--live"]
         # Harbor resolves the main provider credential through its agent auth flow; the decision
         # model's key comes from the runner's environment. No credential is written to a file.
@@ -148,6 +168,8 @@ class ChungusPi(Pi):
                 receipt.get("thinking"), receipt.get("budgetCalls"), receipt.get("version")) != (
                 self.task["id"], self.base_commit, self.condition, self.mode, MODEL, "medium", self.calls, self.version_label):
             raise ValueError("Chungus usage receipt identity changed")
+        if receipt.get("mapSha256") != self.map_sha256:
+            raise ValueError("Chungus usage receipt System Control map identity changed")
         context.metadata = {**(context.metadata or {}), "chungus": receipt}
         usage = receipt.get("usage")
         if not isinstance(usage, dict):

@@ -10,6 +10,7 @@ import { VERSION } from "@earendil-works/pi-coding-agent";
 import { launch } from "../src/application.ts";
 import { runBenchmark } from "../src/benchmark.ts";
 import type { BenchmarkProgress } from "../src/benchmark.ts";
+import type { ModelSpec } from "../src/config.ts";
 import { atomicWrite, sha256 } from "../src/storage/runs.ts";
 import type { PiSession } from "../src/pi/session.ts";
 import { waitForRun } from "../src/run.ts";
@@ -367,6 +368,26 @@ export function startNativeHarborDiagnostic(options: {
 /** The full benchmark's chosen defaults; `--attempts` and `--parallel` override them. */
 export const HARBOR_BENCHMARK = Object.freeze({ attempts: 3, parallel: 12 });
 
+export interface HarborSystemControlOptions {
+  readonly builder: string;
+  readonly variant?: "plain" | "criticality";
+  readonly maintain?: ModelSpec;
+  readonly mapsDirectory?: string;
+}
+
+function harborMapArgs(control: HarborSystemControlOptions | undefined): string[] {
+  if (!control) return [];
+  const { builder, variant, maintain, mapsDirectory } = control;
+  if (!/^(?:none|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/.test(builder) ||
+      (variant !== undefined && variant !== "plain" && variant !== "criticality") ||
+      (maintain !== undefined && (maintain.provider !== "openai" || !/^[A-Za-z0-9_.-]+$/.test(maintain.id))))
+    throw new Error("Invalid Harbor System Control builder, variant or OpenAI maintainer");
+  return ["--map-builder", builder, ...(variant === undefined ? [] : ["--map-variant", variant]),
+    ...(mapsDirectory === undefined ? [] : ["--maps-dir", resolve(mapsDirectory)]),
+    ...(maintain === undefined ? [] : ["--map-maintainer", `${maintain.provider}/${maintain.id}`,
+      ...(maintain.thinkingLevel === undefined ? [] : ["--map-maintainer-thinking", maintain.thinkingLevel])])];
+}
+
 export interface HarborBenchmarkPlan { readonly tasks: number; readonly conditions: number; readonly attempts: number; readonly trials: number }
 export interface HarborBenchmarkResume { readonly version: string; readonly parallel: number; readonly remaining: number }
 type BenchmarkPhaseRunner = (phase: DiagnosticPhase | "resume" | "report", args: readonly string[], env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<string>;
@@ -386,7 +407,7 @@ function benchmarkPlan(reply: string): HarborBenchmarkPlan {
 
 type BenchmarkStart =
   | { resume?: false; release: string; version: string; attempts: number; parallel: number;
-      confirm: (plan: HarborBenchmarkPlan) => Promise<boolean> }
+      confirm: (plan: HarborBenchmarkPlan) => Promise<boolean>; systemControl?: HarborSystemControlOptions }
   | { resume: true; parallel?: number; confirm: (plan: HarborBenchmarkResume) => Promise<boolean> };
 
 /** Both fresh and resumed runs forward provider keys only to the live phase. */
@@ -422,7 +443,7 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
   } else {
     onStage("Preparing every reviewed task and configuration (no model calls)");
     const plan = benchmarkPlan(await run("prepare", [...output, "--release", options.release, "--version", options.version,
-      "--attempts", String(options.attempts), "--parallel", String(options.parallel)], env, signal));
+      "--attempts", String(options.attempts), "--parallel", String(options.parallel), ...harborMapArgs(options.systemControl)], env, signal));
     signal.throwIfAborted();
     if (!await options.confirm(plan)) return "declined";
     signal.throwIfAborted();
@@ -472,6 +493,7 @@ const harborRuns = join(harborCache, "swe-rebench-july-2026", "benchmarks");
 /** Every reviewed task × every configuration × attempts, through Harbor with the official grader. */
 export function startNativeHarborBenchmark(options: BenchmarkCredentials & {
   version: string; attempts: number; parallel: number; confirm: (plan: HarborBenchmarkPlan) => Promise<boolean>;
+  systemControl?: HarborSystemControlOptions;
 }): HarborDiagnosticHandle {
   if (!isVersionLabel(options.version) || !Number.isSafeInteger(options.attempts) || options.attempts < 1 ||
       !Number.isSafeInteger(options.parallel) || options.parallel < 1) throw new Error("Invalid version, attempts or parallelism");

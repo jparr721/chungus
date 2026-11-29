@@ -199,6 +199,7 @@ export function buildStudies(base, kind, settings = {}, { localChecks = true } =
  * Configurations carry no call, round, time or cost ceiling. */
 export function benchmarkConditions(settings = {}) {
   const groups = buildStudies({}, "swe", settings, { localChecks: false });
+  if (settings.systemControl) return mappedBenchmarkConditions(groups, settings);
   const canonical = new Map(), alias = new Map();
   const conditions = [{ id: "native-pi", mode: "native-pi", config: null }];
   for (const group of groups) for (const condition of group.conditions) {
@@ -220,6 +221,32 @@ export function benchmarkConditions(settings = {}) {
     conditions: ["native-pi", ...capability.conditions],
     comparisons: capability.conditions.map(condition => ({ baseline: "native-pi", condition })) });
   return { conditions, studies };
+}
+
+function mappedBenchmarkConditions(groups, settings) {
+  const { systemControl } = settings;
+  if (!settings.decisionModel) throw new Error("A mapped benchmark requires a decision model");
+  const capability = groups.find(group => group.id === "capability");
+  const modes = ["pi-standard", "pi-task-driven"];
+  const native = { id: "native-pi", mode: "native-pi", config: null };
+  const conditions = [native, ...modes.flatMap(mode => {
+    const plain = capability.conditions.find(condition => condition.id === mode);
+    const mapped = clone(plain);
+    mapped.id = `${mode}-map`;
+    mapped.systemControl = clone(systemControl);
+    mapped.config.research.systemControl = { localize: true, variant: systemControl.variant,
+      ...(systemControl.maintain === undefined ? {} : { maintain: clone(systemControl.maintain) }) };
+    mapped.config.research.decision = { ...mapped.config.research.decision, mode: settings.decisionMode ?? "chat-json",
+      model: clone(settings.decisionModel) };
+    return [plain, mapped];
+  })];
+  const compared = conditions.slice(1).map(({ id }) => id);
+  return { conditions, studies: [
+    { id: "versus-native-pi", question: "How does each Chungus configuration compare with standalone Pi on the same tasks?",
+      conditions: [native.id, ...compared], comparisons: compared.map(condition => ({ baseline: native.id, condition })) },
+    { id: "map", question: "How does System Control change results within the same Chungus mode?",
+      conditions: compared, comparisons: modes.map(baseline => ({ baseline, condition: `${baseline}-map` })) },
+  ] };
 }
 
 export async function prepareStudy(input, output, settings = {}) {

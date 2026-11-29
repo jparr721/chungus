@@ -83,8 +83,14 @@ const LUNA = { provider: "openai", id: "gpt-6-luna", thinkingLevel: diagnosticTa
 
 /** One benchmark configuration (from benchmarkConditions) on a Harbor task: its own research settings,
  * the whole repository, Luna as the main model, and no call cap unless --calls is given. */
-export function benchmarkConfig(condition: Record<string, unknown>, output: string, calls?: number) {
-  return parseConfig({ ...condition, output, ...(calls === undefined ? {} : { maxCalls: calls }),
+export function benchmarkConfig(condition: Record<string, unknown>, output: string, calls?: number, map?: string) {
+  const research = record(condition.research ?? {}, "research policy");
+  const systemControl = research.systemControl;
+  if ((systemControl !== undefined) !== (map !== undefined))
+    throw new Error("A mapped benchmark condition requires its frozen --map");
+  const configured = systemControl === undefined ? condition : { ...condition,
+    research: { ...research, systemControl: { ...record(systemControl, "System Control policy"), map: resolve(map!) } } };
+  return parseConfig({ ...configured, output, ...(calls === undefined ? {} : { maxCalls: calls }),
     repo: WHOLE_REPOSITORY_POLICY, models: { default: LUNA } });
 }
 
@@ -94,7 +100,8 @@ async function main() {
     calls: { type: "string" }, live: { type: "boolean" },
     // Benchmark runs name the task, mode and configuration; the paired diagnostic uses its defaults.
     "task-id": { type: "string" }, base: { type: "string" }, mode: { type: "string" },
-    condition: { type: "string" }, config: { type: "string" } }, strict: true });
+    condition: { type: "string" }, config: { type: "string" }, map: { type: "string" },
+    "map-sha256": { type: "string" } }, strict: true });
   if (!values.live || !values.repo || !values.task || !values.output || !values.logs || !values.version)
     throw new Error("Use the reviewed Harbor run with explicit live consent");
   // Optional: without --calls there is no model-turn limit.
@@ -111,8 +118,12 @@ async function main() {
   requireReviewedInstruction(JSON.parse(scopeBytes.toString("utf8")), taskId, task);
   const logs = resolve(values.logs);
   await mkdir(logs, { recursive: true, mode: 0o700 });
+  const mapSha256 = values["map-sha256"];
+  if (values.map !== undefined && (!values.config || !mapSha256 || await sha256File(values.map) !== mapSha256))
+    throw new Error("Frozen System Control map identity changed");
+  if (values.map === undefined && mapSha256 !== undefined) throw new Error("--map-sha256 requires --map");
   const config = values.config
-    ? benchmarkConfig(record(JSON.parse(await readFile(values.config, "utf8")), "benchmark condition"), resolve(values.output), calls)
+    ? benchmarkConfig(record(JSON.parse(await readFile(values.config, "utf8")), "benchmark condition"), resolve(values.output), calls, values.map)
     : diagnosticConfig(JSON.parse(await readFile(join(root, "configs/research.json"), "utf8")), resolve(values.output), calls);
   const controller = new AbortController();
   const cancel = () => controller.abort();
@@ -137,7 +148,8 @@ async function main() {
     const reason = typeof summary.reason === "string" ? summary.reason : null;
     await atomicWrite(join(logs, "chungus-usage.json"), JSON.stringify({ version: values.version, piVersion: VERSION,
       taskId, baseCommit, condition, mode, model: diagnosticTask.model, thinking: diagnosticTask.thinking,
-      budgetCalls: calls ?? null, state: result.state, reason, candidateSha256, usage, decisions }) + "\n");
+      budgetCalls: calls ?? null, ...(mapSha256 === undefined ? {} : { mapSha256 }),
+      state: result.state, reason, candidateSha256, usage, decisions }) + "\n");
     if (!["completed", "budget_exhausted"].includes(result.state))
       throw new Error(`Chungus did not settle a diagnostic attempt (${result.state}${reason ? `: ${reason}` : ""})`);
     if (candidateSha256 !== null) {

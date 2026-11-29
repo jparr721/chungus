@@ -13,6 +13,8 @@ import html
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import signal
 import subprocess
 from uuid import uuid4
@@ -22,7 +24,7 @@ from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfi
 from harbor.models.trial.result import TrialResult
 from harbor.trial.trial import Trial
 
-from harbor_agent import MODEL, PI_VERSION
+from harbor_agent import MODEL, PI_VERSION, map_digest
 from harbor_pair import NO_AGENT_DEADLINE_SEC, NO_DEADLINES, VERSION_PATTERN, derived_package, implementation_identity as base_identity, reward
 from inspect_swe_rebench import read_regular, tree_digest
 from run_swe_rebench_controls import load_scope, require_docker, validate_source
@@ -41,29 +43,87 @@ CONDITION_SETTINGS = {"decisionModel": DECISION_MODEL, "decisionMode": "native-c
 CHUNGUS_AGENT = "chungus-pi-diagnostic"
 
 
-def implementation_identity(root):
+def implementation_identity(root, map_hashes=None):
     entries = [["base", base_identity(root)]]
     for name in ("harbor_benchmark.py", "study.mjs", "harbor-conditions.mjs"):
-        entries.append([name, hashlib.sha256((BENCHMARK / name).read_bytes()).hexdigest()])
+        entries.append([name, hashlib.sha256((root / "research/round2/benchmark" / name).read_bytes()).hexdigest()])
+    entries.extend([[f"system-control:{name}", digest] for name, digest in sorted((map_hashes or {}).items())])
     return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
 
 
-def generate_conditions():
-    result = subprocess.run(["node", str(BENCHMARK / "harbor-conditions.mjs"), json.dumps(CONDITION_SETTINGS)],
-                            cwd=ROOT, check=True, capture_output=True, text=True)
+def generate_conditions(system_control=None, map_sources=()):
+    settings = CONDITION_SETTINGS
+    if system_control is not None:
+        settings = {**settings, "systemControl": system_control, "mapSources": map_sources}
+    try:
+        result = subprocess.run(["node", str(BENCHMARK / "harbor-conditions.mjs"), json.dumps(settings)],
+                                cwd=ROOT, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"Could not prepare benchmark configurations: {error.stderr.strip()}") from None
     return json.loads(result.stdout)
 
 
-def prepare(release, output, version, attempts, calls=None, *, parallel):
+def map_inputs(scope, inventory, system_control, maps_dir):
+    if system_control is None:
+        return {}, {}
+    builder = system_control.get("builder", "")
+    if not re.fullmatch(r"none|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", builder):
+        raise ValueError("Select a System Control builder as provider/model or none")
+    if system_control.get("variant", "plain") not in ("plain", "criticality"):
+        raise ValueError("System Control map variant must be plain or criticality")
+    maintain = system_control.get("maintain")
+    if maintain is not None and (maintain.get("provider") != "openai" or not re.fullmatch(r"[A-Za-z0-9_.-]+", maintain.get("id", ""))):
+        raise ValueError("The Harbor System Control maintainer must be an OpenAI model")
+    directory = maps_dir if maps_dir is not None else Path.home() / ".cache/chungus/maps"
+    sources, task_files = {}, {}
+    for row in scope["tasks"]:
+        task_id = row["id"]
+        repository, commit = inventory[task_id]["repository"], inventory[task_id]["baseCommit"]
+        key = Path(repository.replace("/", "__")) / commit / (builder.replace("/", "__") + ".jsonl")
+        source = directory / key
+        if source.is_symlink() or not source.is_file():
+            raise ValueError(f"Missing System Control map for {task_id} ({repository}@{commit}, {builder}): {source}")
+        file = (Path("maps") / key).as_posix()
+        task_files[task_id] = file
+        if file not in sources:
+            sources[file] = {"source": str(source.resolve()), "task": task_id, "file": file,
+                             "repository": repository, "commit": commit}
+    return sources, task_files
+
+
+def frozen_map_hashes(output, maps):
+    hashes = {}
+    for entry in maps:
+        file = entry["file"]
+        path = output / file
+        try:
+            matches = map_digest(path) == entry["sha256"]
+        except (OSError, ValueError):
+            matches = False
+        if not matches:
+            raise ValueError(f"Frozen System Control map changed: {file}")
+        hashes[file] = entry["sha256"]
+    return hashes
+
+
+def prepare(release, output, version, attempts, calls=None, *, parallel, system_control=None, maps_dir=None):
     if not VERSION_PATTERN.fullmatch(version) or attempts < 1 or (calls is not None and calls < 1):
         raise ValueError("Provide a version label, a positive number of attempts and, optionally, a positive turn budget")
     if output.exists() or output.is_relative_to(release):
         raise ValueError("Use a new run directory outside the benchmark download")
     scope = load_scope(SCOPE)
     inventory = validate_source(release, scope)
-    implementation = implementation_identity(ROOT)
-    generated = generate_conditions()
+    sources, task_map_files = map_inputs(scope, inventory, system_control, maps_dir)
+    generated = generate_conditions(system_control, list(sources.values()))
+    maps = generated.get("maps", [])
+    if {entry["file"] for entry in maps} != set(sources):
+        raise ValueError("Prepared System Control map inventory differs from reviewed tasks")
     output.mkdir(parents=True, mode=0o700)
+    for file, entry in sources.items():
+        target = output / file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(entry["source"], target, follow_symlinks=False)
+    implementation = implementation_identity(ROOT, frozen_map_hashes(output, maps))
     tasks = []
     for row in scope["tasks"]:
         package = output / "tasks" / row["id"] / "package"
@@ -71,7 +131,8 @@ def prepare(release, output, version, attempts, calls=None, *, parallel):
         task, checksum = derived_package(release, package, row)
         tasks.append({"id": row["id"], "scope": row["scope"], "baseCommit": inventory[row["id"]]["baseCommit"],
                       "taskName": task.name, "taskChecksum": checksum, "taskTreeSha256": tree_digest(package),
-                      "package": package.relative_to(output).as_posix()})
+                      "package": package.relative_to(output).as_posix(),
+                      **({"mapFile": task_map_files[row["id"]]} if row["id"] in task_map_files else {})})
     conditions = []
     (output / "conditions").mkdir()
     for condition in generated["conditions"]:
@@ -83,18 +144,23 @@ def prepare(release, output, version, attempts, calls=None, *, parallel):
             decision = condition["config"].get("research", {}).get("decision", {}).get("mode")
             entry.update(configFile=path.relative_to(output).as_posix(), configSha256=hashlib.sha256(text.encode()).hexdigest(),
                          decision=decision in ("native-classifier", "chat-json"))
+        if "systemControl" in condition:
+            entry["systemControl"] = condition["systemControl"]
         conditions.append(entry)
     plan = {"schemaVersion": 1, "dataset": scope["dataset"], "revision": scope["revision"], "releasePath": str(release),
             "version": version, "implementationSha256": implementation, "piVersion": PI_VERSION, "model": MODEL,
             "thinking": "medium", "decisionModel": DECISION_MODEL, "attempts": attempts, "parallel": parallel, "budgetCalls": calls,
             "timeoutSec": None, "tasks": tasks, "conditions": conditions, "studies": generated["studies"]}
+    if maps:
+        plan["maps"] = maps
     (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
     return plan
 
 
 def load_plan(output):
     plan = json.loads((output / "plan.json").read_text())
-    if implementation_identity(ROOT) != plan["implementationSha256"]:
+    maps = frozen_map_hashes(output, plan.get("maps", []))
+    if implementation_identity(ROOT, maps) != plan["implementationSha256"]:
         raise ValueError("The implementation changed since preparation; prepare a new run")
     return plan
 
@@ -129,6 +195,10 @@ def trial_config(output, plan, task, condition, attempt):
                   "task_id": task["id"], "base_commit": task["baseCommit"], "mode": condition["mode"],
                   "condition": condition["id"], "config_file": str(output / condition["configFile"]),
                   "decision_key_env": DECISION_KEY_ENV if condition["decision"] else None}
+        if "systemControl" in condition:
+            map_file = task["mapFile"]
+            frozen_map = next(entry for entry in plan["maps"] if entry["file"] == map_file)
+            kwargs.update(map_file=str(output / map_file), map_sha256=frozen_map["sha256"])
         # An explicit allowlist replaces Harbor's automatic inference host, so both hosts are named.
         hosts = [INFERENCE_HOST, DECISION_HOST] if condition["decision"] else []
         agent = AgentConfig(import_path="harbor_agent:ChungusPi", model_name=MODEL, kwargs=kwargs,
@@ -274,6 +344,9 @@ def decision_totals(rows):
 
 
 def summarize(plan, rows):
+    # The same map may serve several tasks, attempts, and both mapped modes.
+    build_costs = {entry["file"]: entry["buildCostUsd"] for entry in plan.get("maps", [])}
+    map_build_cost = sum(build_costs.values()) if build_costs and None not in build_costs.values() else None
     conditions = {}
     for condition in plan["conditions"]:
         mine = [row for row in rows if row["condition"] == condition["id"]]
@@ -281,7 +354,9 @@ def summarize(plan, rows):
         conditions[condition["id"]] = {
             "trials": len(mine), "solved": sum(row["reward"] == 1 for row in graded), "failed": sum(row["reward"] == 0 for row in graded),
             "errors": len(mine) - len(graded), "solveRate": (sum(row["reward"] for row in graded) / len(graded)) if graded else None,
-            "meanCostUsd": mean(row["costUsd"] for row in mine), "meanInputTokens": mean(row["inputTokens"] for row in mine),
+            "meanCostUsd": mean(row["costUsd"] for row in mine),
+            "mapBuildCostUsd": map_build_cost if "systemControl" in condition else None,
+            "meanInputTokens": mean(row["inputTokens"] for row in mine),
             "meanOutputTokens": mean(row["outputTokens"] for row in mine), "meanAgentSec": mean(row["agentSec"] for row in mine),
             "decisions": decision_totals(mine)}
     by_key = {(row["task"], row["attempt"], row["condition"]): row for row in rows}
@@ -296,7 +371,7 @@ def summarize(plan, rows):
                                 "solveRateDifference": (sum(b["reward"] - a["reward"] for a, b in paired) / len(paired)) if paired else None,
                                 "costRatio": (sum(b for _, b in costs) / sum(a for a, _ in costs)) if costs and sum(a for a, _ in costs) else None})
         studies.append({"id": study["id"], "question": study.get("question"), "comparisons": comparisons})
-    return {"conditions": conditions, "studies": studies}
+    return {"conditions": conditions, "studies": studies, "mapBuildCostUsd": map_build_cost}
 
 
 def decisions_cell(totals):
@@ -313,10 +388,15 @@ def write_report(output, plan, rows, controls):
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     fmt = lambda value, digits=3: "–" if value is None else (f"{value:.{digits}f}" if isinstance(value, float) else str(value))
     lines = "".join(f"<tr><td>{html.escape(cid)}</td><td>{fmt(c['solveRate'])}</td><td>{c['solved']}</td><td>{c['failed']}</td>"
-                    f"<td>{c['errors']}</td><td>{fmt(c['meanCostUsd'], 4)}</td><td>{fmt(c['meanInputTokens'], 0)}</td>"
+                    f"<td>{c['errors']}</td><td>{fmt(c['meanCostUsd'], 4)}</td><td>{fmt(c['mapBuildCostUsd'], 4)}</td><td>{fmt(c['meanInputTokens'], 0)}</td>"
                     f"<td>{fmt(c['meanOutputTokens'], 0)}</td><td>{fmt(c['meanAgentSec'], 0)}</td>"
                     f"<td>{html.escape(decisions_cell(c['decisions']))}</td></tr>"
                     for cid, c in summary["conditions"].items())
+    map_note = ""
+    if plan.get("maps"):
+        amount = summary["mapBuildCostUsd"]
+        cost_label = "unavailable; at least one map has unknown build cost" if amount is None else f"${amount:,.4f}"
+        map_note = f"<p>One-time System Control map build cost: {cost_label}. Mapped configurations share {len(plan['maps'])} frozen maps. The trial mean covers in-trial calls.</p>"
     compare = "".join(f"<tr><td>{html.escape(s['id'])}</td><td>{html.escape(p['baseline'])}</td><td>{html.escape(p['condition'])}</td>"
                       f"<td>{p['pairedTrials']}</td><td>{fmt(p['solveRateDifference'])}</td><td>{fmt(p['costRatio'], 2)}</td></tr>"
                       for s in summary["studies"] for p in s["comparisons"])
@@ -325,7 +405,8 @@ def write_report(output, plan, rows, controls):
 @media (prefers-color-scheme: dark){{body{{color:#eee;background:#111}}td,th{{border-color:#444}}}}</style>
 <h1>Chungus SWE-rebench benchmark · {html.escape(plan['version'])}</h1>
 <p>{len(summary['eligibleTasks'])} tasks that pass the official controls · {plan['attempts']} attempts · {html.escape(plan['model'])} medium · decision model {html.escape(plan['decisionModel']['provider'])}/{html.escape(plan['decisionModel']['id'])} · no turn, time or dollar limit. Costs are Pi catalog estimates. Errors are infrastructure or provider failures, not task failures.</p>
-<h2>By configuration</h2><table><tr><th>Configuration</th><th>Solve rate</th><th>Solved</th><th>Not solved</th><th>Errors</th><th>Mean cost $</th><th>Mean input tokens</th><th>Mean output tokens</th><th>Mean agent s</th><th>Decisions: model · cache · fallback</th></tr>{lines}</table>
+{map_note}
+<h2>By configuration</h2><table><tr><th>Configuration</th><th>Solve rate</th><th>Solved</th><th>Not solved</th><th>Errors</th><th>Mean trial cost $</th><th>Shared map build cost $</th><th>Mean input tokens</th><th>Mean output tokens</th><th>Mean agent s</th><th>Decisions: model · cache · fallback</th></tr>{lines}</table>
 <h2>Comparisons (same task and attempt, both graded)</h2><table><tr><th>Study</th><th>Baseline</th><th>Configuration</th><th>Pairs</th><th>Solve-rate difference</th><th>Cost ratio</th></tr>{compare}</table>""")
     return summary
 
@@ -408,15 +489,35 @@ def main():
     parser.add_argument("--attempts", type=int)
     parser.add_argument("--calls", type=int)
     parser.add_argument("--parallel", type=int)
+    parser.add_argument("--map-builder", help="Existing System Control map builder (provider/model or none)")
+    parser.add_argument("--maps-dir", type=Path, help="Directory containing previously built System Control maps")
+    parser.add_argument("--map-variant", choices=("plain", "criticality"))
+    parser.add_argument("--map-maintainer", help="Optional in-trial map maintenance model (openai/model)")
+    parser.add_argument("--map-maintainer-thinking", choices=("off", "minimal", "low", "medium", "high", "xhigh", "max"))
     parser.add_argument("--confirm-live", action="store_true", help="Explicitly approve paid model calls")
     args = parser.parse_args()
     output = args.output.resolve()
+    map_flags = (args.map_builder, args.maps_dir, args.map_variant, args.map_maintainer, args.map_maintainer_thinking)
+    if any(flag is not None for flag in map_flags) and (args.phase != "prepare" or args.map_builder is None):
+        parser.error("System Control flags require prepare with --map-builder")
+    if args.map_maintainer_thinking is not None and args.map_maintainer is None:
+        parser.error("--map-maintainer-thinking requires --map-maintainer")
+    system_control = None
+    if args.map_builder is not None:
+        system_control = {"builder": args.map_builder, "variant": args.map_variant or "plain"}
+        if args.map_maintainer is not None:
+            provider, separator, model = args.map_maintainer.partition("/")
+            if not separator:
+                parser.error("--map-maintainer must have the form openai/model")
+            system_control["maintain"] = {"provider": provider, "id": model,
+                                          **({"thinkingLevel": args.map_maintainer_thinking} if args.map_maintainer_thinking else {})}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         if args.phase == "prepare":
             if args.release is None or args.version is None or args.attempts is None or args.parallel is None or args.parallel < 1:
                 parser.error("prepare requires --release, --version, --attempts and --parallel N")
-            plan = prepare(args.release.resolve(), output, args.version, args.attempts, args.calls, parallel=args.parallel)
+            plan = prepare(args.release.resolve(), output, args.version, args.attempts, args.calls, parallel=args.parallel,
+                           system_control=system_control, maps_dir=args.maps_dir)
             print(json.dumps({"tasks": len(plan["tasks"]), "conditions": len(plan["conditions"]), "attempts": plan["attempts"],
                               "trials": len(plan["tasks"]) * len(plan["conditions"]) * plan["attempts"]}), flush=True)
         else:

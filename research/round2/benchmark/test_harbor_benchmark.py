@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from harbor_agent import ChungusPi, MODEL, PI_VERSION
+from harbor.agents.installed.pi import Pi
 from harbor_benchmark import DECISION_HOST, INFERENCE_HOST, control_config, summarize, trial_config, work_items
 from inspect_swe_rebench import tree_digest
 
@@ -145,6 +146,111 @@ class RunnerTest(unittest.TestCase):
                     asyncio.run(run_live(root, 9))
                 trials.assert_not_called()
 
+    def test_prepare_refuses_to_freeze_a_missing_map_before_creating_a_run(self):
+        from harbor_benchmark import prepare
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task = {"id": "fixture__repo-7", "scope": "fixture"}
+            scope = {"tasks": [task], "dataset": "fixture", "revision": "fixture"}
+            inventory = {task["id"]: {"repository": "fixture/repo", "baseCommit": "a" * 40}}
+            with mock.patch("harbor_benchmark.load_scope", return_value=scope), \
+                 mock.patch("harbor_benchmark.validate_source", return_value=inventory), \
+                 mock.patch("harbor_benchmark.derived_package") as derive:
+                with self.assertRaisesRegex(ValueError, "Missing System Control map for fixture__repo-7"):
+                    prepare(root / "release", root / "run", "fixture", 1, parallel=1,
+                            system_control={"builder": "openai/map"}, maps_dir=root / "maps")
+                self.assertFalse((root / "run").exists())
+                derive.assert_not_called()
+
+    def test_prepare_freezes_one_shared_map_and_keeps_the_approved_bytes(self):
+        from harbor_benchmark import load_plan, prepare
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            commit = "a" * 40
+            scope = {"tasks": [{"id": "fixture__repo-7", "scope": "fixture"}, {"id": "fixture__repo-8", "scope": "fixture"}],
+                     "dataset": "fixture", "revision": "fixture"}
+            inventory = {task["id"]: {"repository": "fixture/repo", "baseCommit": commit} for task in scope["tasks"]}
+            source = root / f"cache/fixture__repo/{commit}/openai__map.jsonl"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"validated map bytes")
+            expected = "maps/" + source.relative_to(root / "cache").as_posix()
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            control = {"builder": "openai/map", "variant": "plain"}
+
+            def generate(settings, sources):
+                self.assertEqual(settings, control)
+                self.assertEqual(sources, [{"source": str(source.resolve()), "task": "fixture__repo-7", "file": expected,
+                                            "repository": "fixture/repo", "commit": commit}])
+                return {"maps": [{"file": expected, "sha256": digest, "buildCostUsd": 1.25}], "studies": [],
+                        "conditions": [{"id": "pi-standard-map", "mode": "pi-standard", "systemControl": control,
+                                        "config": {"research": {"decision": {"mode": "native-classifier"}}}}]}
+
+            def derive(_release, package, task):
+                package.mkdir()
+                return SimpleNamespace(name=task["id"]), "fixture-checksum"
+
+            with mock.patch("harbor_benchmark.load_scope", return_value=scope), \
+                 mock.patch("harbor_benchmark.validate_source", return_value=inventory), \
+                 mock.patch("harbor_benchmark.base_identity", return_value="fixture-binary-identity"), \
+                 mock.patch("harbor_benchmark.derived_package", side_effect=derive), \
+                 mock.patch("harbor_benchmark.generate_conditions", side_effect=generate):
+                output = root / "run"
+                plan = prepare(root / "release", output, "fixture", 2, parallel=1, system_control=control, maps_dir=root / "cache")
+                self.assertEqual([task["mapFile"] for task in plan["tasks"]], [expected, expected])
+                self.assertEqual(len(plan["maps"]), 1)
+                source.write_bytes(b"changed outside the run")
+                self.assertEqual((output / expected).read_bytes(), b"validated map bytes")
+                self.assertEqual(load_plan(output), plan)
+
+    def test_frozen_map_is_used_only_by_its_condition_and_changes_identity(self):
+        from harbor_benchmark import implementation_identity, load_plan
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = plan_fixture(root)
+            (root / "maps").mkdir()
+            base_map = root / "maps/frozen.jsonl"
+            base_map.write_bytes(b"initial map bytes")
+            digest = hashlib.sha256(base_map.read_bytes()).hexdigest()
+            plan["maps"] = [{"file": "maps/frozen.jsonl", "sha256": digest, "buildCostUsd": 0.75}]
+            plan["tasks"][0]["mapFile"] = "maps/frozen.jsonl"
+            plan["conditions"][2]["systemControl"] = {"builder": "none", "variant": "plain"}
+            main = mock.patch("harbor_benchmark.base_identity", return_value="fixture-binary-identity")
+            with main:
+                plan["implementationSha256"] = implementation_identity(ROOT, {"maps/frozen.jsonl": digest})
+                (root / "plan.json").write_text(json.dumps(plan))
+                self.assertEqual(load_plan(root), plan)
+                base = trial_config(root, plan, plan["tasks"][0], plan["conditions"][1], 1)
+                self.assertNotIn("map_file", base.agent.kwargs)
+                mapped = trial_config(root, plan, plan["tasks"][0], plan["conditions"][2], 1)
+                self.assertEqual(Path(mapped.agent.kwargs["map_file"]), base_map)
+                self.assertEqual(mapped.agent.kwargs["map_sha256"], digest)
+                base_map.write_bytes(b"changed map bytes")
+                changed = hashlib.sha256(base_map.read_bytes()).hexdigest()
+                self.assertNotEqual(implementation_identity(ROOT, {"maps/frozen.jsonl": changed}),
+                                    plan["implementationSha256"])
+                with self.assertRaisesRegex(ValueError, "Frozen System Control map changed"):
+                    load_plan(root)
+
+    def test_summary_keeps_shared_map_build_cost_separate_from_trial_costs(self):
+        plan = {"conditions": [{"id": "ordinary"}, {"id": "first-map", "systemControl": {"builder": "fixture/build"}},
+                               {"id": "second-map", "systemControl": {"builder": "fixture/build"}}], "studies": [],
+                "tasks": [{"id": "first", "mapFile": "maps/one.jsonl"}, {"id": "second", "mapFile": "maps/one.jsonl"},
+                          {"id": "third", "mapFile": "maps/two.jsonl"}],
+                "maps": [{"file": "maps/one.jsonl", "buildCostUsd": 0.125}, {"file": "maps/two.jsonl", "buildCostUsd": 0.250}]}
+        row = {"task": "first", "condition": "first-map", "attempt": 1, "reward": 1, "costUsd": 0.01,
+               "inputTokens": 1, "outputTokens": 2, "agentSec": 3}
+        summary = summarize(plan, [row])
+        self.assertEqual(summary["mapBuildCostUsd"], 0.375)
+        self.assertEqual(summary["conditions"]["first-map"]["mapBuildCostUsd"], 0.375)
+        self.assertEqual(summary["conditions"]["first-map"]["meanCostUsd"], 0.01)
+        self.assertEqual(summary["conditions"]["second-map"]["mapBuildCostUsd"], 0.375)
+        self.assertIsNone(summary["conditions"]["ordinary"]["mapBuildCostUsd"])
+        plan["maps"][1]["buildCostUsd"] = None
+        self.assertIsNone(summarize(plan, [row])["mapBuildCostUsd"])
+
     def test_summary_counts_solved_failed_and_errors_per_condition(self):
         rows = [
             {"task": "a", "condition": "native-pi", "attempt": 1, "reward": 1, "error": None, "costUsd": 0.01, "inputTokens": 10, "outputTokens": 2, "agentSec": 5},
@@ -212,6 +318,45 @@ class ChungusAgentTest(unittest.TestCase):
         apply = next(command for command, _ in calls if "git apply" in command)
         self.assertRegex(apply, r'^test "\$\(git rev-parse --verify HEAD\)" = b{40} && '
                                 r"if test -s (\S+); then git apply --check -- \1 && git apply -- \1; fi$")
+
+    def test_map_bytes_are_staged_in_install_and_map_flag_is_given_to_the_runner(self):
+        instruction = "fixture instruction"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative in ("package.json", "configs/research.json", "research/round2/benchmark/swe-rebench-control-cohort.json"):
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((ROOT / relative).read_bytes())
+            (root / "dist/src").mkdir(parents=True)
+            (root / "dist/src/harbor-bun.lock").write_text("frozen")
+            config = root / "condition.json"
+            config.write_text('{"research": {"systemControl": {"localize": true}}}')
+            base_map = root / "map.jsonl"
+            base_map.write_bytes(b"verified map data\n")
+            agent = ChungusPi(logs_dir=root / "logs", model_name=MODEL, version=PI_VERSION, reasoning_effort="medium",
+                package_root=root, version_label="fixture", calls=None, task_id="vuejs__core-14877", base_commit="b" * 40,
+                mode="pi-standard", condition="pi-standard-map", config_file=config, map_file=base_map,
+                map_sha256=hashlib.sha256(base_map.read_bytes()).hexdigest())
+            agent.task = {**agent.task, "instructionSha256": sha256(instruction)}
+            exec_calls = []
+
+            async def execute(_self, _environment, command, cwd=None, env=None, **_kwargs):
+                exec_calls.append(command)
+                return SimpleNamespace(stdout="/repo\n" if "show-toplevel" in command else "b" * 40 + "\n")
+
+            async def upload_dir(stage, remote):
+                self.assertEqual(remote, "/tmp/chungus-diagnostic")
+                self.assertEqual((stage / "map.jsonl").read_bytes(), base_map.read_bytes())
+
+            environment = SimpleNamespace(upload_dir=upload_dir, default_user=None)
+            with mock.patch.object(ChungusPi, "exec_as_agent", execute), \
+                 mock.patch.object(Pi, "install", new_callable=mock.AsyncMock), \
+                 mock.patch.object(ChungusPi, "_upload_config_text", new_callable=mock.AsyncMock):
+                asyncio.run(agent.install(environment))
+                asyncio.run(agent.run(instruction, environment, None))
+            command = next(value for value in exec_calls if "harbor-diagnostic.js" in value)
+            self.assertIn("--map /tmp/chungus-diagnostic/map.jsonl", command)
+            self.assertIn("--map-sha256 " + hashlib.sha256(base_map.read_bytes()).hexdigest(), command)
 
     def test_the_instruction_harbor_passes_is_checked_not_the_raw_task_file(self):
         instruction = "line one\nline two\n"

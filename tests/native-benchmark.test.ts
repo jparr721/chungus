@@ -9,6 +9,10 @@ import { benchmarkAssets, HARBOR_DIAGNOSTIC, LCB_SMOKE, preparationEnvironment, 
 import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborDiagnosticHandle } from "../extensions/native-benchmark.ts";
 import { prepare } from "../research/round2/benchmark/prepare.ts";
 import { sha256 } from "../src/storage/runs.ts";
+import { validateMapSource } from "../research/round2/benchmark/harbor-conditions.mjs";
+import { benchmarkConfig } from "../src/harbor-diagnostic.ts";
+import { parseMap, serializeMap } from "../src/system-control/map.ts";
+import type { MapHeader } from "../src/system-control/map.ts";
 
 const dataset = "livecodebench/code_generation_lite:v6-smoke-sliced";
 const revision = "0fe84c3912ea0c4d4a78037083943e8f0c4dd505:test6.jsonl:bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5";
@@ -400,4 +404,48 @@ test("the Pi resume command accepts a quoted directory and confirms the pending 
   assert.equal(started?.directory, "/fixture/full run");
   assert.equal(started?.parallel, 6);
   assert.match(fake.confirmations[0]!, /7 remaining trials, 6 at a time/);
+});
+
+test("the map benchmark binds builder, selection, and maintenance during its no-model preparation", async () => {
+  const phases: { phase: string; args: readonly string[]; env: NodeJS.ProcessEnv }[] = [];
+  const outcome = await runHarborBenchmarkPhases({ directory: "/fixture/run", release: "/fixture/release",
+    version: "mapped", attempts: 1, parallel: 2, openaiKey: "openai-key", decisionKey: "jev-key",
+    environment: {}, signal: new AbortController().signal, onStage() {},
+    systemControl: { builder: "openai/gpt-6.2-sol", variant: "criticality", mapsDirectory: "/fixture/maps",
+      maintain: { provider: "openai", id: "gpt-6-luna", thinkingLevel: "low" } },
+    confirm: async plan => { assert.equal(plan.conditions, 5); return false; },
+    run: async (phase, args, env) => { phases.push({ phase, args, env }); return '{"tasks":24,"conditions":5,"attempts":1,"trials":120}'; } });
+  assert.equal(outcome, "declined");
+  assert.deepEqual(phases.map(({ phase }) => phase), ["prepare"]);
+  const { args, env } = phases[0]!;
+  for (const [name, value] of Object.entries({ "map-builder": "openai/gpt-6.2-sol", "map-variant": "criticality",
+    "maps-dir": "/fixture/maps", "map-maintainer": "openai/gpt-6-luna", "map-maintainer-thinking": "low" }))
+    assert.equal(args[args.indexOf("--" + name) + 1], value);
+  assert.equal(env.OPENAI_API_KEY, undefined);
+  assert.equal(env.TYPESAFE_API_KEY, undefined);
+});
+
+
+test("map preflight validates the builder and base, then the runtime binds the frozen path", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "chungus-harbor-map-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const map = join(directory, "map.jsonl");
+  const header: MapHeader = { kind: "chungus-system-map", version: 1, repository: "fixture/repo",
+    commit: "a".repeat(40), builder: "none", promptSha256: "f".repeat(64), files: 1, usage: null };
+  const text = serializeMap(header, [{ path: "fixture.ts", blob: "b".repeat(40), status: "excluded" }]);
+  await writeFile(map, text);
+  const source = { source: map, file: "maps/map.jsonl", task: "fixture__repo-7", repository: header.repository,
+    commit: header.commit };
+  const validated = await validateMapSource(source, "none", parseMap);
+  assert.deepEqual(validated, { file: source.file, sha256: sha256(text), buildCostUsd: 0 });
+  await assert.rejects(validateMapSource(source, "openai/other", parseMap), /Invalid System Control map for fixture__repo-7/);
+  await assert.rejects(validateMapSource({ ...source, commit: "c".repeat(40) }, "none", parseMap), /base commit/);
+  await writeFile(map, text + text);
+  await assert.rejects(validateMapSource(source, "none", parseMap), /Invalid System Control map for fixture__repo-7/);
+
+  const mapped = { research: { systemControl: { localize: true, variant: "plain" },
+    decision: { mode: "native-classifier", model: { provider: "typesafe", id: "jev-latest" } } } };
+  assert.equal(benchmarkConfig(mapped, directory, undefined, map).research?.systemControl?.map, map);
+  assert.throws(() => benchmarkConfig(mapped, directory), /frozen --map/);
+  assert.throws(() => benchmarkConfig({}, directory, undefined, map), /frozen --map/);
 });

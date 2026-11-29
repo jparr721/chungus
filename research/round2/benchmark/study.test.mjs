@@ -193,3 +193,24 @@ test("benchmark conditions: every research configuration once, plus standalone P
   for (const s of studies) for (const { baseline, condition } of s.comparisons) assert.ok(known.has(baseline) && known.has(condition), s.id);
   assert.ok(studies.find(s => s.id === "versus-native-pi").comparisons.every(c => c.baseline === "native-pi"));
 });
+
+test("the System Control study compares matched mapped and unmapped conditions against standalone Pi", () => {
+  const decisionModel = { provider: "typesafe", id: "jev-latest" };
+  const map = { builder: "openai/gpt-6.2-sol", variant: "criticality", maintain: { provider: "openai", id: "gpt-6-luna" } };
+  const { conditions, studies } = benchmarkConditions({ decisionModel, decisionMode: "native-classifier", systemControl: map });
+  assert.deepEqual(conditions.map(c => c.id), ["native-pi", "pi-standard", "pi-standard-map", "pi-task-driven", "pi-task-driven-map"]);
+  for (const mode of ["pi-standard", "pi-task-driven"]) {
+    const plain = conditions.find(c => c.id === mode), mapped = conditions.find(c => c.id === mode + "-map");
+    assert.equal(mapped.mode, plain.mode);
+    assert.deepEqual(mapped.systemControl, map);
+    const { decision, systemControl, ...matched } = mapped.config.research;
+    const { decision: _decision, ...baseline } = plain.config.research;
+    assert.deepEqual(matched, baseline);
+    assert.deepEqual(decision.model, decisionModel);
+    assert.deepEqual(systemControl, { localize: true, variant: map.variant, maintain: map.maintain });
+  }
+  assert.deepEqual(studies.find(s => s.id === "versus-native-pi").comparisons,
+    conditions.slice(1).map(c => ({ baseline: "native-pi", condition: c.id })));
+  assert.deepEqual(studies.find(s => s.id === "map").comparisons, ["pi-standard", "pi-task-driven"].map(mode =>
+    ({ baseline: mode, condition: mode + "-map" })));
+});
