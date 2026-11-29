@@ -42,6 +42,21 @@ To continue a cancelled run after its controls finished, use
 the latest prepared run. Resume checks the original implementation fingerprint
 and uses the run's original parallelism unless you override it.
 
+System Control maps are built from a specific repository commit. From Pi,
+`/chungus map build --repo DIR --commit SHA --model none` uses the no-model floor.
+Use `--model provider/id` for a model-built map. The development commands are
+`/chungus map build-devset --model provider/id` and
+`/chungus map evaluate --builder provider/id --variant plain`. Both accept
+`--snapshot owner/repo@SHA` to select a development snapshot. Map building also
+accepts `--categories source,test,docs,generated`.
+
+When maps for the reviewed cohort are available, add
+`--map-builder provider/id` (or `none`) to the full benchmark command to compare
+standard and task-driven Chungus with and without System Control against
+standalone Pi. `--map-variant criticality` changes Jev's scoring input and
+`--map-maintainer openai/id` enables map updates as files change. Reports show
+the one-time build cost separately from trial inference.
+
 The one-task paired diagnostic remains available, with the OpenAI API key
 from Pi's login and GPT-6 Luna selected at medium thinking:
 
