@@ -53,7 +53,7 @@ export async function atomicWrite(path: string, contents: string | Buffer): Prom
   await rename(part, path);
 }
 
-function json(value: unknown): string {
+export function json(value: unknown): string {
   return JSON.stringify(value, null, 2) + "\n";
 }
 

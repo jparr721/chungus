@@ -4,8 +4,8 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { loadBenchmarkManifest, runBenchmark } from "./benchmark.ts";
-import { parseMode, requiredText } from "./config.ts";
-import type { RunHandle } from "./run.ts";
+import { parseMode, requiredText, thinkingLevels } from "./config.ts";
+import { waitForRun } from "./run.ts";
 import { sha256 } from "./storage/runs.ts";
 
 const graderId = "candidate-sha256-v1";
@@ -31,15 +31,6 @@ async function implementationFingerprint(): Promise<string> {
   return sha256(JSON.stringify(hashes));
 }
 
-async function waitForRun(start: Promise<RunHandle>, signal: AbortSignal) {
-  const handle = await start;
-  const cancel = () => handle.cancel();
-  signal.addEventListener("abort", cancel, { once: true });
-  if (signal.aborted) cancel();
-  try { return await handle.result; }
-  finally { signal.removeEventListener("abort", cancel); }
-}
-
 async function main(args: readonly string[]) {
   const [command, ...rest] = args;
   if (!command || command === "--help" || rest.includes("--help")) { console.log(help); return; }
@@ -53,7 +44,7 @@ async function main(args: readonly string[]) {
   if (!values.live) throw new Error("Model inference requires explicit --live consent");
   const provider = requiredText(values.provider, "--provider"), id = requiredText(values.model, "--model");
   const level = values.thinking ?? "off";
-  if (!["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(level)) throw new Error("Invalid --thinking level");
+  if (!(thinkingLevels as readonly string[]).includes(level)) throw new Error("Invalid --thinking level");
   const thinkingLevel = level as ThinkingLevel;
   const manifestPath = command === "benchmark" ? resolve(requiredText(values.manifest, "--manifest")) : undefined;
   if (manifestPath) {

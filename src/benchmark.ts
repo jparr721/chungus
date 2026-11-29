@@ -1,10 +1,10 @@
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { parseConfig, parseMode, record, requiredText } from "./config.ts";
+import { keys, parseConfig, parseMode, requiredText } from "./config.ts";
 import type { Mode } from "./config.ts";
 import { resolveRepository } from "./pi/workspace.ts";
 import type { RunOutcome } from "./run.ts";
-import { atomicWrite, sha256 } from "./storage/runs.ts";
+import { atomicWrite, json, sha256 } from "./storage/runs.ts";
 import { accountInferenceEvents, tokenMetrics } from "./usage.ts";
 import type { DispatchObservations, TokenMetric } from "./usage.ts";
 import { readBenchmarkEvents } from "./benchmark-telemetry.ts";
@@ -126,12 +126,6 @@ export interface BenchmarkProgress {
   readonly report: BenchmarkReport;
 }
 
-function fields(value: unknown, label: string, known: readonly string[]): Record<string, unknown> {
-  const result = record(value, label);
-  for (const key of Object.keys(result)) if (!known.includes(key)) throw new Error(`Unknown ${label} field ${key}`);
-  return result;
-}
-
 function id(value: unknown, label: string): string {
   const result = requiredText(value, label);
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(result)) throw new Error(`Invalid ${label}`);
@@ -139,7 +133,7 @@ function id(value: unknown, label: string): string {
 }
 
 export function parseBenchmarkManifest(value: unknown): BenchmarkManifest {
-  const row = fields(value, "benchmark", ["schemaVersion", "repetitions", "graderId", "tasks", "conditions"]);
+  const row = keys(value, "benchmark", ["schemaVersion", "repetitions", "graderId", "tasks", "conditions"]);
   if (row.schemaVersion !== 1 || typeof row.repetitions !== "number" || !Number.isSafeInteger(row.repetitions) || row.repetitions < 1) {
     throw new Error("Benchmark requires schemaVersion 1 and a positive integer number of repetitions");
   }
@@ -147,7 +141,7 @@ export function parseBenchmarkManifest(value: unknown): BenchmarkManifest {
   if (!Array.isArray(row.tasks) || !row.tasks.length || !Array.isArray(row.conditions) || row.conditions.length < 2)
     throw new Error("Benchmark requires tasks and at least two conditions");
   const tasks = row.tasks.map((value: unknown): BenchmarkTask => {
-    const task = fields(value, "task", ["id", "taskFile", "repo", "baseCommit", "expectedCandidateSha256"]);
+    const task = keys(value, "task", ["id", "taskFile", "repo", "baseCommit", "expectedCandidateSha256"]);
     if ((task.repo === undefined) !== (task.baseCommit === undefined) || (task.baseCommit !== undefined &&
         (typeof task.baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(task.baseCommit)))) {
       throw new Error("Repository task requires repo and an exact baseCommit");
@@ -159,7 +153,7 @@ export function parseBenchmarkManifest(value: unknown): BenchmarkManifest {
       ...(task.expectedCandidateSha256 === undefined ? {} : { expectedCandidateSha256: task.expectedCandidateSha256 }) };
   });
   const conditions = row.conditions.map((value: unknown): BenchmarkCondition => {
-    const condition = fields(value, "condition", ["id", "mode", "configFile"]);
+    const condition = keys(value, "condition", ["id", "mode", "configFile"]);
     return { id: id(condition.id, "condition id"), mode: parseMode(requiredText(condition.mode, "mode")),
       configFile: requiredText(condition.configFile, "configFile") };
   });
@@ -214,8 +208,6 @@ async function readUsage(directory: string): Promise<Usage> {
     return snapshot ? usageFromEvents(snapshot.events) : unknownUsage();
   } catch { return unknownUsage(); }
 }
-
-function json(value: unknown): string { return JSON.stringify(value, null, 2) + "\n"; }
 
 async function immutableWrite(path: string, contents: Buffer | string): Promise<void> {
   const bytes = typeof contents === "string" ? Buffer.from(contents) : contents;
@@ -283,7 +275,7 @@ async function prepare(options: BenchmarkOptions) {
   return { output, manifest, tasks, conditions, manifestHash: sha256(frozen) };
 }
 
-function candidateFilename(mode: Mode): string { return mode.startsWith("pi-") ? "change.patch" : "solution.py"; }
+export function candidateFilename(mode: Mode): string { return mode.startsWith("pi-") ? "change.patch" : "solution.py"; }
 
 async function freezeCandidate(outcome: RunOutcome, attemptDirectory: string): Promise<FrozenCandidate | undefined> {
   if (outcome.state !== "completed" && outcome.state !== "budget_exhausted") return;

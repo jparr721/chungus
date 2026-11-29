@@ -7,8 +7,9 @@ import { launch, locateRun } from "../src/application.ts";
 import type { RunHandle } from "../src/run.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import { cancelRun, inspectRun, readStatus } from "../src/storage/runs.ts";
-import { inspectSweRebenchInventory, startNativeSmokeBenchmark, startSweRebenchControls, startNativeHarborDiagnostic, startNativeHarborBenchmark, HARBOR_BENCHMARK, HARBOR_DIAGNOSTIC, LCB_SMOKE } from "./native-benchmark.ts";
+import { inspectSweRebenchInventory, startNativeSmokeBenchmark, startSweRebenchControls, startNativeHarborDiagnostic, startNativeHarborBenchmark, HARBOR_BENCHMARK, HARBOR_DIAGNOSTIC, isVersionLabel, LCB_SMOKE } from "./native-benchmark.ts";
 import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborDiagnosticHandle } from "./native-benchmark.ts";
+import { candidateFilename } from "../src/benchmark.ts";
 import type { BenchmarkProgress } from "../src/benchmark.ts";
 import { readActiveBenchmarkUsage } from "../src/benchmark-telemetry.ts";
 import type { LiveRunUsage } from "../src/benchmark-telemetry.ts";
@@ -61,7 +62,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       const summary = result.summary && typeof result.summary === "object" ? result.summary as Record<string, unknown> : {};
       const checkpoint = result.state === "budget_exhausted" && typeof summary.candidateSha256 === "string";
       const message = checkpoint ? `Chungus exhausted its budget. Frozen candidate at ${
-        join(result.directory, "attempts", "initial", "candidate", result.mode.startsWith("pi-") ? "change.patch" : "solution.py")}`
+        join(result.directory, "attempts", "initial", "candidate", candidateFilename(result.mode))}`
         : `Chungus ${result.state}. Artifacts at ${result.directory}`;
       ctx.ui.notify(message, result.state === "completed" ? "info" : "warning");
     }, (error: unknown) => {
@@ -110,7 +111,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
         const parallel = values.parallel === undefined ? HARBOR_BENCHMARK.parallel : Number(values.parallel);
         const version = values.version ?? "chungus-" + new Date().toISOString().replace(/[:.]/g, "-");
         if (!Number.isSafeInteger(attempts) || attempts < 1 ||
-            !Number.isSafeInteger(parallel) || parallel < 1 || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(version)) {
+            !Number.isSafeInteger(parallel) || parallel < 1 || !isVersionLabel(version)) {
           ctx.ui.notify(usage, "warning"); return;
         }
         // Both keys come from Pi's own logins (/login and /login typesafe); they reach only the paid phase.
@@ -175,7 +176,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
           options: { version: { type: "string" }, calls: { type: "string" } }, strict: true });
         const version = values.version ?? "chungus-" + new Date().toISOString().replace(/[:.]/g, "-");
         const calls = values.calls === undefined ? HARBOR_DIAGNOSTIC.calls : Number(values.calls);
-        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(version) || (calls !== undefined && (!Number.isSafeInteger(calls) || calls < 1)))
+        if (!isVersionLabel(version) || (calls !== undefined && (!Number.isSafeInteger(calls) || calls < 1)))
           throw new Error("Use an optional --version LABEL and --calls positive integer");
         if (!await ctx.ui.confirm("Run the first paired SWE-rebench diagnostic?",
           `Model: openai/gpt-6-luna · medium\nVersion: ${version}\n` +

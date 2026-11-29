@@ -3,7 +3,7 @@ import type { ContextPolicy } from "./context.ts";
 
 export const modes = ["single", "gvs5h-v2", "single-budgeted", "single-best-of-n", "task-driven-raw", "pi-standard", "pi-gvs5h", "pi-task-driven", "pi-single-budgeted"] as const;
 export type Mode = typeof modes[number];
-const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type ThinkingLevel = typeof thinkingLevels[number];
 
 export interface CheckSpec {
@@ -97,7 +97,7 @@ export function record(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function keys(value: unknown, label: string, names: readonly string[]): Record<string, unknown> {
+export function keys(value: unknown, label: string, names: readonly string[]): Record<string, unknown> {
   const row = record(value, label);
   for (const key of Object.keys(row)) if (!names.includes(key)) throw new Error(`Unknown ${label} field ${key}`);
   return row;

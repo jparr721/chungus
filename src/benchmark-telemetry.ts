@@ -4,9 +4,6 @@ import { DatabaseSync } from "node:sqlite";
 import { accountInferenceEvents, asRecord } from "./usage.ts";
 import type { DispatchObservations, TokenMetric, UsageMetric } from "./usage.ts";
 
-export type LiveTokenMetric = TokenMetric;
-export type LiveMetric = UsageMetric;
-
 export interface LiveRunUsage {
   readonly source: "sqlite" | "jsonl";
   readonly dispatches?: DispatchObservations;
@@ -15,7 +12,7 @@ export interface LiveRunUsage {
   readonly callsSettled: number;
   /** Started calls without an end event; if runEnded, these are unresolved, not in flight. */
   readonly callsPending: number;
-  readonly tokens: Readonly<Record<LiveTokenMetric, LiveMetric>>;
+  readonly tokens: Readonly<Record<TokenMetric, UsageMetric>>;
   readonly billedSubtotalUsd: number;
   readonly estimatedSubtotalUsd: number;
   readonly billedCalls: number;

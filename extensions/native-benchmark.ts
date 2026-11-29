@@ -288,8 +288,12 @@ export const HARBOR_DIAGNOSTIC = Object.freeze({
   provider: "openai", model: "gpt-6-luna", thinking: "medium",
   // No default model-turn limit: both arms run until they finish unless --calls is given.
   calls: undefined as number | undefined,
-  task: "ludo-technologies__pyscn-500",
 });
+/** A run label safe in file names, Docker names and reports. */
+export function isVersionLabel(version: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(version);
+}
+
 export interface HarborDiagnosticHandle {
   readonly directory: string;
   readonly result: Promise<{ report: string }>;
@@ -328,7 +332,7 @@ export function startNativeHarborDiagnostic(options: {
   /** The OpenAI key Pi resolved from its own login; falls back to OPENAI_API_KEY. */
   apiKey?: string;
 }): HarborDiagnosticHandle {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(options.version) ||
+  if (!isVersionLabel(options.version) ||
       (options.calls !== undefined && (!Number.isSafeInteger(options.calls) || options.calls < 1)))
     throw new Error("Invalid diagnostic version or model-turn budget");
   const helper = "research/round2/benchmark/harbor_pair.py";
@@ -409,7 +413,7 @@ export function startNativeHarborBenchmark(options: {
   version: string; attempts: number; parallel: number; apiKey?: string; decisionKey?: string;
   onStage: (line: string) => void; confirm: (plan: HarborBenchmarkPlan) => Promise<boolean>;
 }): HarborDiagnosticHandle {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(options.version) || !Number.isSafeInteger(options.attempts) || options.attempts < 1 ||
+  if (!isVersionLabel(options.version) || !Number.isSafeInteger(options.attempts) || options.attempts < 1 ||
       !Number.isSafeInteger(options.parallel) || options.parallel < 1) throw new Error("Invalid version, attempts or parallelism");
   const helper = "research/round2/benchmark/harbor_benchmark.py";
   const root = benchmarkRoot(import.meta.dirname, [helper, "research/round2/benchmark/harbor_agent.py", "research/round2/benchmark/harbor-conditions.mjs",
