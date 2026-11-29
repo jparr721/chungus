@@ -12,6 +12,7 @@ import type { DecisionRanker } from "../decision.ts";
 import { BudgetExhausted, isBudgetStop, startRun, UnsupportedRun } from "../run.ts";
 import type { RunContext } from "../run.ts";
 import { assertOutside, atomicWrite, defaultRepositoryOutput, sha256 } from "../storage/runs.ts";
+import { loadSystemMap } from "../system-control/verify.ts";
 import { createRepositoryChecker } from "../verification/repository.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
 import { createPiRoleRunner, sessionForRole } from "./session.ts";
@@ -93,6 +94,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   const harborWorkspace = harbor ? await openHarborWorkspace(source, join(context.store.attempt, "workspace"), policy) : undefined;
   const workspace = harborWorkspace ?? await openRepository(source, join(context.store.attempt, "workspace"), policy);
   if (harborWorkspace?.prepared.paths.length) context.store.event("harbor_checkout_prepared", { ...harborWorkspace.prepared });
+  if (config.research?.systemControl) await loadSystemMap(config.research.systemControl.map, source);
   const rollbackEnabled = (mode === "pi-task-driven" || mode === "pi-single-budgeted") && config.research?.rollback !== false;
   const research = mode === "pi-task-driven" ? config.research : undefined;
   const contextPolicy = research?.context;

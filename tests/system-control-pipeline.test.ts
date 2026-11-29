@@ -1,0 +1,66 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type { TestContext } from "node:test";
+import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { parseConfig } from "../src/config.ts";
+import { startRepository } from "../src/pi/repository.ts";
+import { createPiSession } from "../src/pi/session.ts";
+import { git } from "../src/pi/workspace.ts";
+import { serializeMap } from "../src/system-control/map.ts";
+import type { MapEntry, MapHeader } from "../src/system-control/map.ts";
+import { trackedFiles } from "../src/system-control/tree.ts";
+
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "chungus-control-pipeline-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  const output = join(root, "runs");
+  const map = join(root, "map.jsonl");
+  await mkdir(repo);
+  await git(repo, ["init", "-q"]);
+  await writeFile(join(repo, "a.ts"), "export const a = 1;\n");
+  await writeFile(join(repo, "b.ts"), "export const b = 2;\n");
+  await git(repo, ["add", "."]);
+  await git(repo, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "fixture"]);
+  const base = (await git(repo, ["rev-parse", "HEAD"])).toString().trim();
+  const entries = (await trackedFiles(repo, base)).map(({ path, blob }): MapEntry => ({
+    path, blob, status: "described", purpose: `Purpose for ${path}`, behavior: [],
+    criticality: { level: "low", why: "fixture" }, assumptions: [], symbols: [], dependsOn: [], usedBy: [],
+  }));
+  const header: MapHeader = { kind: "chungus-system-map", version: 1, repository: "o/r", commit: base,
+    builder: "fixture/test", promptSha256: "f".repeat(64), files: entries.length, usage: null };
+  await writeFile(map, serializeMap(header, entries));
+  const provider = "system-control-fixture";
+  const faux = fauxProvider({ provider, models: [{ id: "model" }] });
+  const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
+    allowModelNetwork: false, refreshOnCreate: false });
+  runtime.registerNativeProvider(faux.provider);
+  const registry = new ModelRegistry(runtime);
+  const pi = createPiSession(registry, registry.find(provider, "model")!, "off");
+  return { repo, output, map, header, entries, faux, pi, provider };
+}
+
+test("the repository validates the whole base map before any inference", async t => {
+  const { repo, output, map, header, entries, faux, pi } = await fixture(t);
+  const config = parseConfig({ output, repo: { allowedPaths: ["*"] }, research: { systemControl: { map, localize: false } } });
+  for (const [text, reason] of [
+    [serializeMap({ ...header, commit: "e".repeat(40) }, entries), /base commit/],
+    [serializeMap(header, [{ ...entries[0]!, blob: "d".repeat(40) }, entries[1]!]), /blob.*a\.ts/i],
+    [serializeMap({ ...header, files: 1 }, [entries[0]!]), /missing.*b\.ts/i],
+  ] as const) {
+    await writeFile(map, text);
+    const result = await (await startRepository("pi-standard", config, { repo, task: "test", pi })).result;
+    assert.equal(result.state, "unsupported", JSON.stringify(result.summary));
+    assert.match(JSON.stringify(result.summary), reason);
+  }
+  assert.equal(faux.state.callCount, 0);
+  await writeFile(map, serializeMap(header, entries));
+  faux.setResponses([fauxAssistantMessage("Done.")]);
+  const result = await (await startRepository("pi-standard", config, { repo, task: "test", pi })).result;
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  assert.doesNotMatch(await readFile(join(result.directory, "events.jsonl"), "utf8"), /system_control_localized/);
+});

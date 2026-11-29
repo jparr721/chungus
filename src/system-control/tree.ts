@@ -74,7 +74,7 @@ async function* batchBlobs(repo: string, ids: Iterable<string>, sampleBytes = In
   } finally { await chunks.return?.(); }
 }
 
-export async function trackedFiles(repo: string, commit: string): Promise<TrackedFile[]> {
+export async function trackedFileBlobs(repo: string, commit: string): Promise<TreeFile[]> {
   if (!OBJECT_ID.test(commit) || (await git(repo, ["cat-file", "-t", commit])).toString().trim() !== "commit")
     throw new Error("Use an exact commit ID for a System Control inventory");
   const tree = gitPathRows(await git(repo, ["ls-tree", "-rlz", "--full-tree", commit]));
@@ -88,11 +88,15 @@ export async function trackedFiles(repo: string, commit: string): Promise<Tracke
       throw new Error("Unsupported Git tree entry");
     files.push({ path: repositoryPath(row.slice(tab + 1)), blob, bytes });
   }
+  return files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+}
+
+export async function trackedFiles(repo: string, commit: string): Promise<TrackedFile[]> {
+  const files = await trackedFileBlobs(repo, commit);
   const classifications = new Map<string, boolean>();
   for await (const [blob, sample] of batchBlobs(repo, files.map(file => file.blob), 8000))
     classifications.set(blob, sample.includes(0));
-  return files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
-    .map(file => ({ ...file, binary: classifications.get(file.blob)!, category: category(file.path) }));
+  return files.map(file => ({ ...file, binary: classifications.get(file.blob)!, category: category(file.path) }));
 }
 
 export async function readBlobs(repo: string, blobs: Iterable<string>): Promise<Map<string, Buffer>> {
