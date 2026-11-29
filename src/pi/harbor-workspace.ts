@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, realpath, rm } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import type { RepoPolicy } from "../config.ts";
-import { containsPath, git, gitPathRows, repositoryPath, WHOLE_REPOSITORY } from "./workspace.ts";
+import { containsPath, git, gitPathRows, repositoryPath, accessPolicy } from "./workspace.ts";
 import type { RepositorySource, RepositoryWorkspace } from "./workspace.ts";
 
 // Harbor already supplies the pinned Git object database and storage. A Git
@@ -46,13 +46,11 @@ export async function openHarborWorkspace(source: RepositorySource, destination:
   // A separate index never stages or changes the actual checkout.
   let files = new Map(original);
   let checkpoint: Map<string, Entry> | undefined;
-  const allowed = policy.allowedPaths.map(repositoryPath);
-  const protectedPaths = policy.protectedPaths.map(p => repositoryPath(p).normalize("NFKC").toLowerCase());
-  const protectedPath = (p: string) => protectedPaths.some(q => containsPath(q, p.normalize("NFKC").toLowerCase()));
+  const access = accessPolicy(policy);
+  const protectedPath = access.isProtected;
   function writable(path: string): string {
     const name = repositoryPath(path);
-    if (protectedPath(name) || protectedPaths.some(q => containsPath(name.normalize("NFKC").toLowerCase(), q)) ||
-        !allowed.some(p => p === WHOLE_REPOSITORY || containsPath(p, name))) throw new Error("File is outside the reviewed write policy");
+    if (access.touchesProtected(name) || !access.isAllowed(name)) throw new Error("File is outside the reviewed write policy");
     const prior = files.get(name) ?? original.get(name);
     if (prior && !regular(prior)) throw new Error("Base link and submodule entries are immutable");
     return name;

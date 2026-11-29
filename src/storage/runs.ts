@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
-import { mkdir, open, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { resolve, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Mode } from "../config.ts";
 
@@ -51,6 +51,22 @@ export async function atomicWrite(path: string, contents: string | Buffer): Prom
   const part = `${path}.${randomUUID()}.tmp`;
   await writeFile(part, contents, { flag: "wx", mode: 0o600, flush: true });
   await rename(part, path);
+}
+
+/** Throws `message` unless `path`, which need not exist yet, resolves outside `root` (a real path): the
+ * nearest existing ancestor's links are followed, so a link into the repository is still inside it. */
+export async function assertOutside(path: string, root: string, message: string): Promise<void> {
+  const target = resolve(path);
+  for (let existing = target; ; existing = dirname(existing)) {
+    const actual = await realpath(existing).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (actual === undefined) continue;
+    const distance = relative(root, resolve(actual, relative(existing, target)));
+    if (!isAbsolute(distance) && distance !== ".." && !distance.startsWith("../") && !distance.startsWith("..\\")) throw new Error(message);
+    return;
+  }
 }
 
 export function json(value: unknown): string {

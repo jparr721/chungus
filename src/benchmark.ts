@@ -4,7 +4,7 @@ import { keys, parseConfig, parseMode, requiredText } from "./config.ts";
 import type { Mode } from "./config.ts";
 import { resolveRepository } from "./pi/workspace.ts";
 import type { RunOutcome } from "./run.ts";
-import { atomicWrite, json, sha256 } from "./storage/runs.ts";
+import { assertOutside, atomicWrite, json, sha256 } from "./storage/runs.ts";
 import { accountInferenceEvents, tokenMetrics } from "./usage.ts";
 import type { DispatchObservations, TokenMetric } from "./usage.ts";
 import { readBenchmarkEvents } from "./benchmark-telemetry.ts";
@@ -218,24 +218,6 @@ async function immutableWrite(path: string, contents: Buffer | string): Promise<
   }
 }
 
-async function ensureOutsideRepo(output: string, repo: string): Promise<void> {
-  let existing = output;
-  for (;;) {
-    const actual = await realpath(existing).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return undefined;
-      throw error;
-    });
-    if (actual !== undefined) {
-      const path = relative(repo, resolve(actual, relative(existing, output)));
-      if (!isAbsolute(path) && path !== ".." && !path.startsWith("../") && !path.startsWith("..\\")) {
-        throw new Error("Benchmark output must be outside the source repository");
-      }
-      return;
-    }
-    existing = dirname(existing);
-  }
-}
-
 async function prepare(options: BenchmarkOptions) {
   const manifest = await loadBenchmarkManifest(options.manifestFile);
   if (manifest.graderId !== options.graderId) throw new Error("Benchmark grader identity does not match manifest");
@@ -252,7 +234,7 @@ async function prepare(options: BenchmarkOptions) {
     const repo = item.repo === undefined ? undefined : await resolveRepository(fromManifest(item.repo));
     if (repo) {
       if (repo.base !== item.baseCommit) throw new Error(`Repository base changed for ${item.id}`);
-      await ensureOutsideRepo(output, repo.root);
+      await assertOutside(output, repo.root, "Benchmark output must be outside the source repository");
     }
     const task: PublicTask = { id: item.id, taskFile, taskSha256, ...(repo ? { repo: repo.root, baseCommit: repo.base } : {}) };
     tasks.push({ task, content, privateTask: { ...task, expectedCandidateSha256: item.expectedCandidateSha256 } });

@@ -1,4 +1,4 @@
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
@@ -11,7 +11,7 @@ import { chooseEffort, createDecisionRanker, prefers } from "../decision.ts";
 import type { DecisionRanker } from "../decision.ts";
 import { BudgetExhausted, isBudgetStop, startRun, UnsupportedRun } from "../run.ts";
 import type { RunContext } from "../run.ts";
-import { atomicWrite, defaultRepositoryOutput, sha256 } from "../storage/runs.ts";
+import { assertOutside, atomicWrite, defaultRepositoryOutput, sha256 } from "../storage/runs.ts";
 import { createRepositoryChecker } from "../verification/repository.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
 import { createPiRoleRunner, sessionForRole } from "./session.ts";
@@ -35,23 +35,9 @@ interface RepositoryOptions {
 }
 
 async function repositoryOutput(config: Config, repo: string): Promise<string> {
-  const root = await realpath(repo);
   const output = resolve(config.output === "runs" ? defaultRepositoryOutput() : config.output);
-  let current = output;
-  for (;;) {
-    const existing = await realpath(current).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return undefined;
-      throw error;
-    });
-    if (existing) {
-      const distance = relative(root, resolve(existing, relative(current, output)));
-      if (!isAbsolute(distance) && distance !== ".." && !distance.startsWith("../")) {
-        throw new Error("Run output must be outside the repository");
-      }
-      return output;
-    }
-    current = resolve(current, "..");
-  }
+  await assertOutside(output, await realpath(repo), "Run output must be outside the repository");
+  return output;
 }
 
 function parseReply(text: string, role: string): Record<string, unknown> {

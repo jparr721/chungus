@@ -118,6 +118,21 @@ export function containsPath(parent: string, child: string): boolean {
   return parent === child || child.startsWith(parent + "/");
 }
 
+/** The reviewed access policy, shared by the local and Harbor workspaces. Protected paths are compared case-
+ * and compatibility-insensitively, so a differently spelled path cannot get around them. Reads and listings
+ * refuse paths inside a protected path; writes must be inside an allowed path and may neither be inside a
+ * protected path nor contain one. */
+export function accessPolicy(policy: Pick<RepoPolicy, "allowedPaths" | "protectedPaths">) {
+  const allowed = policy.allowedPaths.map(repositoryPath);
+  const protectedPaths = policy.protectedPaths.map((path) => portable(repositoryPath(path)));
+  const isProtected = (name: string) => protectedPaths.some((entry) => containsPath(entry, portable(name)));
+  return {
+    isAllowed: (name: string) => allowed.some((entry) => entry === WHOLE_REPOSITORY || containsPath(entry, name)),
+    isProtected,
+    touchesProtected: (name: string) => isProtected(name) || protectedPaths.some((entry) => containsPath(portable(name), entry)),
+  };
+}
+
 function containsDirectory(parent: string, child: string): boolean {
   const suffix = relative(parent, child);
   return !suffix || (!isAbsolute(suffix) && suffix !== ".." && !suffix.startsWith(".." + sep));
@@ -466,8 +481,7 @@ export async function openRepository(
   if (containsDirectory(portable(sourceRoot), portable(directory))) {
     throw new Error("The repository artifact directory must be outside the source checkout");
   }
-  const allowed = policy.allowedPaths.map(repositoryPath);
-  const protectedPaths = policy.protectedPaths.map((path) => portable(repositoryPath(path)));
+  const access = accessPolicy(policy);
   await mkdir(dirname(directory), { recursive: true, mode: 0o700 });
   await mkdir(directory, { mode: 0o700 });
   // All content lives in a private immutable blob store, inaccessible through
@@ -495,15 +509,11 @@ export async function openRepository(
     pending = next.catch(() => undefined);
     return next;
   }
-  function isProtected(path: string): boolean {
-    return protectedPaths.some((entry) => containsPath(entry, portable(path)));
-  }
+  const isProtected = access.isProtected;
   function writePath(path: string): string {
     const name = repositoryPath(path);
-    if (isProtected(name) || protectedPaths.some((entry) => containsPath(portable(name), entry))) {
-      throw new Error("The repository path is protected");
-    }
-    if (!allowed.some((entry) => entry === WHOLE_REPOSITORY || containsPath(entry, name))) throw new Error("The repository path is outside the write policy");
+    if (access.touchesProtected(name)) throw new Error("The repository path is protected");
+    if (!access.isAllowed(name)) throw new Error("The repository path is outside the write policy");
     const existing = files.get(name);
     if (existing && !regular(existing)) throw new Error("Base link and submodule entries are immutable");
     return name;

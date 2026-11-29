@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import { openRepository, resolveRepository } from "../src/pi/workspace.ts";
+import { openRepository, resolveRepository, WHOLE_REPOSITORY, accessPolicy } from "../src/pi/workspace.ts";
 import type { RepositoryArchive } from "../src/pi/workspace.ts";
 import { sha256, sha256File } from "../src/storage/runs.ts";
 
@@ -210,4 +210,25 @@ test("large frozen artifacts use streaming hashes with no default size ceiling",
   assert.equal(await sha256File(path), sha256(body));
   assert.equal(await sha256File(path, 10 * 1024 * 1024 * 1024), sha256(body));
   await assert.rejects(sha256File(path, 4 * 1024 * 1024), /storage budget/);
+});
+
+test("one access policy for both workspaces: allowed containment, protected reads, protected writes in both directions, case-folded", () => {
+  const policy = accessPolicy({ allowedPaths: ["src", "docs/guide.md"], protectedPaths: ["src/Secrets", "tests"] });
+  assert.equal(policy.isAllowed("src/a.ts"), true);
+  assert.equal(policy.isAllowed("src"), true);
+  assert.equal(policy.isAllowed("srcx/a.ts"), false, "a sibling with a common prefix is not inside");
+  assert.equal(policy.isAllowed("docs/guide.md"), true);
+  assert.equal(policy.isAllowed("docs/other.md"), false);
+  assert.equal(policy.isProtected("src/secrets/key.txt"), true, "inside a protected path, compared case-insensitively");
+  assert.equal(policy.isProtected("SRC/ＳＥＣＲＥＴＳ/key.txt"), true, "compatibility forms fold too");
+  assert.equal(policy.isProtected("src"), false, "reads and listings of a parent stay possible");
+  assert.equal(policy.touchesProtected("src"), true, "but a write to a path containing a protected path is refused");
+  assert.equal(policy.touchesProtected("src/secrets/key.txt"), true);
+  assert.equal(policy.touchesProtected("src/other.ts"), false);
+  assert.equal(policy.isProtected("src/other.ts"), false);
+  assert.equal(policy.isProtected("Tests"), true);
+  const whole = accessPolicy({ allowedPaths: [WHOLE_REPOSITORY], protectedPaths: [] });
+  assert.equal(whole.isAllowed("any/path/at/all.txt"), true);
+  assert.equal(whole.isProtected("any/path/at/all.txt"), false);
+  assert.equal(whole.touchesProtected("any/path/at/all.txt"), false);
 });
