@@ -40,10 +40,6 @@ async function repositoryOutput(config: Config, repo: string): Promise<string> {
   return output;
 }
 
-function parseReply(text: string, role: string): Record<string, unknown> {
-  return parseModelJson(text, role);
-}
-
 function field(reply: Record<string, unknown>, name: string): string {
   const value = reply[name];
   if (typeof value !== "string") throw new ModelProtocolError(`Role reply requires a ${name} string`);
@@ -126,10 +122,11 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     context.store.event("context_artifact", { role, id: artifact.id, lastCheckedCandidate: checkedDigest ?? null, ...origin });
   }
 
-  async function ledger(phase: string) {
-    await context.ledger({ "task.md": task, "plan.md": plan, "notes.md": notes,
-      "tasks.json": JSON.stringify(tasks, null, 2) }, { phase, rounds });
+  async function writeLedger(phase: string, state: { plan: string; notes: string; tasks: unknown }) {
+    await context.ledger({ "task.md": task, "plan.md": state.plan, "notes.md": state.notes,
+      "tasks.json": JSON.stringify(state.tasks, null, 2) }, { phase, rounds });
   }
+  function ledger(phase: string) { return writeLedger(phase, { plan, notes, tasks }); }
 
   async function runChecks(label: "baseline" | "candidate", digest: string): Promise<readonly RepoCheckResult[]> {
     if (!checker || !policy.checks.length) return [];
@@ -268,17 +265,17 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   };
 
   async function scaffold(): Promise<string> {
-    const planned = parseReply(await call("planner", `${task}\nReturn {"plan":"strategy","tasks":["task"]}. Read only.`, false, host), "planner");
+    const planned = parseModelJson(await call("planner", `${task}\nReturn {"plan":"strategy","tasks":["task"]}. Read only.`, false, host), "planner");
     plan = bounded(field(planned, "plan"), 4000);
     tasks = parseGvs5hTasks(planned);
     await ledger("planner");
-    const brainstorm = parseReply(await call("brainstormer", `${modelContext()}\nReturn {"notes":"alternative approaches and pitfalls"}. Read only.`, false, host), "brainstormer");
+    const brainstorm = parseModelJson(await call("brainstormer", `${modelContext()}\nReturn {"notes":"alternative approaches and pitfalls"}. Read only.`, false, host), "brainstormer");
     notes = bounded(field(brainstorm, "notes"), 8000);
     await ledger("brainstormer");
     let previous = "";
     let termination = "round_limit";
     for (;;) {
-      const next = parseReply(await call("manager", `${modelContext()}\nReturn {"action":"continue" or "done","next":"one concrete task, or empty if done","tasks":["remaining task"]}. Read only.`, false, host), "manager");
+      const next = parseModelJson(await call("manager", `${modelContext()}\nReturn {"action":"continue" or "done","next":"one concrete task, or empty if done","tasks":["remaining task"]}. Read only.`, false, host), "manager");
       if (next.action !== "continue" && next.action !== "done") throw new ModelProtocolError("Invalid manager action");
       tasks = parseGvs5hTasks(next);
       const assignment = field(next, "next").trim();
@@ -294,11 +291,11 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
       }
       previous = work.toLowerCase();
       const role = `worker:${++rounds}`;
-      acceptNotes(parseReply(await call(role, `${modelContext()}\nWork on ${JSON.stringify(work)}. Edit via tools. Return {"notes":"replacement notes","summary":"what changed"}.`, true, host), "worker"));
+      acceptNotes(parseModelJson(await call(role, `${modelContext()}\nWork on ${JSON.stringify(work)}. Edit via tools. Return {"notes":"replacement notes","summary":"what changed"}.`, true, host), "worker"));
       await ledger(role);
       await checkCandidate(role);
     }
-    acceptNotes(parseReply(await call("finalizer", `${modelContext()}\nFinish the candidate using tools. Return {"notes":"replacement notes","summary":"changes"}.`, true, host), "finalizer"));
+    acceptNotes(parseModelJson(await call("finalizer", `${modelContext()}\nFinish the candidate using tools. Return {"notes":"replacement notes","summary":"changes"}.`, true, host), "finalizer"));
     await ledger("finalizer");
     await checkCandidate("finalizer");
     return termination;
@@ -350,7 +347,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
       if (termination !== "routed_standard") {
         // Task-driven scheduling ends on its own once every task is reported done or has used its bounded retries.
         const result = await runTaskDriven(task, config.maxRounds ?? Infinity, candidate(), context.signal, {
-          async call(role, prompt, writable, focus) { return parseReply(await call(role, prompt, writable, host, focus), role); },
+          async call(role, prompt, writable, focus) { return parseModelJson(await call(role, prompt, writable, host, focus), role); },
           async check(role) { await checkCandidate(role); return candidate(); },
           rank,
           async artifact(artifact) { await retain(artifact, "handoff"); },
@@ -361,8 +358,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
           ...(rollbackEnabled ? { async restore() { if (await restorePublicValid()) return candidate(); } } : {}),
           async checkpoint(phase, state) {
             rounds = state.rounds;
-            await context.ledger({ "task.md": task, "plan.md": state.plan, "notes.md": state.notes,
-              "tasks.json": JSON.stringify(state.tasks, null, 2) }, { phase, rounds });
+            await writeLedger(phase, state);
           },
         }, research);
         termination = result.termination;
