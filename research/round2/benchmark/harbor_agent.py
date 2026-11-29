@@ -69,7 +69,7 @@ class ChungusPi(Pi):
         if calls is not None and (type(calls) is not int or calls < 1):
             raise ValueError("A model-call budget, if given, must be a positive integer")
         scope_bytes = (self.package_root / "research/round2/benchmark/swe-rebench-control-cohort.json").read_bytes()
-        if hashlib.sha256(scope_bytes).hexdigest() != "e5896a29596d4ce412fa22a8aaf057a9ceeab64d29d448fd3c401277b8adaf8d":
+        if hashlib.sha256(scope_bytes).hexdigest() != "bde5dbaa38d029b52547a3a52e5b67e4254094c0728b3a98eb136a89c6b2c995":
             raise ValueError("Reviewed task scope changed")
         scope = json.loads(scope_bytes)
         self.task = next((row for row in scope["tasks"] if row["id"] == task_id), None)
@@ -103,7 +103,7 @@ class ChungusPi(Pi):
                     f" && cd {shlex.quote(REMOTE)} && bun install --frozen-lockfile --ignore-scripts")
 
     async def run(self, instruction, environment, context):
-        if hashlib.sha256(instruction.encode()).hexdigest() != self.task["statementSha256"]:
+        if hashlib.sha256(instruction.encode()).hexdigest() != self.task["instructionSha256"]:
             raise ValueError("Instruction differs from the reviewed task statement")
         repo = (await self.exec_as_agent(environment, command="git rev-parse --show-toplevel")).stdout.strip()
         if not repo.startswith("/") or not repo or "\n" in repo:

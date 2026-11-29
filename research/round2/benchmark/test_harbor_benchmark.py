@@ -1,6 +1,6 @@
 """Full-benchmark runner checks only; no trial, container or provider calls."""
 import asyncio
-import json
+import hashlib
 import os
 from pathlib import Path
 import tempfile
@@ -107,16 +107,20 @@ class RunnerTest(unittest.TestCase):
         self.assertAlmostEqual(comparison["solveRateDifference"], -1.0)
 
 
+def sha256(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 class ChungusAgentTest(unittest.TestCase):
-    def test_any_reviewed_task_mode_and_configuration_with_only_the_decision_key_forwarded(self):
-        scope = json.loads((ROOT / "research/round2/benchmark/swe-rebench-control-cohort.json").read_text())
-        task = next(row for row in scope["tasks"] if row["id"] == "vuejs__core-14877")
+    def run_reviewed(self, instruction, **row):
+        """Run the agent on a reviewed cohort task, its row updated with `row`; return its exec calls and uploads."""
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-openai", "TYPESAFE_API_KEY": "fixture-typesafe", "OTHER_SECRET": "x"}):
             config = Path(directory) / "entry.json"
             config.write_text('{"research": {}}')
             agent = ChungusPi(logs_dir=Path(directory) / "logs", model_name=MODEL, version=PI_VERSION, reasoning_effort="medium",
-                              package_root=ROOT, version_label="fixture", calls=None, task_id=task["id"], base_commit="b" * 40,
+                              package_root=ROOT, version_label="fixture", calls=None, task_id="vuejs__core-14877", base_commit="b" * 40,
                               mode="pi-gvs5h", condition="entry", config_file=config, decision_key_env="TYPESAFE_API_KEY")
+            agent.task = {**agent.task, **row}
             calls, uploads = [], []
 
             async def exec_as_agent(_self, _environment, command, cwd=None, env=None, **_kwargs):
@@ -126,18 +130,30 @@ class ChungusAgentTest(unittest.TestCase):
             async def upload(_self, _environment, content, remote_path, filename):
                 uploads.append((remote_path, content))
 
-            instruction = "x"
-            with mock.patch.object(ChungusPi, "exec_as_agent", exec_as_agent), mock.patch.object(ChungusPi, "_upload_config_text", upload), \
-                    mock.patch("harbor_agent.hashlib.sha256", return_value=SimpleNamespace(hexdigest=lambda: task["statementSha256"])):
+            with mock.patch.object(ChungusPi, "exec_as_agent", exec_as_agent), mock.patch.object(ChungusPi, "_upload_config_text", upload):
                 asyncio.run(agent.run(instruction, SimpleNamespace(), None))
-            run, env = next((command, env) for command, env in calls if "harbor-diagnostic.js" in command)
-            for expected in ("--task-id vuejs__core-14877", "--base " + "b" * 40, "--mode pi-gvs5h", "--condition entry",
-                             "--config /tmp/chungus-diagnostic/condition.json"):
-                self.assertIn(expected, run)
-            self.assertNotIn("--calls", run)
-            self.assertEqual(env["TYPESAFE_API_KEY"], "fixture-typesafe")
-            self.assertNotIn("OTHER_SECRET", env)
-            self.assertIn(("/tmp/chungus-diagnostic/condition.json", '{"research": {}}'), uploads)
+        return calls, uploads
+
+    def test_any_reviewed_task_mode_and_configuration_with_only_the_decision_key_forwarded(self):
+        calls, uploads = self.run_reviewed("x", instructionSha256=sha256("x"))
+        run, env = next((command, env) for command, env in calls if "harbor-diagnostic.js" in command)
+        for expected in ("--task-id vuejs__core-14877", "--base " + "b" * 40, "--mode pi-gvs5h", "--condition entry",
+                         "--config /tmp/chungus-diagnostic/condition.json"):
+            self.assertIn(expected, run)
+        self.assertNotIn("--calls", run)
+        self.assertEqual(env["TYPESAFE_API_KEY"], "fixture-typesafe")
+        self.assertNotIn("OTHER_SECRET", env)
+        self.assertIn(("/tmp/chungus-diagnostic/condition.json", '{"research": {}}'), uploads)
+        self.assertIn(("/tmp/chungus-diagnostic/task.md", "x"), uploads)
+
+    def test_the_instruction_harbor_passes_is_checked_not_the_raw_task_file(self):
+        # Harbor reads instruction.md as text, so a CRLF file reaches the agent with LF line endings.
+        instruction = "line one\nline two\n"
+        row = {"statementSha256": sha256(instruction.replace("\n", "\r\n")), "instructionSha256": sha256(instruction)}
+        calls, _ = self.run_reviewed(instruction, **row)
+        self.assertTrue(any("harbor-diagnostic.js" in command for command, _ in calls))
+        with self.assertRaisesRegex(ValueError, "^Instruction differs from the reviewed task statement$"):
+            self.run_reviewed(instruction.replace("\n", "\r\n"), **row)
 
 
 if __name__ == "__main__":

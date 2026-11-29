@@ -22,7 +22,15 @@ export const diagnosticTask = Object.freeze({
   model: "openai/gpt-6-luna",
   thinking: "medium",
 });
-const scopeSha256 = "e5896a29596d4ce412fa22a8aaf057a9ceeab64d29d448fd3c401277b8adaf8d";
+const scopeSha256 = "bde5dbaa38d029b52547a3a52e5b67e4254094c0728b3a98eb136a89c6b2c995";
+
+/** Harbor passes the agent `Task.instruction`, which reads instruction.md as text (CRLF arrives as LF),
+ * so check that text's reviewed hash, not the raw file's `statementSha256`. */
+export function requireReviewedInstruction(scope: { tasks: readonly { id: string; instructionSha256: string }[] },
+    taskId: string, task: string): void {
+  const expected = scope.tasks.find(row => row.id === taskId);
+  if (!expected || sha256(task) !== expected.instructionSha256) throw new Error("Task statement differs from the reviewed cohort");
+}
 
 /** Chungus counts uncached input and both cache categories separately; Harbor
  * counts all of those as input. Reasoning is already part of output. */
@@ -99,10 +107,8 @@ async function main() {
   const root = resolve(import.meta.dirname, "../..");
   const scopeBytes = await readFile(join(root, "research/round2/benchmark/swe-rebench-control-cohort.json"));
   if (sha256(scopeBytes) !== scopeSha256) throw new Error("Frozen ordinary task scope changed");
-  const scope = JSON.parse(scopeBytes.toString("utf8"));
-  const expected = scope.tasks.find((row: { id: string }) => row.id === taskId);
   const task = await readFile(values.task, "utf8");
-  if (!expected || sha256(task) !== expected.statementSha256) throw new Error("Task statement differs from the reviewed cohort");
+  requireReviewedInstruction(JSON.parse(scopeBytes.toString("utf8")), taskId, task);
   const logs = resolve(values.logs);
   await mkdir(logs, { recursive: true, mode: 0o700 });
   const config = values.config

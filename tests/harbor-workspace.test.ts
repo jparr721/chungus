@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { openHarborWorkspace, resolveHarborRepository } from "../src/pi/harbor-workspace.ts";
-import { decisionOutcomes, diagnosticUsage, preserveRunEvidence } from "../src/harbor-diagnostic.ts";
+import { decisionOutcomes, diagnosticUsage, preserveRunEvidence, requireReviewedInstruction } from "../src/harbor-diagnostic.ts";
+import { sha256 } from "../src/storage/runs.ts";
 
 test("Harbor preserves large trees, ordinary file changes and immutable nonregular entries", async t => {
   const root = await mkdtemp(join(tmpdir(), "chungus-native-harbor-"));
@@ -69,6 +70,16 @@ test("diagnostic usage reports cache-inclusive input and leaves unknown cost unk
   const unknown = structuredClone(events) as any[];
   delete unknown[2].usage.estimatedUsd;
   assert.equal(diagnosticUsage(unknown)?.costUsd, null);
+});
+
+test("the diagnostic checks the instruction Harbor passes, not the raw task file", () => {
+  // Harbor reads instruction.md as text, so a CRLF file reaches the agent with LF line endings.
+  const instruction = "line one\nline two\n", raw = instruction.replaceAll("\n", "\r\n");
+  const scope = { tasks: [{ id: "task", statementSha256: sha256(raw), instructionSha256: sha256(instruction) }] };
+  requireReviewedInstruction(scope, "task", instruction);
+  const refused = { message: "Task statement differs from the reviewed cohort" };
+  assert.throws(() => requireReviewedInstruction(scope, "task", raw), refused);
+  assert.throws(() => requireReviewedInstruction(scope, "other", instruction), refused);
 });
 
 test("a whole-repository write policy allows new top-level files in both workspaces, protected paths still apply", async t => {

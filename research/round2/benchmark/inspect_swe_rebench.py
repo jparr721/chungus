@@ -164,6 +164,8 @@ def inspect(root):
             "harborTaskChecksum": checksum,
             "taskSha256": tree_digest(path),
             "statementSha256": sha(read_regular(path / "instruction.md")),
+            # What agents receive: Harbor reads the file as text, so CRLF line endings arrive as LF.
+            "instructionSha256": sha(official.instruction.encode("utf-8")),
             "verifierSha256": tree_digest(path / "tests"),
         })
     if languages != LANGUAGES or not NETWORK_REQUIRED.issubset({task["id"] for task in tasks}):
