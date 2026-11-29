@@ -181,9 +181,9 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       if (effort !== undefined && (!maintainer || !thinkingLevel))
         throw new Error("Use a supported thinking level with --map-maintainer");
       let systemControl: HarborSystemControlOptions | undefined;
-      if (builder) {
+      if (builder !== undefined) {
         builderKey(builder);
-        const maintain = maintainer ? modelParts(maintainer) : undefined;
+        const maintain = maintainer === undefined ? undefined : modelParts(maintainer);
         if (maintain && maintain[0] !== "openai") throw new Error("Harbor map maintenance uses an OpenAI model");
         systemControl = { builder, ...(variant === undefined ? {} : { variant }),
           ...(maintain === undefined ? {} : { maintain: { provider: maintain[0], id: maintain[1], ...(thinkingLevel ? { thinkingLevel } : {}) } }),

@@ -17,6 +17,7 @@ import re
 import shutil
 import signal
 import subprocess
+from urllib.parse import quote
 from uuid import uuid4
 import warnings
 
@@ -67,8 +68,15 @@ def map_inputs(scope, inventory, system_control, maps_dir):
     if system_control is None:
         return {}, {}
     builder = system_control.get("builder", "")
-    if not re.fullmatch(r"none|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", builder):
-        raise ValueError("Select a System Control builder as provider/model or none")
+    if builder == "none":
+        filename = "none.jsonl"
+    else:
+        provider, _, model = builder.partition("/")
+        segments = model.split("/")
+        if (not re.fullmatch(r"[A-Za-z0-9_.-]+", provider) or provider in (".", "..")
+                or any(not re.fullmatch(r"[A-Za-z0-9_.:@+~-]+", part) or part in (".", "..") for part in segments)):
+            raise ValueError("Select a System Control builder as provider/model or none")
+        filename = f"{provider}__{quote(model, safe='')}.jsonl"
     if system_control.get("variant", "plain") not in ("plain", "criticality"):
         raise ValueError("System Control map variant must be plain or criticality")
     maintain = system_control.get("maintain")
@@ -79,7 +87,7 @@ def map_inputs(scope, inventory, system_control, maps_dir):
     for row in scope["tasks"]:
         task_id = row["id"]
         repository, commit = inventory[task_id]["repository"], inventory[task_id]["baseCommit"]
-        key = Path(repository.replace("/", "__")) / commit / (builder.replace("/", "__") + ".jsonl")
+        key = Path(repository.replace("/", "__")) / commit / filename
         source = directory / key
         if source.is_symlink() or not source.is_file():
             raise ValueError(f"Missing System Control map for {task_id} ({repository}@{commit}, {builder}): {source}")
@@ -219,9 +227,12 @@ def saved_result(config):
     path = config.trials_dir / config.trial_name / "result.json"
     try:
         result = json.loads(path.read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
         return None  # The process may have stopped while writing its receipt.
-    if (result.get("exception_info") or {}).get("exception_type") == "CancelledError":
+    if not isinstance(result, dict):
+        return None
+    error = result.get("exception_info")
+    if isinstance(error, dict) and error.get("exception_type") == "CancelledError":
         return None
     return result
 

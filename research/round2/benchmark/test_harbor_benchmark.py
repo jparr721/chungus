@@ -146,6 +146,22 @@ class RunnerTest(unittest.TestCase):
                     asyncio.run(run_live(root, 9))
                 trials.assert_not_called()
 
+    def test_map_lookup_uses_the_pi_cache_path_for_namespaced_model_ids(self):
+        from harbor_benchmark import map_inputs
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            commit = "a" * 40
+            filename = "openrouter__anthropic%2Fclaude-sonnet-5.jsonl"
+            path = root / "o__r" / commit / filename
+            path.parent.mkdir(parents=True)
+            path.write_text("fixture")
+            scope = {"tasks": [{"id": "task"}]}
+            inventory = {"task": {"repository": "o/r", "baseCommit": commit}}
+            sources, paths = map_inputs(scope, inventory, {"builder": "openrouter/anthropic/claude-sonnet-5"}, root)
+            self.assertEqual(paths["task"], f"maps/o__r/{commit}/{filename}")
+            self.assertEqual(sources[paths["task"]]["source"], str(path.resolve()))
+
     def test_prepare_refuses_to_freeze_a_missing_map_before_creating_a_run(self):
         from harbor_benchmark import prepare
 
