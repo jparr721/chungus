@@ -6,6 +6,7 @@ import { access, mkdir, readFile, readdir, realpath, stat } from "node:fs/promis
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import { launch } from "../src/application.ts";
 import { runBenchmark } from "../src/benchmark.ts";
@@ -116,11 +117,14 @@ export interface HelperExit { readonly code: number | null; readonly lastLine: s
 export function runHelper(command: string, args: readonly string[], options: {
   cwd: string; env: NodeJS.ProcessEnv; signal: AbortSignal; launchMessage: string;
   onStdout?: (line: string) => void; onStderr?: (line: string) => void; rejectOnAbort?: boolean;
+  isolatedProcessGroup?: boolean;
 }): Promise<HelperExit> {
   const { signal } = options;
   return new Promise((resolvePromise, reject) => {
     if (options.rejectOnAbort !== false && signal.aborted) { reject(signal.reason); return; }
-    const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"] });
+    const isolated = options.isolatedProcessGroup === true && process.platform !== "win32";
+    const child = spawn(command, args, { cwd: options.cwd, env: options.env, detached: isolated,
+      stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "", stderr = "", stderrTail = "", lastLine = "", launchError: Error | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deliver = (line: string, error: boolean) => {
@@ -139,13 +143,20 @@ export function runHelper(command: string, args: readonly string[], options: {
       stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4096);
       stderr = split(stderr, chunk, true);
     });
-    const cancel = () => { child.kill("SIGTERM"); timer = setTimeout(() => child.kill("SIGKILL"), 35000).unref(); };
+    const forceStop = () => {
+      if (isolated && child.pid !== undefined) {
+        try { process.kill(-child.pid, "SIGKILL"); return; } catch { /* The group may have exited. */ }
+      }
+      child.kill("SIGKILL");
+    };
+    const cancel = () => { child.kill("SIGTERM"); timer = setTimeout(forceStop, 35000).unref(); };
     signal.addEventListener("abort", cancel, { once: true });
     if (signal.aborted) cancel();
     child.once("error", error => { launchError = error; });
     child.once("close", code => {
       signal.removeEventListener("abort", cancel);
       if (timer) clearTimeout(timer);
+      if (timer && isolated) forceStop();
       if (stdout) deliver(stdout, false);
       if (stderr) deliver(stderr, true);
       if (launchError) reject(new Error(`${options.launchMessage}: ${launchError.message}`, { cause: launchError }));
@@ -153,6 +164,44 @@ export function runHelper(command: string, args: readonly string[], options: {
       else resolvePromise({ code, lastLine, stderrTail });
     });
   });
+}
+
+/** Supervise a Harbor phase independently of trial progress. Two failed probes interrupt the phase. */
+export async function runWithHarborDockerWatch<T>(signal: AbortSignal, run: (signal: AbortSignal) => Promise<T>,
+  probe: (signal: AbortSignal) => Promise<unknown>, intervalMs = 15_000): Promise<T> {
+  const outage = new AbortController();
+  const finished = new AbortController();
+  const runSignal = AbortSignal.any([signal, outage.signal]);
+  const watchSignal = AbortSignal.any([runSignal, finished.signal]);
+  const watch = async () => {
+    let failures = 0;
+    try {
+      while (!watchSignal.aborted) {
+        await delay(intervalMs, undefined, { signal: watchSignal });
+        try {
+          await probe(watchSignal);
+          failures = 0;
+        } catch {
+          if (watchSignal.aborted) return;
+          if (++failures === 2) {
+            outage.abort(new Error("Benchmark paused because Docker stopped responding. After Docker recovers, use /chungus benchmark swe-rebench resume."));
+          }
+        }
+      }
+    } catch (error) {
+      if (!watchSignal.aborted) outage.abort(error);
+    }
+  };
+  const watcher = watch();
+  try {
+    runSignal.throwIfAborted();
+    const result = await run(runSignal);
+    runSignal.throwIfAborted();
+    return result;
+  } finally {
+    finished.abort();
+    await watcher;
+  }
 }
 
 const DOCKER_UNAVAILABLE = "Docker is not accessible to the Pi process";
@@ -390,7 +439,9 @@ function harborMapArgs(control: HarborSystemControlOptions | undefined): string[
 }
 
 export interface HarborBenchmarkPlan { readonly tasks: number; readonly conditions: number; readonly attempts: number; readonly trials: number }
-export interface HarborBenchmarkResume { readonly version: string; readonly parallel: number; readonly remaining: number }
+export interface HarborBenchmarkResume {
+  readonly version: string; readonly parallel: number; readonly remaining: number; readonly controlsPending?: true;
+}
 type BenchmarkPhaseRunner = (phase: DiagnosticPhase | "resume" | "report", args: readonly string[], env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<string>;
 
 /** The trial count the user confirms must be exactly what preparation froze. */
@@ -432,15 +483,22 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
     try { plan = JSON.parse(reply); } catch { /* Validate the reply below. */ }
     signal.throwIfAborted();
     if (!plan || typeof plan.version !== "string" || !isVersionLabel(plan.version) || !Number.isSafeInteger(plan.parallel) || plan.parallel < 1 ||
-        !Number.isSafeInteger(plan.remaining) || plan.remaining < 0)
+        !Number.isSafeInteger(plan.remaining) || plan.remaining < 0 ||
+        (plan.controlsPending !== undefined && plan.controlsPending !== true))
       throw new Error("Benchmark resumption did not report a valid plan. No paid attempts started.");
     parallel = options.parallel ?? plan.parallel;
-    if (plan.remaining === 0) {
+    if (plan.remaining === 0 && !plan.controlsPending) {
       await run("report", output, env, signal);
       return "finished";
     }
     if (!await options.confirm({ ...plan, parallel })) return "declined";
-    onStage(`Resuming ${plan.remaining} pending benchmark trials.`);
+    signal.throwIfAborted();
+    if (plan.controlsPending) {
+      onStage("Resuming the official controls (no model calls)");
+      await run("controls", [...output, "--parallel", String(parallel)], env, signal);
+    }
+    onStage(plan.controlsPending ? "Controls finished. Starting the paid benchmark trials."
+      : `Resuming ${plan.remaining} pending benchmark trials.`);
   } else {
     onStage("Preparing every reviewed task and configuration (no model calls)");
     const plan = benchmarkPlan(await run("prepare", [...output, "--release", options.release, "--version", options.version,
@@ -470,10 +528,15 @@ function launchHarborBenchmark(directory: string, options: BenchmarkStart & Benc
     const outcome = await runHarborBenchmarkPhases({ ...options, directory, environment: process.env, openaiKey: options.apiKey,
       signal: controller.signal,
       async run(phase, args, env, signal) {
-        const exit = await runHelper(python, ["-B", join(root, helper), phase, ...args], { cwd: root, env, signal,
-          launchMessage: "Could not start the Harbor benchmark", onStdout(line) {
+        const run = (phaseSignal: AbortSignal) => runHelper(python, ["-B", join(root, helper), phase, ...args], {
+          cwd: root, env, signal: phaseSignal, isolatedProcessGroup: true, launchMessage: "Could not start the Harbor benchmark", onStdout(line) {
             if (/^(control |controls: |trial \d+\/\d+ |trial \S+ could not run|report: )/.test(line.trim())) options.onStage(textLine(line));
           } });
+        const exit = phase === "controls" || phase === "live"
+          ? await runWithHarborDockerWatch(signal, run, probeSignal => promisify(execFile)(
+            "docker", ["info", "--format", "{{.ServerVersion}}"],
+            { env: preparationEnvironment(env), signal: probeSignal, timeout: 15_000, killSignal: "SIGKILL" }))
+          : await run(signal);
         if (exit.stderrTail.includes(DOCKER_UNAVAILABLE)) throw new Error("Docker is not accessible to Pi. No paid attempts started.");
         if (exit.code !== 0)
           throw new Error(`Harbor benchmark ${phase} failed: ${textLine(exit.stderrTail.split("\n").filter(Boolean).at(-1) ?? "see the run directory")}`);

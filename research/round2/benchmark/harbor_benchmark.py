@@ -320,7 +320,10 @@ async def run_controls(output, parallel):
     for task in plan["tasks"]:
         grades = {name: reward(receipt(control_config(output, task, name), task, name)) for name in ("nop", "oracle")}
         controls[task["id"]] = {**grades, "eligible": grades == {"nop": 0, "oracle": 1}}
-    (output / "controls.json").write_text(json.dumps(controls, indent=2) + "\n")
+    controls_path = output / "controls.json"
+    temporary = controls_path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(controls, indent=2) + "\n")
+    temporary.replace(controls_path)
     eligible = sum(1 for entry in controls.values() if entry["eligible"])
     print(f"controls: {eligible} of {len(controls)} tasks grade correctly", flush=True)
     return controls
@@ -450,11 +453,15 @@ def read_controls(output):
 
 def resume_plan(output):
     plan = load_plan(output)
-    controls = read_controls(output)
     validate_frozen_inputs(output, plan)
-    eligible = {task for task, entry in controls.items() if entry["eligible"]}
-    return {"version": plan["version"], "parallel": plan["parallel"],
-            "remaining": sum(1 for _ in work_items(output, plan, eligible))}
+    result = {"version": plan["version"], "parallel": plan["parallel"]}
+    if (output / "controls.json").is_file():
+        eligible = {task for task, entry in read_controls(output).items() if entry["eligible"]}
+    else:
+        # Until the controls finish, every reviewed task could still qualify.
+        eligible = {task["id"] for task in plan["tasks"]}
+        result["controlsPending"] = True
+    return {**result, "remaining": sum(1 for _ in work_items(output, plan, eligible))}
 
 
 async def run_live(output, parallel):

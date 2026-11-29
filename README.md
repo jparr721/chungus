@@ -37,10 +37,12 @@ and only the paid phase receives them. Open the reported `report.html`, or
 `summary.json` beside it, for solve rate, cost and tokens per configuration,
 plus every comparison against standalone Pi.
 
-To continue a cancelled run after its controls finished, use
-`/chungus benchmark swe-rebench resume [DIR] [--parallel N]`. Omit `DIR` to use
+The runner pauses the full benchmark if Docker fails two consecutive health
+checks. Use `/chungus benchmark swe-rebench resume [DIR] [--parallel N]` after
+Docker recovers or to continue a cancelled run. Omit `DIR` to use
 the latest prepared run. Resume checks the original implementation fingerprint
-and uses the run's original parallelism unless you override it.
+and uses the run's original parallelism unless you override it. It skips saved
+trials and completes any unfinished controls before starting paid trials.
 
 System Control maps are built from a specific repository commit. From Pi,
 `/chungus map build --repo DIR --commit SHA --model none` uses the no-model floor.

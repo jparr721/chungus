@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import chungus from "../extensions/index.ts";
-import { benchmarkAssets, HARBOR_DIAGNOSTIC, LCB_SMOKE, preparationEnvironment, validatePreparedSmoke, runHarborDiagnosticPhases, runHarborBenchmarkPhases, runHelper } from "../extensions/native-benchmark.ts";
+import { benchmarkAssets, HARBOR_DIAGNOSTIC, LCB_SMOKE, preparationEnvironment, validatePreparedSmoke, runHarborDiagnosticPhases, runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
 import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborDiagnosticHandle } from "../extensions/native-benchmark.ts";
 import { prepare } from "../research/round2/benchmark/prepare.ts";
 import { sha256 } from "../src/storage/runs.ts";
@@ -404,6 +404,44 @@ test("the Pi resume command accepts a quoted directory and confirms the pending 
   assert.equal(started?.directory, "/fixture/full run");
   assert.equal(started?.parallel, 6);
   assert.match(fake.confirmations[0]!, /7 remaining trials, 6 at a time/);
+});
+
+test("the Docker watchdog interrupts a running helper only after consecutive failures", async () => {
+  let markReady!: () => void;
+  const ready = new Promise<void>(resolve => { markReady = resolve; });
+  let probes = 0;
+  await assert.rejects(runWithHarborDockerWatch(AbortSignal.timeout(3000), signal =>
+    runHelper(process.execPath, ["-e", "console.log('ready'); setInterval(() => {}, 1000)"], {
+      cwd: process.cwd(), env: {}, signal, isolatedProcessGroup: true, launchMessage: "fixture helper",
+      onStdout: markReady,
+    }), async () => {
+      await ready;
+      if (++probes !== 2) throw new Error("Docker unreachable");
+    }, 1), /Benchmark paused because Docker stopped responding/);
+  assert.equal(probes, 4, "a successful check clears the previous failure");
+});
+
+test("resuming interrupted controls confirms the live upper bound and runs controls without provider keys", async () => {
+  const phases: string[] = [];
+  const options = {
+    directory: "/fixture/run", resume: true as const, openaiKey: "openai-key", decisionKey: "jev-key",
+    environment: {}, signal: new AbortController().signal, onStage() {},
+    confirm: async (plan: unknown) => {
+      assert.deepEqual(plan, { version: "frozen", parallel: 4, remaining: 12, controlsPending: true });
+      return true;
+    },
+    run: async (phase: string, _args: readonly string[], env: NodeJS.ProcessEnv) => {
+      phases.push(phase);
+      assert.equal(env.OPENAI_API_KEY, phase === "live" ? "openai-key" : undefined);
+      assert.equal(env.TYPESAFE_API_KEY, phase === "live" ? "jev-key" : undefined);
+      return JSON.stringify({ version: "frozen", parallel: 4, remaining: 12, controlsPending: true });
+    },
+  };
+  assert.equal(await runHarborBenchmarkPhases(options), "finished");
+  assert.deepEqual(phases, ["resume", "controls", "live"]);
+  phases.length = 0;
+  assert.equal(await runHarborBenchmarkPhases({ ...options, confirm: async () => false }), "declined");
+  assert.deepEqual(phases, ["resume"]);
 });
 
 test("the map benchmark binds builder, selection, and maintenance during its no-model preparation", async () => {

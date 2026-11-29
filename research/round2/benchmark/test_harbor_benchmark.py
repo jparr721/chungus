@@ -146,6 +146,18 @@ class RunnerTest(unittest.TestCase):
                     asyncio.run(run_live(root, 9))
                 trials.assert_not_called()
 
+    def test_resume_preflight_accepts_an_interrupted_control_phase(self):
+        from harbor_benchmark import resume_plan
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = {**plan_fixture(root), "parallel": 4, "implementationSha256": "frozen"}
+            (root / "plan.json").write_text(json.dumps(plan))
+            with mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"):
+                self.assertEqual(resume_plan(root), {"version": "fixture", "parallel": 4, "remaining": 18,
+                                                    "controlsPending": True})
+            self.assertFalse((root / "controls.json").exists())
+
     def test_map_lookup_uses_the_pi_cache_path_for_namespaced_model_ids(self):
         from harbor_benchmark import map_inputs
 

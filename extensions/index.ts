@@ -226,7 +226,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
         finished: report => `Benchmark finished. Report: ${report}`, failed: "Harbor benchmark failed" },
       onStage => (dependencies.startBenchmarkResume ?? resumeNativeHarborBenchmark)({ directory, parallel, apiKey, decisionKey, onStage,
         confirm: async plan => !shutdown && await ctx.ui.confirm("Resume the SWE-rebench benchmark?",
-          `Version: ${plan.version}\n${plan.remaining} remaining trials, ${plan.parallel} at a time. Proceed only with provider spending approval.`) }));
+          `Version: ${plan.version}\n${plan.controlsPending ? "Finish the no-model controls, then run up to " : ""}${plan.remaining} remaining trials, ${plan.parallel} at a time. Proceed only with provider spending approval.`) }));
     });
   }
 
