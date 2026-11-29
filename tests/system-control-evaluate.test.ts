@@ -1,0 +1,35 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { DecisionRanker } from "../src/decision.ts";
+import { evaluateBuilder } from "../src/system-control/evaluate.ts";
+import type { SystemMap } from "../src/system-control/map.ts";
+
+const map: SystemMap = { header: { kind: "chungus-system-map", version: 1, repository: "o/r", commit: "a".repeat(40),
+  builder: "o/model", promptSha256: "b".repeat(64), files: 2,
+  usage: { calls: 1, tokens: { inputTokens: 100, outputTokens: 30, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, totalTokens: 130 },
+    billedSubtotalUsd: 1, estimatedSubtotalUsd: 0.25, unknownCostCalls: 0 } },
+  entries: ["a.ts", "b.ts"].map(path => ({ path, blob: "c".repeat(40), status: "excluded" })) };
+
+test("evaluation sends no gold paths, reports recall and counts reused map builds once", async () => {
+  const inputs: unknown[] = [];
+  const rank: DecisionRanker = async (_purpose, query, candidates, _signal, _scope, observer) => {
+    inputs.push({ query, candidates });
+    observer?.onRequest();
+    return { f0: 0.8, f1: query === "second" ? 0.7 : 0.2 };
+  };
+  const tasks = [
+    { id: "a", repository: "o/r", baseCommit: "a".repeat(40), statement: "first", goldFiles: ["a.ts", "invisible-gold"] },
+    { id: "b", repository: "o/r", baseCommit: "a".repeat(40), statement: "second", goldFiles: ["b.ts"] },
+    { id: "c", repository: "o/r", baseCommit: "a".repeat(40), statement: "third", goldFiles: ["only-absent"] },
+  ];
+  const result = await evaluateBuilder(rank, tasks, async () => map, {}, new AbortController().signal);
+  assert.doesNotMatch(JSON.stringify(inputs), /invisible-gold|only-absent/);
+  assert.deepEqual(result.tasks.map(row => [row.recall, row.selected, row.missingGold, row.requests]), [
+    [1, 1, ["invisible-gold"], 1], [1, 2, [], 1], [null, 1, ["only-absent"], 1],
+  ]);
+  assert.equal(result.summary.meanRecall, 1);
+  assert.equal(result.summary.fullRecallShare, 1);
+  assert.equal(result.summary.gradableTasks, 2);
+  assert.equal(result.summary.medianSelected, 1);
+  assert.equal(result.summary.mapBuildCostUsd, 1.25);
+});
