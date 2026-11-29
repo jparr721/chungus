@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import type { ContextPolicy } from "./context.ts";
 
 export const modes = ["single", "gvs5h-v2", "single-budgeted", "single-best-of-n", "task-driven-raw", "pi-standard", "pi-gvs5h", "pi-task-driven", "pi-single-budgeted"] as const;
@@ -54,10 +55,18 @@ export interface SchedulerPolicy {
   readonly effortLevels: readonly ThinkingLevel[];
 }
 
+export interface SystemControlPolicy {
+  readonly map: string;
+  readonly localize: boolean;
+  readonly variant?: "plain" | "criticality";
+  readonly maintain?: ModelSpec;
+}
+
 export interface ResearchPolicy {
   readonly rollback: boolean;
   readonly scheduler: SchedulerPolicy;
   readonly context?: ContextPolicy;
+  readonly systemControl?: SystemControlPolicy;
   readonly decision: DecisionPolicy;
   readonly roleGuidance?: Readonly<Partial<Record<"planner" | "worker" | "manager" | "finalizer", string>>>;
 }
@@ -164,8 +173,21 @@ function parseModels(input: unknown): ModelPolicy {
     ...(roles === undefined ? {} : { roles }) };
 }
 
+function parseSystemControl(input: unknown, decision: DecisionPolicy): SystemControlPolicy {
+  const label = "research.systemControl";
+  const row = keys(input, label, ["map", "localize", "variant", "maintain"]);
+  const map = requiredText(row.map, `${label}.map`);
+  if (!isAbsolute(map) || map.includes("\0")) throw new Error(`${label}.map must be an absolute path`);
+  const localize = boolean(row.localize, `${label}.localize`);
+  if (localize && decision.mode !== "native-classifier" && decision.mode !== "chat-json")
+    throw new Error("System Control localization requires a model-backed research.decision");
+  return { map, localize,
+    ...(row.variant === undefined ? {} : { variant: choice(row.variant, `${label}.variant`, ["plain", "criticality"] as const) }),
+    ...(row.maintain === undefined ? {} : { maintain: parseModel(row.maintain, `${label}.maintain`) }) };
+}
+
 function parseResearch(input: unknown): ResearchPolicy {
-  const row = keys(input, "research", ["rollback", "scheduler", "context", "decision", "roleGuidance"]);
+  const row = keys(input, "research", ["rollback", "scheduler", "context", "decision", "roleGuidance", "systemControl"]);
   const s = keys(row.scheduler ?? {}, "research.scheduler", ["order", "manager", "managerRetries", "finalizer", "earlyStop", "entryRouting", "effort", "effortLevels"]);
   const effortLevels = s.effortLevels === undefined ? defaultScheduler.effortLevels :
     strings(s.effortLevels, "scheduler.effortLevels").map((level) => choice(level, "scheduler.effortLevels", thinkingLevels));
@@ -210,7 +232,8 @@ function parseResearch(input: unknown): ResearchPolicy {
     return [role, text];
   }));
   return { rollback: boolean(row.rollback ?? true, "research.rollback"), scheduler, decision, ...(context === undefined ? {} : { context }),
-    ...(roleGuidance === undefined ? {} : { roleGuidance }) };
+    ...(roleGuidance === undefined ? {} : { roleGuidance }),
+    ...(row.systemControl === undefined ? {} : { systemControl: parseSystemControl(row.systemControl, decision) }) };
 }
 
 function repositoryPaths(value: unknown, label: string): string[] {

@@ -73,3 +73,15 @@ test("invalid or incompatible research policy options fail before inference", ()
     { maxCostUsd: -1 }, { maxTokens: 4.5 }, { research: { customCode: "anything" } },
   ]) assert.throws(() => parseConfig(config));
 });
+
+test("System Control validates an absolute map path and requires model-backed localization", () => {
+  const decision = { mode: "native-classifier", model: { provider: "typesafe", id: "jev" } };
+  const systemControl = { map: "/fixture/map.jsonl", localize: true, variant: "criticality",
+    maintain: { provider: "openai", id: "gpt-6-luna", thinkingLevel: "low" } };
+  assert.deepEqual(parseConfig({ research: { systemControl, decision } }).research?.systemControl, systemControl);
+  assert.deepEqual(parseConfig({ research: { systemControl: { map: systemControl.map, localize: false } } }).research?.systemControl,
+    { map: systemControl.map, localize: false });
+  assert.throws(() => parseConfig({ research: { systemControl } }), /requires.*decision/i);
+  assert.throws(() => parseConfig({ research: { decision, systemControl: { ...systemControl, map: "map.jsonl" } } }), /absolute/);
+  assert.throws(() => parseConfig({ research: { decision, systemControl: { ...systemControl, extra: false } } }), /unknown.*extra/i);
+});
