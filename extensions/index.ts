@@ -7,7 +7,7 @@ import { launch, locateRun } from "../src/application.ts";
 import type { RunHandle } from "../src/run.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import { cancelRun, inspectRun, readStatus } from "../src/storage/runs.ts";
-import { inspectSweRebenchInventory, startNativeSmokeBenchmark, startSweRebenchControls, startNativeHarborDiagnostic, startNativeHarborBenchmark, HARBOR_DIAGNOSTIC, LCB_SMOKE } from "./native-benchmark.ts";
+import { inspectSweRebenchInventory, startNativeSmokeBenchmark, startSweRebenchControls, startNativeHarborDiagnostic, startNativeHarborBenchmark, HARBOR_BENCHMARK, HARBOR_DIAGNOSTIC, LCB_SMOKE } from "./native-benchmark.ts";
 import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborDiagnosticHandle } from "./native-benchmark.ts";
 import type { BenchmarkProgress } from "../src/benchmark.ts";
 import { readActiveBenchmarkUsage } from "../src/benchmark-telemetry.ts";
@@ -98,7 +98,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
         ctx.ui.notify("The benchmark uses openai/gpt-6-luna at medium thinking. Select that model and effort first.", "warning");
         return;
       }
-      const usage = "Use /chungus benchmark swe-rebench full --attempts N --parallel N [--version LABEL]";
+      const usage = `Use /chungus benchmark swe-rebench full [--attempts N] [--parallel N] [--version LABEL] (defaults: ${HARBOR_BENCHMARK.attempts} attempts, ${HARBOR_BENCHMARK.parallel} at a time)`;
       starting = true;
       try {
         let values: { attempts?: string; parallel?: string; version?: string };
@@ -106,9 +106,10 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
           ({ values } = parseArgs({ args: wordsOf(raw.trim().slice("swe-rebench full".length)),
             options: { attempts: { type: "string" }, parallel: { type: "string" }, version: { type: "string" } }, strict: true }));
         } catch { ctx.ui.notify(usage, "warning"); return; }
-        const attempts = Number(values.attempts), parallel = Number(values.parallel);
+        const attempts = values.attempts === undefined ? HARBOR_BENCHMARK.attempts : Number(values.attempts);
+        const parallel = values.parallel === undefined ? HARBOR_BENCHMARK.parallel : Number(values.parallel);
         const version = values.version ?? "chungus-" + new Date().toISOString().replace(/[:.]/g, "-");
-        if (values.attempts === undefined || values.parallel === undefined || !Number.isSafeInteger(attempts) || attempts < 1 ||
+        if (!Number.isSafeInteger(attempts) || attempts < 1 ||
             !Number.isSafeInteger(parallel) || parallel < 1 || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(version)) {
           ctx.ui.notify(usage, "warning"); return;
         }
@@ -284,7 +285,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       return;
     }
     if (raw.trim() !== "livecodebench smoke") {
-      ctx.ui.notify("Use /chungus benchmark swe-rebench full --attempts N --parallel N for the full benchmark, swe-rebench run for the one-task paired diagnostic, swe-rebench controls for no-model controls, or swe-rebench for readiness. LiveCodeBench smoke is diagnostic only.", "info");
+      ctx.ui.notify("Use /chungus benchmark swe-rebench full for the full benchmark, swe-rebench run for the one-task paired diagnostic, swe-rebench controls for no-model controls, or swe-rebench for readiness. LiveCodeBench smoke is diagnostic only.", "info");
       return;
     }
     if (!ctx.hasUI || !ctx.model) { ctx.ui.notify("Select a model in interactive Pi before starting the benchmark.", "warning"); return; }
@@ -368,7 +369,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       if (/^benchmark(?:\s|$)/.test(text)) return startBenchmark(text.slice("benchmark".length), ctx);
       if (active || activeBenchmark || activeControls || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
       if (!raw.trim()) {
-        ctx.ui.notify("For the full SWE-rebench benchmark, run /chungus benchmark swe-rebench full --attempts N --parallel N.\n" +
+        ctx.ui.notify("For the full SWE-rebench benchmark, run /chungus benchmark swe-rebench full.\n" +
           "For the one-task paired diagnostic, run /chungus benchmark swe-rebench run.\n" +
           "For the readiness review, run /chungus benchmark swe-rebench.\n" +
           "For a repository task, run /chungus --config FILE --live --allow-private-repo -- TASK.\n" +

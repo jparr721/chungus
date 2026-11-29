@@ -370,6 +370,9 @@ export function startNativeHarborDiagnostic(options: {
   return { directory, result, cancel: () => controller.abort(new DOMException("Diagnostic cancelled", "AbortError")) };
 }
 
+/** The full benchmark's chosen defaults; `--attempts` and `--parallel` override them. */
+export const HARBOR_BENCHMARK = Object.freeze({ attempts: 3, parallel: 4 });
+
 export interface HarborBenchmarkPlan { readonly tasks: number; readonly conditions: number; readonly attempts: number; readonly trials: number }
 type BenchmarkPhaseRunner = (phase: DiagnosticPhase, args: readonly string[], env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<string>;
 

@@ -20,11 +20,13 @@ Run the full benchmark from interactive Pi with GPT-6 Luna selected at medium
 thinking, after logging in to OpenAI (`/login`) and TypeSafe (`/login typesafe`):
 
 ```text
-/chungus benchmark swe-rebench full --attempts N --parallel N [--version LABEL]
+/chungus benchmark swe-rebench full
 ```
 
 It runs standalone Pi and every Chungus configuration, including the seven
-that use the TypeSafe Jev decision model, on each of the 24 reviewed tasks.
+that use the TypeSafe Jev decision model, on each of the 24 reviewed tasks:
+3 attempts, 4 trials at a time. `--attempts N`, `--parallel N` and
+`--version LABEL` override those defaults.
 Preparation makes no model calls; it then asks for confirmation with the exact
 trial count (tasks × configurations × attempts). The official no-model controls
 run next, and only tasks that pass them get paid trials. No trial has a turn,

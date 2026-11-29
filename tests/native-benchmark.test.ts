@@ -292,18 +292,25 @@ test("the full benchmark prepares, asks with the exact trial count, runs control
   await assert.rejects(runHarborBenchmarkPhases({ ...options, decisionKey: undefined }), /TypeSafe/);
 });
 
-test("the full benchmark command needs explicit attempts and parallelism and uses Pi's OpenAI and TypeSafe logins", async () => {
-  const fake = fakePi(true, "gpt-6-luna");
-  const started: Record<string, unknown>[] = [];
-  chungus(fake.pi, { startBenchmarkFull: options => {
-    started.push(options as unknown as Record<string, unknown>);
-    return { directory: "/fixture/full", result: new Promise(() => {}), cancel() {} };
-  } });
-  await fake.handlers.get("chungus")!("benchmark swe-rebench full --parallel 4", fake.ctx);
-  assert.equal(started.length, 0);
-  assert.match(fake.notifications.at(-1)!, /--attempts/);
-  await fake.handlers.get("chungus")!("benchmark swe-rebench full --attempts 3 --parallel 4 --version baseline", fake.ctx);
-  assert.equal(started.length, 1);
-  assert.deepEqual([started[0]!.attempts, started[0]!.parallel, started[0]!.version, started[0]!.apiKey, started[0]!.decisionKey],
-    [3, 4, "baseline", "saved-login-key", "saved-typesafe-key"]);
+test("the full benchmark command runs with the chosen defaults, flags override them, and uses Pi's logins", async () => {
+  const launch = async (command: string) => {
+    const fake = fakePi(true, "gpt-6-luna");
+    const started: Record<string, unknown>[] = [];
+    chungus(fake.pi, { startBenchmarkFull: options => {
+      started.push(options as unknown as Record<string, unknown>);
+      return { directory: "/fixture/full", result: new Promise(() => {}), cancel() {} };
+    } });
+    await fake.handlers.get("chungus")!(command, fake.ctx);
+    return { started, notifications: fake.notifications };
+  };
+  const plain = await launch("benchmark swe-rebench full");
+  assert.equal(plain.started.length, 1);
+  assert.deepEqual([plain.started[0]!.attempts, plain.started[0]!.parallel, plain.started[0]!.apiKey, plain.started[0]!.decisionKey],
+    [3, 4, "saved-login-key", "saved-typesafe-key"]);
+  assert.match(String(plain.started[0]!.version), /^chungus-/);
+  const custom = await launch("benchmark swe-rebench full --attempts 1 --parallel 8 --version baseline");
+  assert.deepEqual([custom.started[0]!.attempts, custom.started[0]!.parallel, custom.started[0]!.version], [1, 8, "baseline"]);
+  const invalid = await launch("benchmark swe-rebench full --attempts 0");
+  assert.equal(invalid.started.length, 0);
+  assert.match(invalid.notifications.at(-1)!, /--attempts/);
 });
