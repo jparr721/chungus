@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
@@ -7,7 +7,7 @@ import { launch, locateRun } from "../src/application.ts";
 import type { RunHandle } from "../src/run.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import { cancelRun, inspectRun, readStatus } from "../src/storage/runs.ts";
-import { inspectSweRebenchInventory, startNativeSmokeBenchmark, startSweRebenchControls, startNativeHarborDiagnostic, startNativeHarborBenchmark, HARBOR_BENCHMARK, HARBOR_DIAGNOSTIC, isVersionLabel, LCB_SMOKE } from "./native-benchmark.ts";
+import { inspectSweRebenchInventory, startNativeSmokeBenchmark, startSweRebenchControls, startNativeHarborDiagnostic, startNativeHarborBenchmark, resumeNativeHarborBenchmark, HARBOR_BENCHMARK, HARBOR_DIAGNOSTIC, isVersionLabel, LCB_SMOKE } from "./native-benchmark.ts";
 import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborDiagnosticHandle } from "./native-benchmark.ts";
 import { candidateFilename } from "../src/benchmark.ts";
 import type { BenchmarkProgress } from "../src/benchmark.ts";
@@ -37,6 +37,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
   startControls?: typeof startSweRebenchControls;
   startDiagnostic?: typeof startNativeHarborDiagnostic;
   startBenchmarkFull?: typeof startNativeHarborBenchmark;
+  startBenchmarkResume?: typeof resumeNativeHarborBenchmark;
   reviewSweRebench?: typeof reviewSweRebenchDirectory } = {}): void {
   const beginBenchmark = dependencies.startBenchmark ?? startNativeSmokeBenchmark;
   let active: RunHandle | undefined;
@@ -181,6 +182,26 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
     });
   }
 
+  async function resumeFullBenchmark(args: string, ctx: ExtensionCommandContext) {
+    if (!lunaSelected(ctx, "the benchmark", "The benchmark")) return;
+    await launching(ctx, "Harbor benchmark failed to resume", async () => {
+      const { values, positionals } = parseArgs({ args: wordsOf(args), options: { parallel: { type: "string" } },
+        strict: true, allowPositionals: true });
+      const parallel = values.parallel === undefined ? undefined : Number(values.parallel);
+      if (positionals.length > 1 || (parallel !== undefined && (!Number.isSafeInteger(parallel) || parallel < 1)))
+        throw new Error("Use /chungus benchmark swe-rebench resume [DIR] [--parallel N]");
+      const directory = positionals[0] === undefined ? undefined : resolve(ctx.cwd, positionals[0]);
+      const apiKey = await ctx.modelRegistry.getApiKeyForProvider(HARBOR_DIAGNOSTIC.provider);
+      const decisionKey = await ctx.modelRegistry.getApiKeyForProvider("typesafe");
+      await trackHarborRun(ctx, { stage: "Checking the benchmark for resumption (no model calls)",
+        status: "Chungus · SWE-rebench benchmark", hint: "Use /chungus-cancel to stop.", kind: "swe-rebench-benchmark",
+        finished: report => `Benchmark finished. Report: ${report}`, failed: "Harbor benchmark failed" },
+      onStage => (dependencies.startBenchmarkResume ?? resumeNativeHarborBenchmark)({ directory, parallel, apiKey, decisionKey, onStage,
+        confirm: async plan => !shutdown && await ctx.ui.confirm("Resume the SWE-rebench benchmark?",
+          `Version: ${plan.version}\n${plan.remaining} remaining trials, ${plan.parallel} at a time. Proceed only with provider spending approval.`) }));
+    });
+  }
+
   /** One reviewed task: standalone Pi versus plain Chungus. */
   async function startPairedDiagnostic(args: string, ctx: ExtensionCommandContext) {
     if (!lunaSelected(ctx, "the paired diagnostic", "The reviewed diagnostic")) return;
@@ -209,6 +230,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
   async function startBenchmark(raw: string, ctx: ExtensionCommandContext) {
     if (active || activeBenchmark || activeControls || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
     if (/^swe-rebench full(?:\s|$)/.test(raw.trim())) return startFullBenchmark(raw.trim().slice("swe-rebench full".length), ctx);
+    if (/^swe-rebench resume(?:\s|$)/.test(raw.trim())) return resumeFullBenchmark(raw.trim().slice("swe-rebench resume".length), ctx);
     if (/^swe-rebench run(?:\s|$)/.test(raw.trim())) return startPairedDiagnostic(raw.trim().slice("swe-rebench run".length), ctx);
     if (raw.trim() === "swe-rebench controls") {
       if (!ctx.hasUI) { ctx.ui.notify("Start Harbor controls from interactive Pi.", "warning"); return; }
@@ -275,7 +297,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       return;
     }
     if (raw.trim() !== "livecodebench smoke") {
-      ctx.ui.notify("Use /chungus benchmark swe-rebench full for the full benchmark, swe-rebench run for the one-task paired diagnostic, swe-rebench controls for no-model controls, or swe-rebench for readiness. LiveCodeBench smoke is diagnostic only.", "info");
+      ctx.ui.notify("Use /chungus benchmark swe-rebench full for the full benchmark, swe-rebench resume to continue a cancelled benchmark, swe-rebench run for the one-task paired diagnostic, swe-rebench controls for no-model controls, or swe-rebench for readiness. LiveCodeBench smoke is diagnostic only.", "info");
       return;
     }
     if (!ctx.hasUI || !ctx.model) { ctx.ui.notify("Select a model in interactive Pi before starting the benchmark.", "warning"); return; }
@@ -360,6 +382,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       if (active || activeBenchmark || activeControls || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
       if (!raw.trim()) {
         ctx.ui.notify("For the full SWE-rebench benchmark, run /chungus benchmark swe-rebench full.\n" +
+          "To continue a cancelled benchmark, run /chungus benchmark swe-rebench resume [DIR].\n" +
           "For the one-task paired diagnostic, run /chungus benchmark swe-rebench run.\n" +
           "For the readiness review, run /chungus benchmark swe-rebench.\n" +
           "For a repository task, run /chungus --config FILE --live --allow-private-repo -- TASK.\n" +

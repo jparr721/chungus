@@ -197,7 +197,7 @@ own container and is graded by its unchanged official verifier.
 
 ```sh
 bun run build
-python research/round2/benchmark/harbor_benchmark.py prepare --release /path/to/downloaded-release --output /path/to/run --version LABEL --attempts N
+python research/round2/benchmark/harbor_benchmark.py prepare --release /path/to/downloaded-release --output /path/to/run --version LABEL --attempts N --parallel N
 python research/round2/benchmark/harbor_benchmark.py controls --output /path/to/run --parallel N
 OPENAI_API_KEY=… TYPESAFE_API_KEY=… python research/round2/benchmark/harbor_benchmark.py live --output /path/to/run --parallel N --confirm-live
 python research/round2/benchmark/harbor_benchmark.py report --output /path/to/run

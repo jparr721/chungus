@@ -30,12 +30,17 @@ that use the TypeSafe Jev decision model, on each of the 24 reviewed tasks:
 Preparation makes no model calls; it then asks for confirmation with the exact
 trial count (tasks × configurations × attempts). The official no-model controls
 run next, and only tasks that pass them get paid trials. No trial has a turn,
-time or dollar limit, and no trial is re-run. Transient provider errors
+time or dollar limit. Completed trials are kept when resuming. Transient provider errors
 (throttling, overload, 5xx) get the same three backed-off retries standalone Pi
 makes by default, in both arms and for Jev. Pi's own logins supply both keys,
 and only the paid phase receives them. Open the reported `report.html`, or
 `summary.json` beside it, for solve rate, cost and tokens per configuration,
 plus every comparison against standalone Pi.
+
+To continue a cancelled run after its controls finished, use
+`/chungus benchmark swe-rebench resume [DIR] [--parallel N]`. Omit `DIR` to use
+the latest prepared run. Resume checks the original implementation fingerprint
+and uses the run's original parallelism unless you override it.
 
 The one-task paired diagnostic remains available, with the OpenAI API key
 from Pi's login and GPT-6 Luna selected at medium thinking:

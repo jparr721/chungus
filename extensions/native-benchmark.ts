@@ -368,7 +368,8 @@ export function startNativeHarborDiagnostic(options: {
 export const HARBOR_BENCHMARK = Object.freeze({ attempts: 3, parallel: 4 });
 
 export interface HarborBenchmarkPlan { readonly tasks: number; readonly conditions: number; readonly attempts: number; readonly trials: number }
-type BenchmarkPhaseRunner = (phase: DiagnosticPhase, args: readonly string[], env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<string>;
+export interface HarborBenchmarkResume { readonly version: string; readonly parallel: number; readonly remaining: number }
+type BenchmarkPhaseRunner = (phase: DiagnosticPhase | "resume" | "report", args: readonly string[], env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<string>;
 
 /** The trial count the user confirms must be exactly what preparation froze. */
 function benchmarkPlan(reply: string): HarborBenchmarkPlan {
@@ -383,49 +384,69 @@ function benchmarkPlan(reply: string): HarborBenchmarkPlan {
   return { tasks: tasks!, conditions: conditions!, attempts: attempts!, trials: trials! };
 }
 
-/** Full benchmark: prepare (no model calls), confirm the exact trial count, run the official controls
- * (no model calls), then the paid trials. Only the live phase receives the provider keys. */
-export async function runHarborBenchmarkPhases(options: {
-  directory: string; release: string; version: string; attempts: number; parallel: number; environment: NodeJS.ProcessEnv;
+type BenchmarkStart =
+  | { resume?: false; release: string; version: string; attempts: number; parallel: number;
+      confirm: (plan: HarborBenchmarkPlan) => Promise<boolean> }
+  | { resume: true; parallel?: number; confirm: (plan: HarborBenchmarkResume) => Promise<boolean> };
+
+/** Both fresh and resumed runs forward provider keys only to the live phase. */
+export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
+  directory: string; environment: NodeJS.ProcessEnv;
   openaiKey?: string; decisionKey?: string; signal: AbortSignal; onStage: (line: string) => void;
-  confirm: (plan: HarborBenchmarkPlan) => Promise<boolean>; run: BenchmarkPhaseRunner;
+  run: BenchmarkPhaseRunner;
 }): Promise<"declined" | "finished"> {
-  const { directory, release, version, attempts, parallel, signal, onStage, run } = options;
+  const { directory, signal, onStage, run } = options;
+  const output = ["--output", directory];
+  const env = preparationEnvironment(options.environment);
+  signal.throwIfAborted();
   if (!options.openaiKey?.trim()) throw new Error("No OpenAI API key: log in to OpenAI in Pi (/login). No paid attempts started.");
   if (!options.decisionKey?.trim()) throw new Error("No TypeSafe API key: log in to TypeSafe in Pi (/login typesafe). No paid attempts started.");
-  const env = preparationEnvironment(options.environment);
-  onStage("Preparing every reviewed task and configuration (no model calls)");
-  const plan = benchmarkPlan(await run("prepare", ["--release", release, "--output", directory, "--version", version,
-    "--attempts", String(attempts)], env, signal));
+
+  let parallel = options.parallel;
+  if (options.resume) {
+    onStage("Checking the frozen benchmark and counting its remaining trials (no model calls)");
+    const reply = await run("resume", output, env, signal);
+    let plan: HarborBenchmarkResume | undefined;
+    try { plan = JSON.parse(reply); } catch { /* Validate the reply below. */ }
+    signal.throwIfAborted();
+    if (!plan || typeof plan.version !== "string" || !isVersionLabel(plan.version) || !Number.isSafeInteger(plan.parallel) || plan.parallel < 1 ||
+        !Number.isSafeInteger(plan.remaining) || plan.remaining < 0)
+      throw new Error("Benchmark resumption did not report a valid plan. No paid attempts started.");
+    parallel = options.parallel ?? plan.parallel;
+    if (plan.remaining === 0) {
+      await run("report", output, env, signal);
+      return "finished";
+    }
+    if (!await options.confirm({ ...plan, parallel })) return "declined";
+    onStage(`Resuming ${plan.remaining} pending benchmark trials.`);
+  } else {
+    onStage("Preparing every reviewed task and configuration (no model calls)");
+    const plan = benchmarkPlan(await run("prepare", [...output, "--release", options.release, "--version", options.version,
+      "--attempts", String(options.attempts), "--parallel", String(options.parallel)], env, signal));
+    signal.throwIfAborted();
+    if (!await options.confirm(plan)) return "declined";
+    signal.throwIfAborted();
+    onStage("Running the official controls for every task (no model calls)");
+    await run("controls", [...output, "--parallel", String(parallel)], env, signal);
+    onStage("Controls finished. Starting the paid benchmark trials.");
+  }
   signal.throwIfAborted();
-  if (!await options.confirm(plan)) return "declined";
-  onStage("Running the official controls for every task (no model calls)");
-  await run("controls", ["--output", directory, "--parallel", String(parallel)], env, signal);
-  signal.throwIfAborted();
-  onStage("Controls finished. Starting the paid benchmark trials.");
-  await run("live", ["--output", directory, "--parallel", String(parallel), "--confirm-live"],
+  await run("live", [...output, "--parallel", String(parallel), "--confirm-live"],
     { ...env, OPENAI_API_KEY: options.openaiKey, TYPESAFE_API_KEY: options.decisionKey }, signal);
   return "finished";
 }
 
-/** Every reviewed task × every configuration × attempts, through Harbor with the official grader. */
-export function startNativeHarborBenchmark(options: {
-  version: string; attempts: number; parallel: number; apiKey?: string; decisionKey?: string;
-  onStage: (line: string) => void; confirm: (plan: HarborBenchmarkPlan) => Promise<boolean>;
-}): HarborDiagnosticHandle {
-  if (!isVersionLabel(options.version) || !Number.isSafeInteger(options.attempts) || options.attempts < 1 ||
-      !Number.isSafeInteger(options.parallel) || options.parallel < 1) throw new Error("Invalid version, attempts or parallelism");
+type BenchmarkCredentials = { apiKey?: string; decisionKey?: string; onStage: (line: string) => void };
+
+function launchHarborBenchmark(directory: string, options: BenchmarkStart & BenchmarkCredentials): HarborDiagnosticHandle {
   const helper = "research/round2/benchmark/harbor_benchmark.py";
   const root = benchmarkRoot(import.meta.dirname, [helper, "research/round2/benchmark/harbor_agent.py", "research/round2/benchmark/harbor-conditions.mjs",
     "dist/src/harbor-diagnostic.js", "dist/src/harbor-bun.lock"]);
-  const cache = join(homedir(), ".cache", "chungus", "benchmarks");
-  const directory = join(cache, "swe-rebench-july-2026", "benchmarks", options.version + "-" + randomUUID().slice(0, 8));
   const controller = new AbortController();
   const result = (async () => {
     const python = await harborPython();
-    const outcome = await runHarborBenchmarkPhases({ directory, release: join(cache, "swe-rebench-07-2026"), version: options.version,
-      attempts: options.attempts, parallel: options.parallel, environment: process.env, openaiKey: options.apiKey,
-      decisionKey: options.decisionKey, signal: controller.signal, onStage: options.onStage, confirm: options.confirm,
+    const outcome = await runHarborBenchmarkPhases({ ...options, directory, environment: process.env, openaiKey: options.apiKey,
+      signal: controller.signal,
       async run(phase, args, env, signal) {
         const exit = await runHelper(python, ["-B", join(root, helper), phase, ...args], { cwd: root, env, signal,
           launchMessage: "Could not start the Harbor benchmark", onStdout(line) {
@@ -443,6 +464,41 @@ export function startNativeHarborBenchmark(options: {
     return { report };
   })();
   return { directory, result, cancel: () => controller.abort(new DOMException("Benchmark cancelled", "AbortError")) };
+}
+
+const harborCache = join(homedir(), ".cache", "chungus", "benchmarks");
+const harborRuns = join(harborCache, "swe-rebench-july-2026", "benchmarks");
+
+/** Every reviewed task × every configuration × attempts, through Harbor with the official grader. */
+export function startNativeHarborBenchmark(options: BenchmarkCredentials & {
+  version: string; attempts: number; parallel: number; confirm: (plan: HarborBenchmarkPlan) => Promise<boolean>;
+}): HarborDiagnosticHandle {
+  if (!isVersionLabel(options.version) || !Number.isSafeInteger(options.attempts) || options.attempts < 1 ||
+      !Number.isSafeInteger(options.parallel) || options.parallel < 1) throw new Error("Invalid version, attempts or parallelism");
+  return launchHarborBenchmark(join(harborRuns, options.version + "-" + randomUUID().slice(0, 8)),
+    { ...options, release: join(harborCache, "swe-rebench-07-2026") });
+}
+
+export async function resumeNativeHarborBenchmark(options: BenchmarkCredentials & {
+  directory?: string; parallel?: number; confirm: (plan: HarborBenchmarkResume) => Promise<boolean>;
+}): Promise<HarborDiagnosticHandle> {
+  if (options.parallel !== undefined && (!Number.isSafeInteger(options.parallel) || options.parallel < 1))
+    throw new Error("Invalid parallelism");
+  let directory = options.directory;
+  if (directory === undefined) {
+    const entries = existsSync(harborRuns) ? await readdir(harborRuns, { withFileTypes: true }) : [];
+    const candidates = await Promise.all(entries.filter(entry => entry.isDirectory()).map(async entry => {
+      const path = join(harborRuns, entry.name);
+      const plan = await stat(join(path, "plan.json")).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      });
+      return plan?.isFile() ? [{ path, mtime: plan.mtimeMs }] : [];
+    }));
+    directory = candidates.flat().sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path))[0]?.path;
+    if (!directory) throw new Error("No prepared SWE-rebench benchmark was found.");
+  }
+  return launchHarborBenchmark(directory, { ...options, resume: true });
 }
 
 /** Run only the fixed, reviewed no-model Harbor controls. No inference keys,

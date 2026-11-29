@@ -6,13 +6,16 @@ Each trial runs in the task's own container and is graded by its unchanged offic
 """
 import argparse
 import asyncio
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import html
 import json
 import os
 from pathlib import Path
-import shutil
+import signal
 import subprocess
+from uuid import uuid4
 import warnings
 
 from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig
@@ -51,7 +54,7 @@ def generate_conditions():
     return json.loads(result.stdout)
 
 
-def prepare(release, output, version, attempts, calls=None):
+def prepare(release, output, version, attempts, calls=None, *, parallel):
     if not VERSION_PATTERN.fullmatch(version) or attempts < 1 or (calls is not None and calls < 1):
         raise ValueError("Provide a version label, a positive number of attempts and, optionally, a positive turn budget")
     if output.exists() or output.is_relative_to(release):
@@ -83,7 +86,7 @@ def prepare(release, output, version, attempts, calls=None):
         conditions.append(entry)
     plan = {"schemaVersion": 1, "dataset": scope["dataset"], "revision": scope["revision"], "releasePath": str(release),
             "version": version, "implementationSha256": implementation, "piVersion": PI_VERSION, "model": MODEL,
-            "thinking": "medium", "decisionModel": DECISION_MODEL, "attempts": attempts, "budgetCalls": calls,
+            "thinking": "medium", "decisionModel": DECISION_MODEL, "attempts": attempts, "parallel": parallel, "budgetCalls": calls,
             "timeoutSec": None, "tasks": tasks, "conditions": conditions, "studies": generated["studies"]}
     (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
     return plan
@@ -123,8 +126,26 @@ def control_config(output, task, name):
                        environment=EnvironmentConfig(type="docker", delete=True, force_build=False), **NO_DEADLINES)
 
 
+def saved_result(config):
+    path = config.trials_dir / config.trial_name / "result.json"
+    try:
+        result = json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None  # The process may have stopped while writing its receipt.
+    if (result.get("exception_info") or {}).get("exception_type") == "CancelledError":
+        return None
+    return result
+
+
 def settled(config):
-    return (config.trials_dir / config.trial_name / "result.json").is_file()
+    return saved_result(config) is not None
+
+
+def archive_interrupted(config):
+    directory = config.trials_dir / config.trial_name
+    if directory.exists() and not settled(config):
+        # Keep partial logs and usage outside the path the new trial will occupy.
+        directory.rename(directory.with_name(f"{directory.name}.interrupted-{uuid4().hex}"))
 
 
 def work_items(output, plan, eligible):
@@ -139,9 +160,10 @@ def work_items(output, plan, eligible):
 
 def receipt(config, task, expected_agent):
     path = config.trials_dir / config.trial_name / "result.json"
-    if not path.is_file():
+    saved = saved_result(config)
+    if saved is None:
         return None
-    result = TrialResult.model_validate_json(path.read_text())
+    result = TrialResult.model_validate(saved)
     if result.task_checksum != task["taskChecksum"] or result.task_name != task["taskName"] or result.agent_info.name != expected_agent:
         raise ValueError(f"Trial receipt does not match its frozen condition: {path}")
     return result
@@ -169,10 +191,6 @@ async def run_trials(configs, parallel, on_done):
 
     async def one(config, item):
         async with gate:
-            directory = config.trials_dir / config.trial_name
-            if directory.exists():
-                # An interrupted attempt has no result: keep its files aside and run it again.
-                shutil.move(str(directory), str(directory.with_name(directory.name + f".interrupted-{os.getpid()}")))
             try:
                 trial = await Trial.create(config)
                 await trial.run()
@@ -195,6 +213,8 @@ async def run_controls(output, parallel):
     def done(config, item):
         task, name = item
         print(f"control {task['id']} {name}: reward {reward(receipt(config, task, name))}", flush=True)
+    for config, _ in pending:
+        archive_interrupted(config)
     await run_trials(pending, parallel, done)
     controls = {}
     for task in plan["tasks"]:
@@ -291,10 +311,25 @@ def write_report(output, plan, rows, controls):
     return summary
 
 
+def read_controls(output):
+    try:
+        return json.loads((output / "controls.json").read_text())
+    except FileNotFoundError:
+        raise ValueError("This benchmark has no completed controls and cannot resume live trials") from None
+
+
+def resume_plan(output):
+    plan = load_plan(output)
+    controls = read_controls(output)
+    eligible = {task for task, entry in controls.items() if entry["eligible"]}
+    return {"version": plan["version"], "parallel": plan["parallel"],
+            "remaining": sum(1 for _ in work_items(output, plan, eligible))}
+
+
 async def run_live(output, parallel):
     require_docker()
     plan = load_plan(output)
-    controls = json.loads((output / "controls.json").read_text())
+    controls = read_controls(output)
     eligible = [task for task, entry in controls.items() if entry["eligible"]]
     if not eligible:
         raise ValueError("No task passed its official controls; no model calls were made")
@@ -314,15 +349,38 @@ async def run_live(output, parallel):
         outcome = row["error"] or ("solved" if row["reward"] == 1 else "not solved")
         print(f"trial {done_count[0]}/{total} {task['id']} {condition['id']} attempt {attempt}: {outcome}", flush=True)
         write_report(output, plan, collect(output, plan), controls)
-    await run_trials([(trial_config(output, plan, *item), item) for item in items], parallel, done)
+    pending = [(trial_config(output, plan, *item), item) for item in items]
+    for config, _ in pending:
+        archive_interrupted(config)
+    await run_trials(pending, parallel, done)
     summary = write_report(output, plan, collect(output, plan), controls)
     print(f"report: {output / 'report.html'}", flush=True)
     return summary
 
 
+@contextmanager
+def inactive_run(output):
+    # The frozen plan also serves as an advisory lock, released on process exit.
+    with (output / "plan.json").open("rb") as plan:
+        try:
+            fcntl.flock(plan, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("This benchmark is already running") from None
+        yield
+
+
+async def run_managed_phase(output, phase, parallel):
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    try:
+        await (run_controls if phase == "controls" else run_live)(output, parallel)
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("prepare", "controls", "live", "report"))
+    parser.add_argument("phase", choices=("prepare", "controls", "live", "resume", "report"))
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--release", type=Path)
     parser.add_argument("--version")
@@ -335,20 +393,24 @@ def main():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         if args.phase == "prepare":
-            if args.release is None or args.version is None or args.attempts is None:
-                parser.error("prepare requires --release, --version and --attempts")
-            plan = prepare(args.release.resolve(), output, args.version, args.attempts, args.calls)
+            if args.release is None or args.version is None or args.attempts is None or args.parallel is None or args.parallel < 1:
+                parser.error("prepare requires --release, --version, --attempts and --parallel N")
+            plan = prepare(args.release.resolve(), output, args.version, args.attempts, args.calls, parallel=args.parallel)
             print(json.dumps({"tasks": len(plan["tasks"]), "conditions": len(plan["conditions"]), "attempts": plan["attempts"],
                               "trials": len(plan["tasks"]) * len(plan["conditions"]) * plan["attempts"]}), flush=True)
-        elif args.phase == "report":
-            plan = load_plan(output)
-            write_report(output, plan, collect(output, plan), json.loads((output / "controls.json").read_text()))
         else:
-            if args.parallel is None or args.parallel < 1:
-                parser.error(f"{args.phase} requires --parallel N")
-            if args.phase == "live" and not args.confirm_live:
-                parser.error("live requires --confirm-live")
-            asyncio.run(run_controls(output, args.parallel) if args.phase == "controls" else run_live(output, args.parallel))
+            with inactive_run(output):
+                if args.phase == "resume":
+                    print(json.dumps(resume_plan(output)), flush=True)
+                elif args.phase == "report":
+                    plan = load_plan(output)
+                    write_report(output, plan, collect(output, plan), read_controls(output))
+                else:
+                    if args.parallel is None or args.parallel < 1:
+                        parser.error(f"{args.phase} requires --parallel N")
+                    if args.phase == "live" and not args.confirm_live:
+                        parser.error("live requires --confirm-live")
+                    asyncio.run(run_managed_phase(output, args.phase, args.parallel))
 
 
 if __name__ == "__main__":

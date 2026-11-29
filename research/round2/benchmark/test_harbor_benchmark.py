@@ -1,6 +1,7 @@
 """Full-benchmark runner checks only; no trial, container or provider calls."""
 import asyncio
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -81,6 +82,44 @@ class RunnerTest(unittest.TestCase):
             (first.trials_dir / first.trial_name).mkdir(parents=True)
             (first.trials_dir / first.trial_name / "result.json").write_text("{}")
             self.assertEqual(len(list(work_items(root, plan, ["task-0", "task-2"]))), 2 * 3 * 2 - 1)
+
+    def test_resume_counts_and_reschedules_only_interrupted_trials(self):
+        from harbor_benchmark import resume_plan, run_live
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = {**plan_fixture(root), "parallel": 9, "implementationSha256": "frozen"}
+            (root / "plan.json").write_text(json.dumps(plan))
+            (root / "controls.json").write_text(json.dumps({"task-0": {"eligible": True}}))
+            items = list(work_items(root, plan, ["task-0"]))
+            finished, partial, cancelled = [trial_config(root, plan, *item) for item in items[:3]]
+            finished_dir = finished.trials_dir / finished.trial_name
+            partial_dir = partial.trials_dir / partial.trial_name
+            cancelled_dir = cancelled.trials_dir / cancelled.trial_name
+            for path in (finished_dir, partial_dir, cancelled_dir):
+                path.mkdir(parents=True)
+                (path / "log").write_text("original")
+            (finished_dir / "result.json").write_text("{}")
+            (cancelled_dir / "result.json").write_text('{"exception_info": {"exception_type": "CancelledError"}}')
+
+            async def check_pending(configs, parallel, _done):
+                self.assertEqual(parallel, 9)
+                self.assertEqual([item for _, item in configs], items[1:])
+                self.assertTrue((finished_dir / "result.json").is_file())
+                self.assertFalse(partial_dir.exists())
+                self.assertFalse(cancelled_dir.exists())
+                self.assertEqual(len(list(root.glob("trials/*/*.interrupted-*/log"))), 2)
+
+            with mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"), \
+                 mock.patch.dict(os.environ, {"OPENAI_API_KEY": "fixture", "TYPESAFE_API_KEY": "fixture"}), \
+                 mock.patch("harbor_benchmark.require_docker"), mock.patch("harbor_benchmark.collect"), \
+                 mock.patch("harbor_benchmark.write_report"), mock.patch("harbor_benchmark.run_trials", side_effect=check_pending):
+                self.assertEqual(resume_plan(root), {"version": "fixture", "parallel": 9, "remaining": 5})
+                self.assertTrue(partial_dir.is_dir(), "preflight does not mutate trial artifacts")
+                asyncio.run(run_live(root, 9))
+            with mock.patch("harbor_benchmark.implementation_identity", return_value="changed"):
+                with self.assertRaisesRegex(ValueError, "implementation changed"):
+                    resume_plan(root)
 
     def test_summary_counts_solved_failed_and_errors_per_condition(self):
         rows = [

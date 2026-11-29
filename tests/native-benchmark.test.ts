@@ -355,3 +355,49 @@ test("a malformed preparation plan stops before confirmation or any spend", asyn
     assert.deepEqual([phases, asked], [["prepare"], false]);
   }
 });
+
+test("resume checks the frozen implementation and paid count before running only live", async () => {
+  const phases: { phase: string; args: readonly string[]; env: NodeJS.ProcessEnv }[] = [];
+  const asked: unknown[] = [];
+  const options = { directory: "/fixture/run", resume: true as const, environment: { OPENAI_API_KEY: "ambient" },
+    openaiKey: "openai-key", decisionKey: "typesafe-key", signal: new AbortController().signal, onStage() {},
+    confirm: async (plan: unknown) => { asked.push(plan); return true; },
+    run: async (phase: string, args: readonly string[], env: NodeJS.ProcessEnv) => {
+      phases.push({ phase, args, env });
+      return JSON.stringify({ version: "baseline", parallel: 9, remaining: 14 });
+    } };
+  assert.equal(await runHarborBenchmarkPhases(options), "finished");
+  assert.deepEqual(phases.map(({ phase }) => phase), ["resume", "live"]);
+  assert.deepEqual(asked, [{ version: "baseline", parallel: 9, remaining: 14 }]);
+  assert.equal(phases[0]!.env.OPENAI_API_KEY, undefined);
+  assert.equal(phases[1]!.env.OPENAI_API_KEY, "openai-key");
+  assert.deepEqual(phases[1]!.args, ["--output", "/fixture/run", "--parallel", "9", "--confirm-live"]);
+  phases.length = 0;
+  await runHarborBenchmarkPhases({ ...options, parallel: 2 });
+  assert.equal(phases[1]!.args[3], "2");
+
+  const count = asked.length;
+  await assert.rejects(runHarborBenchmarkPhases({ ...options, run: async phase => {
+    assert.equal(phase, "resume");
+    throw new Error("The implementation changed since preparation");
+  } }), /implementation changed/);
+  assert.equal(asked.length, count);
+  phases.length = 0;
+  assert.equal(await runHarborBenchmarkPhases({ ...options, confirm: async () => false }), "declined");
+  assert.deepEqual(phases.map(({ phase }) => phase), ["resume"]);
+});
+
+test("the Pi resume command accepts a quoted directory and confirms the pending trials", async () => {
+  const fake = fakePi(true, "gpt-6-luna");
+  let started: { directory?: string; parallel?: number } | undefined;
+  chungus(fake.pi, { startBenchmarkResume: async options => {
+    started = options;
+    const ok = await options.confirm({ version: "frozen", parallel: 6, remaining: 7 });
+    assert.equal(ok, true);
+    return { directory: "/fixture/full run", result: new Promise(() => {}), cancel() {} };
+  } });
+  await fake.handlers.get("chungus")!('benchmark swe-rebench resume "/fixture/full run" --parallel 6', fake.ctx);
+  assert.equal(started?.directory, "/fixture/full run");
+  assert.equal(started?.parallel, 6);
+  assert.match(fake.confirmations[0]!, /7 remaining trials, 6 at a time/);
+});
