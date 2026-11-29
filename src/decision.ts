@@ -19,7 +19,7 @@ export type DecisionRanker = (purpose: DecisionPurpose, query: string, candidate
 // per-request question cap. Its tokenizer is not published, so requests are sized conservatively
 // (three characters per token, which overestimates code and JSON) with a tenth of the window left
 // for the provider's framing. A decision larger than one request is split across several.
-const CHARS_PER_TOKEN = 3;
+export const CHARS_PER_TOKEN = 3;
 const WINDOW_SHARE = 0.9;
 
 const instructions: Record<DecisionPurpose, string> = {
