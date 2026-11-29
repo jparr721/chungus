@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
@@ -11,8 +12,8 @@ import type { RunContext } from "../run.ts";
 import { assertOutside, atomicWrite, sha256 } from "../storage/runs.ts";
 import { normalizeUsage, tokenMetrics } from "../usage.ts";
 import type { TokenMetric } from "../usage.ts";
-import { linkEntries, parseMapEntry, parseMapUsage } from "./map.ts";
-import type { MapEntry, MapUsage, SystemMap } from "./map.ts";
+import { linkEntries, mapReceiptId, parseMapEntry, parseMapUsage } from "./map.ts";
+import type { MapBatchReceipt, MapEntry, MapUsage, SystemMap } from "./map.ts";
 import { readBlobs, trackedFiles } from "./tree.ts";
 import type { FileCategory, TrackedFile } from "./tree.ts";
 
@@ -32,7 +33,7 @@ const replyTokensPerFile = 300;
 type SizedFile = { file: TrackedFile; bytes: number };
 type EncodedFile = SizedFile & { encoded: string };
 type Description = Extract<MapEntry, { status: "described" }>;
-type CompletedBatch = { entries: Description[]; usage: MapUsage };
+type CompletedBatch = { entries: Description[]; receipt: MapBatchReceipt };
 type Fits = (bytes: number, size: number) => boolean;
 
 export interface BuildMapOptions {
@@ -115,21 +116,29 @@ async function describeBatch(host: PiSession, run: RunContext, batch: readonly E
     throw error;
   });
   let usage = emptyUsage();
+  let receiptId: string | undefined, entries: Description[] | null = null;
   if (cached !== undefined) {
     try {
-      const row = keys(JSON.parse(cached), "batch cache", ["key", "entries", "usage"]);
+      const row = keys(JSON.parse(cached), "batch cache", ["key", "receiptId", "entries", "usage"]);
       const savedUsage = parseMapUsage(row.usage);
-      if (row.key !== key || !savedUsage?.calls) throw new Error("Wrong batch identity or missing receipts");
-      if (row.entries !== null) return { entries: descriptionRows(row.entries, batch, true), usage: savedUsage };
+      if (row.key !== key || !savedUsage || (row.entries !== null && !savedUsage.calls))
+        throw new Error("Wrong batch identity or missing receipts");
+      receiptId = row.receiptId === undefined ? undefined : mapReceiptId(row.receiptId);
+      if (row.entries !== null) entries = descriptionRows(row.entries, batch, true);
       usage = savedUsage;
     } catch (error) {
       throw new Error(`Invalid cached batch for ${label}: ${redactCredentials((error as Error).message)}`);
     }
   }
 
+  const id = receiptId ?? randomUUID();
+  const persist = (entries: readonly Description[] | null) =>
+    atomicWrite(cachePath, JSON.stringify({ key, receiptId: id, entries, usage }) + "\n");
+  if (receiptId === undefined) await persist(entries);
+  if (entries !== null) return { entries, receipt: { id, usage } };
+
   const { signal } = run;
   const content = "[" + batch.map(file => file.encoded).join(",") + "]";
-  const persist = (entries: readonly Description[] | null) => atomicWrite(cachePath, JSON.stringify({ key, entries, usage }) + "\n");
   const outcome = await withRecovery(async (): Promise<ProviderAttempt<AssistantMessage>> => {
     signal.throwIfAborted();
     let attempted = false;
@@ -141,7 +150,7 @@ async function describeBatch(host: PiSession, run: RunContext, batch: readonly E
         // receipt is updated. The batch key ties that evidence to this cache.
         // A resumed build uses the last successful cache write, so an attempt
         // interrupted before that write remains visible only in the run journal.
-        run.store.event("system_control_batch_dispatch", { key });
+        run.store.event("system_control_batch_dispatch", { key, receiptId: id });
         attempted = true;
         try {
           return await host.stream(host.model, {
@@ -156,7 +165,7 @@ async function describeBatch(host: PiSession, run: RunContext, batch: readonly E
       }, response => {
         const receipt = describePiReply(response, host.model.cost);
         receiptUsage = attemptUsage(receipt.usage);
-        return { ...receipt, batchKey: key, transportFailure: response.stopReason === "error" || response.stopReason === "aborted" };
+        return { ...receipt, batchKey: key, batchReceiptId: id, transportFailure: response.stopReason === "error" || response.stopReason === "aborted" };
       });
     } finally {
       if (attempted) {
@@ -178,7 +187,6 @@ async function describeBatch(host: PiSession, run: RunContext, batch: readonly E
     throw new Error(`${label} provider request failed: ${reason}`);
   }
   const reply = outcome.value;
-  let entries: Description[];
   try {
     if (reply.stopReason !== "stop") throw new Error(`Unexpected model stop reason ${reply.stopReason}`);
     const text = reply.content.flatMap(part => part.type === "text" ? [part.text] : []).join("");
@@ -187,7 +195,7 @@ async function describeBatch(host: PiSession, run: RunContext, batch: readonly E
     throw new ModelProtocolError(`${label}: ${redactCredentials((error as Error).message)}`);
   }
   await persist(entries);
-  return { entries, usage };
+  return { entries, receipt: { id, usage } };
 }
 
 export async function describeMapFiles(host: PiSession, run: RunContext, files: readonly TrackedFile[],
@@ -214,6 +222,7 @@ export async function describeMapFiles(host: PiSession, run: RunContext, files: 
     else skipped(file, "too_large");
   }
   let usage = emptyUsage();
+  const batchReceipts: MapBatchReceipt[] = [];
   for (const group of groups(candidates, fits)) {
     run.signal.throwIfAborted();
     const blobs = await loadBlobs(group.map(({ file }) => file.blob));
@@ -227,12 +236,13 @@ export async function describeMapFiles(host: PiSession, run: RunContext, files: 
     for (const batch of groups(encodedGroup, fits)) {
       run.signal.throwIfAborted();
       const completed = await describeBatch(host, run, batch, batch.length * outputPerFile, cacheDir, recovery, role);
-      usage = addUsage(usage, completed.usage);
+      batchReceipts.push(completed.receipt);
+      usage = addUsage(usage, completed.receipt.usage);
       for (const entry of completed.entries) entries.push(entry);
     }
   }
   run.signal.throwIfAborted();
-  return { entries, usage };
+  return { entries, usage, batchReceipts };
 }
 
 export async function buildMap(host: PiSession, run: RunContext, options: BuildMapOptions): Promise<SystemMap> {
@@ -242,12 +252,13 @@ export async function buildMap(host: PiSession, run: RunContext, options: BuildM
   const cacheDir = join(cache, "batches");
   await assertOutside(cacheDir, await realpath(repo), "System Control batch cache must be outside the checkout");
   const files = await trackedFiles(repo, commit);
-  const { entries, usage } = await describeMapFiles(host, run, files, blobs => readBlobs(repo, blobs),
+  const { entries, usage, batchReceipts } = await describeMapFiles(host, run, files, blobs => readBlobs(repo, blobs),
     cacheDir, "system-control:build", categories, recovery);
   const linked = linkEntries(entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   run.store.event("system_control_map_built", { repository, commit, files: files.length, droppedLinks: linked.droppedLinks });
   return { header: { kind: "chungus-system-map", version: 1, repository, commit,
-    builder: `${host.model.provider}/${host.model.id}`, ...(categories ? { categories } : {}), promptSha256, files: linked.entries.length, usage },
+    builder: `${host.model.provider}/${host.model.id}`, ...(categories ? { categories } : {}), promptSha256, files: linked.entries.length,
+    usage, batchReceipts },
     entries: linked.entries };
 }
 

@@ -443,6 +443,18 @@ test("map preflight validates the builder and base, then the runtime binds the f
   await writeFile(map, text + text);
   await assert.rejects(validateMapSource(source, "none", parseMap), /Invalid System Control map for fixture__repo-7/);
 
+  const id = "00000000-0000-4000-8000-000000000001";
+  const usage = { calls: 1, tokens: { inputTokens: null, outputTokens: null, cacheReadTokens: null,
+    cacheWriteTokens: null, reasoningTokens: null, totalTokens: null },
+    billedSubtotalUsd: 0.125, estimatedSubtotalUsd: 0, unknownCostCalls: 1 };
+  const paid = serializeMap({ ...header, builder: "openai/builder", usage, batchReceipts: [{ id, usage }] },
+    [{ path: "fixture.ts", blob: "b".repeat(40), status: "excluded" }]);
+  await writeFile(map, paid);
+  assert.deepEqual(await validateMapSource(source, "openai/builder", parseMap), {
+    file: source.file, sha256: sha256(paid), buildCostUsd: null,
+    buildReceipts: [{ id, knownUsd: 0.125, unknownCostCalls: 1 }],
+  });
+
   const mapped = { research: { systemControl: { localize: true, variant: "plain" },
     decision: { mode: "native-classifier", model: { provider: "typesafe", id: "jev-latest" } } } };
   assert.equal(benchmarkConfig(mapped, directory, undefined, map).research?.systemControl?.map, map);

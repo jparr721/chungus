@@ -251,6 +251,19 @@ class RunnerTest(unittest.TestCase):
         plan["maps"][1]["buildCostUsd"] = None
         self.assertIsNone(summarize(plan, [row])["mapBuildCostUsd"])
 
+    def test_summary_deduplicates_receipts_across_snapshots(self):
+        shared = {"id": "shared", "knownUsd": 0.125, "unknownCostCalls": 0}
+        separate = {"id": "fresh", "knownUsd": 0.125, "unknownCostCalls": 0}
+        maps = [{"file": "first.jsonl", "buildCostUsd": 0.125, "buildReceipts": [shared]},
+                {"file": "second.jsonl", "buildCostUsd": 0.250, "buildReceipts": [shared, separate]},
+                {"file": "legacy.jsonl", "buildCostUsd": 0.250}]
+        plan = {"conditions": [], "studies": [], "maps": maps}
+        self.assertEqual(summarize(plan, [])["mapBuildCostUsd"], 0.500)
+        separate["unknownCostCalls"] = 1
+        summary = summarize(plan, [])
+        self.assertIsNone(summary["mapBuildCostUsd"])
+        self.assertEqual(summary["knownMapBuildUsd"], 0.500)
+
     def test_summary_counts_solved_failed_and_errors_per_condition(self):
         rows = [
             {"task": "a", "condition": "native-pi", "attempt": 1, "reward": 1, "error": None, "costUsd": 0.01, "inputTokens": 10, "outputTokens": 2, "agentSec": 5},

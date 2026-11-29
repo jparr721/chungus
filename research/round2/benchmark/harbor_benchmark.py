@@ -343,10 +343,28 @@ def decision_totals(rows):
     return totals
 
 
+def map_build_costs(maps):
+    if not maps:
+        return None, None
+    # Snapshots can reuse batches, and both mapped modes reuse the snapshots.
+    # Legacy maps only provide a receipt at file granularity.
+    charges = {}
+    for entry in maps:
+        if "buildReceipts" not in entry:
+            cost = entry["buildCostUsd"]
+            charges["map", entry["file"]] = (cost or 0, cost is None)
+            continue
+        for receipt in entry["buildReceipts"]:
+            key = ("batch", receipt["id"])
+            charge = (receipt["knownUsd"], receipt["unknownCostCalls"])
+            if charges.setdefault(key, charge) != charge:
+                raise ValueError(f"Inconsistent System Control batch receipt {receipt['id']}")
+    known = sum(cost for cost, _ in charges.values())
+    return (None if any(unknown for _, unknown in charges.values()) else known), known
+
+
 def summarize(plan, rows):
-    # The same map may serve several tasks, attempts, and both mapped modes.
-    build_costs = {entry["file"]: entry["buildCostUsd"] for entry in plan.get("maps", [])}
-    map_build_cost = sum(build_costs.values()) if build_costs and None not in build_costs.values() else None
+    map_build_cost, known_map_build = map_build_costs(plan.get("maps", []))
     conditions = {}
     for condition in plan["conditions"]:
         mine = [row for row in rows if row["condition"] == condition["id"]]
@@ -371,7 +389,8 @@ def summarize(plan, rows):
                                 "solveRateDifference": (sum(b["reward"] - a["reward"] for a, b in paired) / len(paired)) if paired else None,
                                 "costRatio": (sum(b for _, b in costs) / sum(a for a, _ in costs)) if costs and sum(a for a, _ in costs) else None})
         studies.append({"id": study["id"], "question": study.get("question"), "comparisons": comparisons})
-    return {"conditions": conditions, "studies": studies, "mapBuildCostUsd": map_build_cost}
+    return {"conditions": conditions, "studies": studies, "mapBuildCostUsd": map_build_cost,
+            "knownMapBuildUsd": known_map_build}
 
 
 def decisions_cell(totals):
@@ -395,7 +414,7 @@ def write_report(output, plan, rows, controls):
     map_note = ""
     if plan.get("maps"):
         amount = summary["mapBuildCostUsd"]
-        cost_label = "unavailable; at least one map has unknown build cost" if amount is None else f"${amount:,.4f}"
+        cost_label = (f"unknown total (${summary['knownMapBuildUsd']:,.4f} known)" if amount is None else f"${amount:,.4f}")
         map_note = f"<p>One-time System Control map build cost: {cost_label}. Mapped configurations share {len(plan['maps'])} frozen maps. The trial mean covers in-trial calls.</p>"
     compare = "".join(f"<tr><td>{html.escape(s['id'])}</td><td>{html.escape(p['baseline'])}</td><td>{html.escape(p['condition'])}</td>"
                       f"<td>{p['pairedTrials']}</td><td>{fmt(p['solveRateDifference'])}</td><td>{fmt(p['costRatio'], 2)}</td></tr>"

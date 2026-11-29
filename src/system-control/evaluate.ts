@@ -1,7 +1,7 @@
 import type { DecisionRanker } from "../decision.ts";
 import { localize } from "./localize.ts";
 import type { LocalizationOptions } from "./localize.ts";
-import type { SystemMap } from "./map.ts";
+import type { MapUsage, SystemMap } from "./map.ts";
 
 export interface DevelopmentTask {
   readonly id: string;
@@ -40,6 +40,7 @@ export async function evaluateBuilder(rank: DecisionRanker, tasks: readonly Deve
     groups.set(key, group);
   }
   const results: LocalizationResult[] = [];
+  const accounted = new Map<string, MapUsage>();
   let knownMapBuildUsd = 0, mapsWithUnknownCost = 0;
   for (const group of groups.values()) {
     signal.throwIfAborted();
@@ -47,7 +48,19 @@ export async function evaluateBuilder(rank: DecisionRanker, tasks: readonly Deve
     const map = await load({ repository, baseCommit });
     if (map.header.repository !== repository || map.header.commit !== baseCommit)
       throw new Error(`Map does not match development snapshot ${repository}@${baseCommit}`);
-    if (map.header.usage) {
+    if (map.header.batchReceipts) {
+      if (map.header.batchReceipts.some(receipt => receipt.usage.unknownCostCalls > 0)) mapsWithUnknownCost++;
+      for (const { id, usage } of map.header.batchReceipts) {
+        const previous = accounted.get(id);
+        if (previous) {
+          if (previous.billedSubtotalUsd !== usage.billedSubtotalUsd || previous.estimatedSubtotalUsd !== usage.estimatedSubtotalUsd ||
+              previous.unknownCostCalls !== usage.unknownCostCalls) throw new Error(`Inconsistent System Control batch receipt ${id}`);
+          continue;
+        }
+        accounted.set(id, usage);
+        knownMapBuildUsd += usage.billedSubtotalUsd + usage.estimatedSubtotalUsd;
+      }
+    } else if (map.header.usage) {
       const { billedSubtotalUsd, estimatedSubtotalUsd, unknownCostCalls } = map.header.usage;
       knownMapBuildUsd += billedSubtotalUsd + estimatedSubtotalUsd;
       if (unknownCostCalls) mapsWithUnknownCost++;

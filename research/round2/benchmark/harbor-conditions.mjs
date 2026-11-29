@@ -14,7 +14,10 @@ export async function validateMapSource(source, builder, parseMap) {
     const usage = header.usage;
     const buildCostUsd = builder === "none" && usage === null ? 0 :
       usage?.unknownCostCalls === 0 ? usage.billedSubtotalUsd + usage.estimatedSubtotalUsd : null;
-    return { file: source.file, sha256: createHash("sha256").update(bytes).digest("hex"), buildCostUsd };
+    const buildReceipts = header.batchReceipts?.map(({ id, usage }) =>
+      ({ id, knownUsd: usage.billedSubtotalUsd + usage.estimatedSubtotalUsd, unknownCostCalls: usage.unknownCostCalls }));
+    return { file: source.file, sha256: createHash("sha256").update(bytes).digest("hex"), buildCostUsd,
+      ...(buildReceipts === undefined ? {} : { buildReceipts }) };
   } catch (error) {
     throw new Error(`Invalid System Control map for ${source.task}: ${error.message}`);
   }

@@ -44,7 +44,7 @@ async function fixture(t: TestContext) {
   const registry = new ModelRegistry(runtime);
   const host = createPiSession(registry, registry.find("system-control-faux", "builder")!, "off");
   const cache = join(directory, "cache");
-  const build = async (failTransport = false) => {
+  const build = async (failTransport = false, sourceCommit = commit, batchCache = cache) => {
     const session: typeof host = { ...host, stream(...args) {
       if (failTransport) throw new Error("fixture connection failed");
       const stream = host.stream(...args);
@@ -58,7 +58,7 @@ async function fixture(t: TestContext) {
       return stream;
     } };
     const run = await startRun("pi-standard", parseConfig({ output: join(directory, "runs") }), {}, context =>
-      buildMap(session, context, { repo, repository: "fixture/example", commit, cache,
+      buildMap(session, context, { repo, repository: "fixture/example", commit: sourceCommit, cache: batchCache,
         categories: ["source", "docs"], recovery: { maxRetries: 3, baseDelayMs: 1, maxAgentDelayMs: 5 } }));
     const result = await run.result;
     const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
@@ -85,7 +85,7 @@ async function fixture(t: TestContext) {
     const text = JSON.stringify(rows);
     return fauxAssistantMessage(fenced ? "\x60\x60\x60json\n" + text + "\n\x60\x60\x60" : text);
   };
-  return { faux, build, answer, requests, cache };
+  return { faux, build, answer, requests, cache, repo };
 }
 
 function description(path: string, dependsOn: readonly string[] = []) {
@@ -139,7 +139,9 @@ test("builder refuses a wrong batch, then reuses the completed batch and retries
   assert.equal(recovered.events.filter(event => event.type === "provider_retry").length, 1);
   const map = recovered.result.summary as SystemMap;
   assert.equal(map.header.usage?.calls, 4, "includes the rejected response from the previous run");
-  assert.equal(before.filter(batch => batch.entries === null && batch.usage.calls === 1).length, 1);
+  const partial = before.filter(batch => batch.entries === null && batch.usage.calls === 1);
+  assert.equal(partial.length, 1);
+  assert.ok(map.header.batchReceipts?.some(receipt => receipt.id === partial[0].receiptId && receipt.usage.calls === 3));
   const receipts = [...failed.events.filter(event => event.type === "inference_end"),
     ...recovered.events.filter(event => event.type === "inference_end")];
   assert.equal(recovered.events.find(event => event.type === "inference_end")?.transportFailure, true);
@@ -235,4 +237,28 @@ test("no-model floor describes committed declarations and the first leading docu
   }
   assert.equal(entries.get("test_example.py")?.status, "excluded");
   assert.equal(entries.get("artifact.ts")?.status, "binary");
+});
+
+
+test("reused batches carry one charge identity across snapshots, and a new cache has fresh IDs", async t => {
+  const { faux, build, answer, cache, repo } = await fixture(t);
+  faux.setResponses([answer(), answer()]);
+  const first = (await build()).result.summary as SystemMap;
+  assert.equal(first.header.batchReceipts?.length, 2);
+  const firstIds = first.header.batchReceipts!.map(receipt => receipt.id);
+  assert.equal(new Set(firstIds).size, 2);
+
+  await writeFile(join(repo, "test_demo.py"), "def test_second(): pass");
+  await git(repo, ["add", "--", "test_demo.py"]);
+  await git(repo, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "second commit"]);
+  const anotherCommit = (await git(repo, ["rev-parse", "HEAD"])).toString().trim();
+  const second = (await build(false, anotherCommit)).result.summary as SystemMap;
+  assert.notEqual(second.header.commit, first.header.commit);
+  assert.deepEqual(parseMap(serializeMap(second.header, second.entries)).header.batchReceipts, first.header.batchReceipts);
+  assert.equal(faux.state.callCount, 2);
+
+  faux.setResponses([answer(), answer()]);
+  const rebuilt = (await build(false, anotherCommit, join(cache, "other-cache"))).result.summary as SystemMap;
+  assert.ok(rebuilt.header.batchReceipts?.every(receipt => !firstIds.includes(receipt.id)));
+  assert.equal(faux.state.callCount, 4);
 });

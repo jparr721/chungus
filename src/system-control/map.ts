@@ -13,6 +13,11 @@ export interface MapUsage {
   readonly unknownCostCalls: number;
 }
 
+export interface MapBatchReceipt {
+  readonly id: string;
+  readonly usage: MapUsage;
+}
+
 export interface MapHeader {
   readonly kind: "chungus-system-map";
   readonly version: 1;
@@ -23,6 +28,7 @@ export interface MapHeader {
   readonly promptSha256: string;
   readonly files: number;
   readonly usage: MapUsage | null;
+  readonly batchReceipts?: readonly MapBatchReceipt[];
 }
 
 interface MapFile {
@@ -77,17 +83,43 @@ export function parseMapUsage(value: unknown): MapUsage | null {
   estimatedSubtotalUsd: dollars(row.estimatedSubtotalUsd, "estimated subtotal") };
 }
 
+export function mapReceiptId(value: unknown): string {
+  return matched(value, "map batch receipt ID", /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+}
+
+function parseBatchReceipts(value: unknown, usage: MapUsage | null): MapBatchReceipt[] {
+  if (!Array.isArray(value) || usage === null) throw new Error("Map batch receipts require build usage");
+  const ids = new Set<string>();
+  let calls = 0, unknown = 0;
+  const receipts = value.map(item => {
+    const row = keys(item, "map batch receipt", ["id", "usage"]);
+    const id = mapReceiptId(row.id);
+    if (ids.has(id)) throw new Error("Duplicate map batch receipt ID");
+    ids.add(id);
+    const usage = parseMapUsage(row.usage);
+    if (!usage?.calls) throw new Error("Map batch receipt has no calls");
+    calls += usage.calls;
+    unknown += usage.unknownCostCalls;
+    return { id, usage };
+  });
+  if (calls !== usage.calls || unknown !== usage.unknownCostCalls)
+    throw new Error("Map batch receipts do not match the reported build usage");
+  return receipts;
+}
+
 function parseHeader(value: unknown): MapHeader {
-  const row = keys(value, "map header", ["kind", "version", "repository", "commit", "builder", "promptSha256", "files", "usage", "categories"]);
+  const row = keys(value, "map header", ["kind", "version", "repository", "commit", "builder", "promptSha256", "files", "usage", "categories", "batchReceipts"]);
   if (row.kind !== "chungus-system-map" || row.version !== 1) throw new Error("Unrecognized System Control map format");
   const categories = row.categories === undefined ? undefined : texts(row.categories, "map categories");
   if (categories && (new Set(categories).size !== categories.length ||
       !categories.every(category => fileCategories.includes(category as FileCategory)))) throw new Error("Invalid map file categories");
+  const usage = parseMapUsage(row.usage);
+  const batchReceipts = row.batchReceipts === undefined ? undefined : parseBatchReceipts(row.batchReceipts, usage);
   return { kind: row.kind, version: row.version, repository: requiredText(row.repository, "map repository"),
     ...(categories === undefined ? {} : { categories: categories as FileCategory[] }),
     commit: matched(row.commit, "map commit", OBJECT_ID), builder: requiredText(row.builder, "map builder"),
     promptSha256: matched(row.promptSha256, "map prompt hash", /^[0-9a-f]{64}$/),
-    files: count(row.files, "map file count"), usage: parseMapUsage(row.usage) };
+    files: count(row.files, "map file count"), usage, ...(batchReceipts === undefined ? {} : { batchReceipts }) };
 }
 
 function texts(value: unknown, label: string): string[] {

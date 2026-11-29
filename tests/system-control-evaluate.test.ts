@@ -48,3 +48,25 @@ test("maintenance evaluation compares two maps over the same patched task", asyn
   assert.deepEqual(result.tasks.map(row => [row.maintained.recall, row.fresh.recall]), [[0, 1]]);
   assert.equal(result.summary.meanRecallChange, -1);
 });
+
+
+test("evaluation deduplicates batch charges across snapshots and keeps known subtotals for unknown charges", async () => {
+  const rank: DecisionRanker = async () => ({ f0: 0.8, f1: 0.2 });
+  const usage = map.header.usage!;
+  const shared = { id: "00000000-0000-4000-8000-000000000001", usage };
+  const independent = { id: "00000000-0000-4000-8000-000000000002", usage };
+  const snapshots = ["a", "b", "c", "d"].map(id => ({ id, repository: "o/r", baseCommit: id.repeat(40),
+    statement: "fixture statement", goldFiles: ["a.ts"] }));
+  const load = (unknownCostCalls: number) => async ({ baseCommit }: { baseCommit: string }) => ({
+    ...map, header: { ...map.header, commit: baseCommit, ...(baseCommit.startsWith("d") ? {} : {
+      batchReceipts: [baseCommit.startsWith("c") ? { ...independent, usage: { ...usage, unknownCostCalls } } : shared],
+    }) },
+  });
+  const signal = new AbortController().signal;
+  const known = await evaluateBuilder(rank, snapshots, load(0), {}, signal);
+  assert.equal(known.summary.mapBuildCostUsd, 3.75, "one cache hit is shared, a separate rebuild and a legacy map are charged");
+  const incomplete = await evaluateBuilder(rank, snapshots, load(1), {}, signal);
+  assert.equal(incomplete.summary.mapBuildCostUsd, null);
+  assert.equal(incomplete.summary.knownMapBuildUsd, 3.75);
+  assert.equal(incomplete.summary.mapsWithUnknownCost, 1);
+});
