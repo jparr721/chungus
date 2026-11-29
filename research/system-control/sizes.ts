@@ -1,8 +1,8 @@
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { ModelRegistry, ModelRuntime, VERSION } from "@earendil-works/pi-coding-agent";
 import { CHARS_PER_TOKEN } from "../../src/decision.ts";
-import { atomicWrite, sha256 } from "../../src/storage/runs.ts";
+import { atomicWrite } from "../../src/storage/runs.ts";
 import { fileCategories, trackedFiles } from "../../src/system-control/tree.ts";
 import type { FileCategory, TrackedFile } from "../../src/system-control/tree.ts";
 import { cacheRepository, readDevsetSources, systemControlCache } from "./fetch.ts";
@@ -74,7 +74,7 @@ export async function costReport(input: Iterable<Snapshot> | AsyncIterable<Snaps
     byCategory: Object.fromEntries(fileCategories.map(category => [category, costs([totals[category]], prices)])) } };
 }
 
-export async function catalogPrices(registry: Pick<ModelRegistry, "find">): Promise<Prices> {
+export function catalogPrices(registry: Pick<ModelRegistry, "find">): Prices {
   return Object.fromEntries(builderIds.map(id => {
     const model = registry.find("openai", id);
     if (!model) throw new Error(`Builder openai/${id} is missing from Pi's model catalog`);
@@ -99,10 +99,10 @@ async function main() {
     output = join(systemControlCache, "sizes.json")] = process.argv.slice(2);
   const { tasks, ...provenance } = await readDevsetSources(devset);
   const registry = new ModelRegistry(await ModelRuntime.create({ allowModelNetwork: false }));
-  const prices = await catalogPrices(registry);
+  const prices = catalogPrices(registry);
   const report = await costReport(inventory(cache, tasks), prices);
   await mkdir(dirname(output), { recursive: true, mode: 0o700 });
-  await atomicWrite(output, JSON.stringify({ schemaVersion: 1, ...provenance, devsetSha256: sha256(await readFile(devset)),
+  await atomicWrite(output, JSON.stringify({ schemaVersion: 1, ...provenance,
     taskCount: tasks.length, repositoryCount: new Set(tasks.map(task => task.repository)).size,
     piVersion: VERSION, inputBytesPerToken: CHARS_PER_TOKEN, outputTokensPerFile, pricesPerMillionUsd: prices, ...report }, null, 2) + "\n");
   console.table(report.totals.categories);

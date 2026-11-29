@@ -24,7 +24,7 @@ from harbor.trial.trial import Trial
 
 from harbor_agent import MODEL, PI_VERSION
 from harbor_pair import NO_AGENT_DEADLINE_SEC, NO_DEADLINES, VERSION_PATTERN, derived_package, implementation_identity as base_identity, reward
-from inspect_swe_rebench import tree_digest
+from inspect_swe_rebench import read_regular, tree_digest
 from run_swe_rebench_controls import load_scope, require_docker, validate_source
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -97,6 +97,25 @@ def load_plan(output):
     if implementation_identity(ROOT) != plan["implementationSha256"]:
         raise ValueError("The implementation changed since preparation; prepare a new run")
     return plan
+
+
+def validate_frozen_inputs(output, plan):
+    for condition in plan["conditions"]:
+        if condition["configFile"] is not None:
+            config = output / condition["configFile"]
+            try:
+                matches = hashlib.sha256(read_regular(config)).hexdigest() == condition["configSha256"]
+            except (OSError, ValueError):
+                matches = False
+            if not matches:
+                raise ValueError(f"Frozen condition changed: {condition['id']}")
+    for task in plan["tasks"]:
+        try:
+            matches = tree_digest(output / task["package"]) == task["taskTreeSha256"]
+        except (OSError, ValueError):
+            matches = False
+        if not matches:
+            raise ValueError(f"Frozen task package changed: {task['id']}")
 
 
 def trial_config(output, plan, task, condition, attempt):
@@ -321,6 +340,7 @@ def read_controls(output):
 def resume_plan(output):
     plan = load_plan(output)
     controls = read_controls(output)
+    validate_frozen_inputs(output, plan)
     eligible = {task for task, entry in controls.items() if entry["eligible"]}
     return {"version": plan["version"], "parallel": plan["parallel"],
             "remaining": sum(1 for _ in work_items(output, plan, eligible))}
@@ -330,6 +350,7 @@ async def run_live(output, parallel):
     require_docker()
     plan = load_plan(output)
     controls = read_controls(output)
+    validate_frozen_inputs(output, plan)
     eligible = [task for task, entry in controls.items() if entry["eligible"]]
     if not eligible:
         raise ValueError("No task passed its official controls; no model calls were made")

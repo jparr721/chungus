@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fetchGitCommit, git, OBJECT_ID } from "../../src/pi/workspace.ts";
+import { sha256 } from "../../src/storage/runs.ts";
 
 export const systemControlCache = join(homedir(), ".cache", "chungus", "system-control");
 const repositoryName = /^(?!\.{1,2}\/)[A-Za-z0-9_.-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
@@ -19,7 +20,8 @@ export function cacheRepository(cache: string, repository: string): string {
 
 /** Read only identities. Statements and reference file lists belong to the evaluation step. */
 export async function readDevsetSources(path: string) {
-  const value = JSON.parse(await readFile(path, "utf8"));
+  const raw = await readFile(path);
+  const value = JSON.parse(raw.toString("utf8"));
   if (value?.schemaVersion !== 1 || !Array.isArray(value.tasks) || typeof value.sourceTreeSha256 !== "string" ||
       !/^[0-9a-f]{64}$/.test(value.sourceTreeSha256) || typeof value.dataset !== "string" || typeof value.revision !== "string")
     throw new Error("Invalid System Control development set");
@@ -28,7 +30,8 @@ export async function readDevsetSources(path: string) {
         typeof row.baseCommit !== "string" || !OBJECT_ID.test(row.baseCommit)) throw new Error("Invalid development source identity");
     return { repository: row.repository, baseCommit: row.baseCommit };
   }) as DevelopmentSource[];
-  return { dataset: value.dataset as string, revision: value.revision as string, sourceTreeSha256: value.sourceTreeSha256 as string, tasks };
+  return { dataset: value.dataset as string, revision: value.revision as string,
+    sourceTreeSha256: value.sourceTreeSha256 as string, devsetSha256: sha256(raw), tasks };
 }
 
 function commitType(path: string, commit: string) {

@@ -11,22 +11,25 @@ from unittest import mock
 
 from harbor_agent import ChungusPi, MODEL, PI_VERSION
 from harbor_benchmark import DECISION_HOST, INFERENCE_HOST, control_config, summarize, trial_config, work_items
+from inspect_swe_rebench import tree_digest
 
 ROOT = Path(__file__).resolve().parents[3]
 
 
 def plan_fixture(root):
     conditions = [
-        {"id": "native-pi", "mode": "native-pi", "configFile": None, "decision": False},
+        {"id": "native-pi", "mode": "native-pi", "configFile": None, "configSha256": None, "decision": False},
         {"id": "pi-task-driven", "mode": "pi-task-driven", "configFile": "conditions/pi-task-driven.json", "decision": False},
         {"id": "entry", "mode": "pi-task-driven", "configFile": "conditions/entry.json", "decision": True},
     ]
     (root / "conditions").mkdir()
     for c in conditions[1:]:
         (root / c["configFile"]).write_text("{}")
+        c["configSha256"] = hashlib.sha256(b"{}").hexdigest()
     tasks = [{"id": f"task-{i}", "baseCommit": str(i) * 40, "package": f"tasks/task-{i}/package"} for i in range(3)]
     for t in tasks:
         (root / t["package"]).mkdir(parents=True)
+        t["taskTreeSha256"] = tree_digest(root / t["package"])
     return {"version": "fixture", "attempts": 2, "budgetCalls": None, "tasks": tasks, "conditions": conditions,
             "studies": [{"id": "versus-native-pi", "comparisons": [{"baseline": "native-pi", "condition": "entry"}]}]}
 
@@ -120,6 +123,27 @@ class RunnerTest(unittest.TestCase):
             with mock.patch("harbor_benchmark.implementation_identity", return_value="changed"):
                 with self.assertRaisesRegex(ValueError, "implementation changed"):
                     resume_plan(root)
+
+    def test_resume_and_live_refuse_mixed_frozen_inputs(self):
+        from harbor_benchmark import resume_plan, run_live
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = {**plan_fixture(root), "parallel": 9, "implementationSha256": "frozen"}
+            (root / "plan.json").write_text(json.dumps(plan))
+            (root / "controls.json").write_text(json.dumps({"task-0": {"eligible": True}}))
+            config = root / plan["conditions"][1]["configFile"]
+            with mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"), \
+                 mock.patch("harbor_benchmark.require_docker"), mock.patch("harbor_benchmark.run_trials") as trials:
+                config.write_text('{"modified": true}')
+                with self.assertRaisesRegex(ValueError, "Frozen condition changed: pi-task-driven"):
+                    resume_plan(root)
+                config.write_text("{}")
+                self.assertEqual(resume_plan(root)["remaining"], 6)
+                (root / plan["tasks"][0]["package"] / "modified").write_text("changed")
+                with self.assertRaisesRegex(ValueError, "Frozen task package changed: task-0"):
+                    asyncio.run(run_live(root, 9))
+                trials.assert_not_called()
 
     def test_summary_counts_solved_failed_and_errors_per_condition(self):
         rows = [
