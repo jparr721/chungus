@@ -309,7 +309,7 @@ export function startNativeHarborDiagnostic(options: {
     || options.calls < 1 || options.calls > 1000) throw new Error("Invalid diagnostic version or model-turn budget");
   const helper = "research/round2/benchmark/harbor_pair.py";
   const root = benchmarkRoot(import.meta.dirname, [helper, "research/round2/benchmark/harbor_agent.py",
-    "research/round2/benchmark/harbor-report.mjs", "dist/src/harbor-diagnostic.js", "dist/src/harbor-package-lock.json"]);
+    "research/round2/benchmark/harbor-report.mjs", "dist/src/harbor-diagnostic.js", "dist/src/harbor-bun.lock"]);
   const cache = join(homedir(), ".cache", "chungus", "benchmarks");
   const directory = join(cache, "swe-rebench-july-2026", "diagnostics", randomUUID());
   const controller = new AbortController();

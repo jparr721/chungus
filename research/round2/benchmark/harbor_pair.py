@@ -36,7 +36,7 @@ def implementation_identity(root):
     for name in ("package.json", "configs/research.json",
                  "research/round2/benchmark/harbor_agent.py", "research/round2/benchmark/harbor_pair.py"):
         entries.append([name, hashlib.sha256((root / name).read_bytes()).hexdigest()])
-    entries.append(["package-lock.json", hashlib.sha256(pinned_lock(root).read_bytes()).hexdigest()])
+    entries.append(["bun.lock", hashlib.sha256(pinned_lock(root).read_bytes()).hexdigest()])
     return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
 
 

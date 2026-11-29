@@ -13,13 +13,13 @@ TASK_ID = "ludo-technologies__pyscn-500"
 BASE = "da2236d79042a50fae7f8549791f871fe22af140"
 MODEL = "openai/gpt-6-luna"
 PI_VERSION = "1.7.0"
+BUN_VERSION = "1.3.14"
 REMOTE = "/tmp/chungus-diagnostic"
 
 
 def pinned_lock(root):
-    # npm package installations do not retain a root package-lock.json. The
-    # build packages its exact copy alongside the headless diagnostic.
-    return root / "dist/src/harbor-package-lock.json"
+    # Include the exact frozen Bun lock with the built diagnostic package.
+    return root / "dist/src/harbor-bun.lock"
 
 
 class ChungusPi(Pi):
@@ -57,13 +57,15 @@ class ChungusPi(Pi):
                 target = stage / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(self.package_root / relative, target)
-            shutil.copyfile(pinned_lock(self.package_root), stage / "package-lock.json")
+            shutil.copyfile(pinned_lock(self.package_root), stage / "bun.lock")
             shutil.copytree(self.package_root / "dist/src", stage / "dist/src")
             await environment.upload_dir(stage, REMOTE)
         if environment.default_user is not None:
             await self.exec_as_root(environment, command=f"chown -R {shlex.quote(str(environment.default_user))} {shlex.quote(REMOTE)}")
         await self.exec_as_agent(environment,
-            command=f". ~/.nvm/nvm.sh; cd {shlex.quote(REMOTE)} && npm ci --ignore-scripts")
+            command=f". ~/.nvm/nvm.sh; npm install -g --no-audit --no-fund --ignore-scripts=false bun@{BUN_VERSION}"
+                    f" && test \"$(bun --version)\" = {shlex.quote(BUN_VERSION)}"
+                    f" && cd {shlex.quote(REMOTE)} && bun install --frozen-lockfile --ignore-scripts")
 
     async def run(self, instruction, environment, context):
         if hashlib.sha256(instruction.encode()).hexdigest() != self.task["statementSha256"]:

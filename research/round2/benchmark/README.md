@@ -196,7 +196,7 @@ independent grader determines success.
 Build the package, then use the Python interpreter for Harbor 0.27.0:
 
 ```sh
-npm run build
+bun run build
 python research/round2/benchmark/harbor_pair.py prepare --release /path/to/downloaded-release --output /path/to/version-run --version version-label --calls 20
 python research/round2/benchmark/harbor_pair.py controls --output /path/to/version-run
 ```

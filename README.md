@@ -4,11 +4,11 @@ Chungus is a native Pi extension for research on coding-agent orchestration and 
 
 ## Load the plugin
 
-Use Pi `1.7.0` and Node `>=22.19.0`.
+Use Pi `1.7.0`, Node `>=22.19.0`, and Bun `1.3.14`.
 
 ```sh
-npm ci
-npm run build
+bun install --frozen-lockfile --ignore-scripts
+bun run build
 pi -e "$PWD/dist/extensions/index.js"
 ```
 
@@ -130,13 +130,13 @@ See the [upstream source and license](THIRD_PARTY_NOTICES.md).
 
 ## Headless runs and evaluation
 
-After building, run `npm run chungus -- --help`. The CLI's provider/model arguments name an available Pi chat model; configuration can override it per condition or role. Live inference always requires `--live` (and repository work requires `--allow-private-repo`).
+After building, run `bun run chungus -- --help`. The CLI's provider/model arguments name an available Pi chat model; configuration can override it per condition or role. Live inference always requires `--live` (and repository work requires `--allow-private-repo`).
 
 ```sh
-npm run chungus -- run --provider PROVIDER --model MODEL --mode pi-task-driven --repo /path/to/repo --task-file /path/to/task.txt --config /path/to/research.json --live --allow-private-repo
-npm run chungus -- benchmark --provider PROVIDER --model MODEL --manifest /path/to/manifest.json --output /path/to/runs --live
+bun run chungus -- run --provider PROVIDER --model MODEL --mode pi-task-driven --repo /path/to/repo --task-file /path/to/task.txt --config /path/to/research.json --live --allow-private-repo
+bun run chungus -- benchmark --provider PROVIDER --model MODEL --manifest /path/to/manifest.json --output /path/to/runs --live
 ```
 
 The benchmark runner freezes task/config bytes, model/runner identity, repository commits and grading identity, pairs independent attempts across conditions, persists frozen candidates and resumes without re-dispatching claimed attempts. The CLI's built-in `candidate-sha256-v1` grader is for exact expected-artifact fixtures; real external coding benchmarks must supply an independent grader through `runBenchmark`. Hidden labels are never passed to agent calls. A manifest has `schemaVersion: 1`, `repetitions`, `graderId`, `tasks` (`id`, `taskFile`, `expectedCandidateSha256`; also `repo` and `baseCommit` for repository tasks) and `conditions` (`id`, `mode`, `configFile`). Use actual SHA-256 hashes and paths relative to the manifest; keep raw and repository tasks separate.
 
-Run `npm test` for offline fixtures and `npm run typecheck && npm run build` with the pinned dependencies installed. Tests never make live model requests. The real Pi faux integration test explicitly skips only when the required packages are absent.
+Run `bun run test` for offline fixtures and `bun run typecheck && bun run build` with the pinned dependencies installed. Tests never make live model requests. The real Pi faux integration test explicitly skips only when the required packages are absent.
