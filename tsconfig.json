@@ -12,11 +12,14 @@
     "types": [
       "node"
     ],
-    "resolveJsonModule": true
+    "resolveJsonModule": true,
+    "noUnusedLocals": true,
+    "allowJs": true
   },
   "include": [
     "src/**/*.ts",
     "extensions/**/*.ts",
-    "tests/**/*.ts"
+    "tests/**/*.ts",
+    "research/**/*.ts"
   ]
 }

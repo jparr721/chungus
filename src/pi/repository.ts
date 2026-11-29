@@ -2,7 +2,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { ModelProtocolError, modelReplyRecord, parseModelJson } from "../model-protocol.ts";
+import { ModelProtocolError, parseModelJson } from "../model-protocol.ts";
 import { DESIGN_ROUNDS } from "../config.ts";
 import type { Config, Mode, RepoPolicy } from "../config.ts";
 import { activeContextQuery, compactObservations, contextArtifact, retrieveContext } from "../context.ts";

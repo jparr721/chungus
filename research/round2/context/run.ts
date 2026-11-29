@@ -80,7 +80,7 @@ async function project(rep:number,preparing:boolean){
         const values=rankValues[id];
         if(!values) return {};
         if(values.length!==candidates.length || values.some(s=>!Number.isFinite(s)||s<0||s>1)) throw Error("Invalid rank "+id);
-        return Object.fromEntries(candidates.map((v,i)=>[v.id,values[i]]));
+        return Object.fromEntries(candidates.map((v,i)=>[v.id,values[i]!]));
       };
       const policy={...base,...options};
       const handoff=await selectContext(instruction+"\nQuestion: "+x.query,x.query,current(x),archive(x),policy,signal,rank,x.id);
@@ -136,7 +136,7 @@ function payload(arm:string,rep:number,ids:Set<string>){
   }
   return {workerInput:prompts.reduce((s,v)=>s+v.prompt.length,0),workerOutput:chars(mapped(values)),auxInput,auxOutput};
 }
-function bootstrap(arms:Record<string,Record<string,boolean>>,comparisons:string[][]){
+function bootstrap(arms:Record<string,Record<string,boolean>>,comparisons:readonly (readonly [string,string])[]){
   const families=[...new Set(fixtures.map(x=>x.family))];
   let seed=0x548a11;
   const rng=()=>((seed=Math.imul(1664525,seed)+1013904223|0)>>>0)/2**32;
@@ -177,7 +177,7 @@ function score(){
       input:prompts.reduce((s,v)=>s+v.prompt.length,0),output:chars(values),auxInput:auxIn,auxOutput:auxOut,notes:noteStats});
   }
   const comparisons=[["full","full-retrieval"],["full-retrieval","lexical"],["lexical","masked"],["lexical","decision-selection"],
-    ["masked","decision-compaction"],["summary","decision-compaction"],["full-retrieval","decision"],["notes-verbose","notes-concise"]];
+    ["masked","decision-compaction"],["summary","decision-compaction"],["full-retrieval","decision"],["notes-verbose","notes-concise"]] as const;
   type ProjectionRow={id:string;chars:number;implementationPresent:boolean;settingsPresent:boolean;retrieved:number;kept:number};
   const structure=[];
   for(let repeat=1;repeat<=3;repeat++) {

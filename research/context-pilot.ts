@@ -111,7 +111,7 @@ async function project(stage: "prepare" | "project") {
         const job = { id, purpose, question: query, candidates: candidates.map((a, i) => ({ id: "c" + (i + 1), text: a.text })) };
         if (!jobs.some(j => j.id === id)) jobs.push(job);
         const scores = replies.find(r => r.id === id)?.scores ?? {};
-        return Object.fromEntries(candidates.map((a, i) => [a.id, scores["c" + (i + 1)]]));
+        return Object.fromEntries(candidates.map((a, i) => [a.id, scores["c" + (i + 1)] ?? Number.NaN]));
       };
       const policy = { ...base, ...options };
       const required = `${instruction}\nQuestion: ${c.question}`;
