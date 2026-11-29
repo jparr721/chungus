@@ -61,7 +61,7 @@ function gitBlobId(oid: string, bytes: Buffer): string {
   return createHash(oid.length === 40 ? "sha1" : "sha256").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 }
 
-function gitInvocation(directory: string, args: readonly string[], index?: string) {
+function gitInvocation(directory: string, args: readonly string[], index?: string, protocols = "") {
   return {
     args: [
       "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
@@ -78,7 +78,7 @@ function gitInvocation(directory: string, args: readonly string[], index?: strin
       GIT_NO_REPLACE_OBJECTS: "1",
       GIT_NO_LAZY_FETCH: "1",
       GIT_ATTR_NOSYSTEM: "1",
-      GIT_ALLOW_PROTOCOL: "",
+      GIT_ALLOW_PROTOCOL: protocols,
       ...(index === undefined ? {} : { GIT_INDEX_FILE: index }),
     } },
   };
@@ -86,12 +86,25 @@ function gitInvocation(directory: string, args: readonly string[], index?: strin
 
 /** Git plumbing with no output-size or wall-clock ceiling unless a caller sets one. */
 export function git(directory: string, args: readonly string[], input: Buffer | Iterable<Buffer> | AsyncIterable<Buffer> = EMPTY, index?: string, maxBuffer = Infinity, timeoutMs = 0): Promise<Buffer> {
-  const invocation = gitInvocation(directory, args, index);
+  return runGit(gitInvocation(directory, args, index), args[0], input, maxBuffer, timeoutMs);
+}
+
+/** Only snapshot fetching enables transfers. Keep that permission out of repository workspace commands. */
+export function fetchGitCommit(directory: string, remote: URL, commit: string): Promise<Buffer> {
+  const protocol = remote.protocol.slice(0, -1);
+  if (!["https", "file"].includes(protocol) || !OBJECT_ID.test(commit)) throw new Error("Invalid snapshot fetch");
+  const args = ["fetch", "--depth=1", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-fetch-head",
+    "--", remote.href, `${commit}:refs/chungus/${commit}`];
+  return runGit(gitInvocation(directory, args, undefined, protocol), "fetch", EMPTY, Infinity, 0);
+}
+
+function runGit(invocation: ReturnType<typeof gitInvocation>, command: string | undefined,
+  input: Buffer | Iterable<Buffer> | AsyncIterable<Buffer>, maxBuffer: number, timeoutMs: number): Promise<Buffer> {
   return new Promise((resolveOutput, reject) => {
     const child = execFile("git", invocation.args, {
       ...invocation.options, encoding: "buffer", maxBuffer, timeout: timeoutMs,
     }, (error, stdout) => {
-      if (error) reject(new Error("Git could not " + args[0] + " the repository snapshot", { cause: error }));
+      if (error) reject(new Error("Git could not " + command + " the repository snapshot", { cause: error }));
       else resolveOutput(stdout);
     });
     if (Buffer.isBuffer(input)) {
