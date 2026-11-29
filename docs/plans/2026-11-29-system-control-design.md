@@ -100,6 +100,10 @@ Every run (runRepository, src/pi/repository.ts)
 - whether localization is on;
 - the maintenance model.
 
+The [fresh-role handoff decision](2026-11-29-fresh-role-handoff.md) defines
+the opt-in joint ranking of file entries and task findings under one budget,
+and the separate-ranking alternative.
+
 ## Choosing the builder model
 
 - **Candidates:**
