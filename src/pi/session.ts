@@ -4,7 +4,7 @@ import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/
 import type { Api, AssistantMessageEventStream, Context, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import type { ModelPolicy, ModelSpec } from "../config.ts";
-import { describePiReply } from "../decision.ts";
+import { describePiReply, redactCredentials } from "../decision.ts";
 import type { RunContext } from "../run.ts";
 
 export { describePiReply } from "../decision.ts";
@@ -129,9 +129,10 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
                 ...(changed ? { disableContinuation: true } : {}) });
               resolve(stream);
               return await stream.result();
-            } catch {
+            } catch (error) {
               signal.throwIfAborted();
-              throw new Error("Pi model request failed");
+              const detail = error instanceof Error && error.message ? `: ${redactCredentials(error.message)}` : "";
+              throw new Error(`Pi model request failed${detail}`);
             }
           }, (message) => ({ ...describePiReply(message, model.cost), requestedThinkingLevel: selected.thinkingLevel,
             // A failed provider stream with no usage receipt is infrastructure,
@@ -153,7 +154,9 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
       if (dispatchFailure) throw dispatchFailure.error;
       const reply = agent.state.messages.findLast((message) => message.role === "assistant");
       if (!reply || reply.role !== "assistant" || reply.stopReason === "error" || reply.stopReason === "aborted") {
-        throw new Error("Pi role did not settle with a usable response");
+        // Keep the provider's own explanation (e.g. a 401 or a blocked connection) for diagnosis.
+        const detail = reply?.role === "assistant" && reply.errorMessage ? `: ${redactCredentials(reply.errorMessage)}` : "";
+        throw new Error(`Pi role did not settle with a usable response${detail}`);
       }
       return reply.content.flatMap((content) => content.type === "text" ? [content.text] : []).join("").trim();
     } finally {

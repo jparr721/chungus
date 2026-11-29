@@ -286,7 +286,7 @@ export async function runHarborDiagnosticPhases(options: {
 }): Promise<void> {
   const { directory, release, version, calls, signal, onStage, run, environment } = options;
   const key = environment.OPENAI_API_KEY;
-  if (!key?.trim()) throw new Error("Launch Pi with the OpenAI API key available in its environment. No paid attempts started.");
+  if (!key?.trim()) throw new Error("No OpenAI API key: log in to OpenAI in Pi (/login) or set OPENAI_API_KEY. No paid attempts started.");
   const env = preparationEnvironment(environment);
   signal.throwIfAborted();
   onStage("Preparing the reviewed SWE-rebench diagnostic");
@@ -304,6 +304,8 @@ export async function runHarborDiagnosticPhases(options: {
  * owns the two independent trials and the official grader. */
 export function startNativeHarborDiagnostic(options: {
   version: string; calls: number; onStage: (line: string) => void;
+  /** The OpenAI key Pi resolved from its own login; falls back to OPENAI_API_KEY. */
+  apiKey?: string;
 }): HarborDiagnosticHandle {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(options.version) || !Number.isSafeInteger(options.calls)
     || options.calls < 1 || options.calls > 1000) throw new Error("Invalid diagnostic version or model-turn budget");
@@ -316,7 +318,8 @@ export function startNativeHarborDiagnostic(options: {
   const result = (async () => {
     const python = await harborPython();
     await runHarborDiagnosticPhases({ directory, release: join(cache, "swe-rebench-07-2026"),
-      version: options.version, calls: options.calls, environment: process.env,
+      version: options.version, calls: options.calls,
+      environment: options.apiKey?.trim() ? { ...process.env, OPENAI_API_KEY: options.apiKey } : process.env,
       signal: controller.signal, onStage: options.onStage,
       async run(phase, args, env, signal) {
         await new Promise<void>((resolvePromise, reject) => {

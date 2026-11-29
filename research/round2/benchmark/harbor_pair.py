@@ -135,7 +135,7 @@ def trial_config(output, plan, name):
     if name in ("nop", "oracle"):
         agent = AgentConfig(name=name)
     elif name == "pi":
-        agent = AgentConfig(name="pi", model_name=MODEL, kwargs=options, override_timeout_sec=NO_AGENT_DEADLINE_SEC)
+        agent = AgentConfig(import_path="harbor_agent:NativePi", model_name=MODEL, kwargs=options, override_timeout_sec=NO_AGENT_DEADLINE_SEC)
     else:
         agent = AgentConfig(import_path="harbor_agent:ChungusPi", model_name=MODEL, override_timeout_sec=NO_AGENT_DEADLINE_SEC,
             kwargs={**options, "package_root": str(ROOT), "version_label": plan["version"], "calls": plan["budgetCalls"]})

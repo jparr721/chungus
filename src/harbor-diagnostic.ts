@@ -78,10 +78,13 @@ async function main() {
     const usage = events ? diagnosticUsage(events.events) : null;
     const summary = record(result.summary, "diagnostic outcome");
     const candidateSha256 = typeof summary.candidateSha256 === "string" ? summary.candidateSha256 : null;
+    // The run store lives in the trial container; keep the failure reason in the mounted logs.
+    const reason = typeof summary.reason === "string" ? summary.reason : null;
     await atomicWrite(join(logs, "chungus-usage.json"), JSON.stringify({ version: values.version, piVersion: VERSION,
       taskId: diagnosticTask.id, baseCommit: diagnosticTask.baseCommit, model: diagnosticTask.model, thinking: diagnosticTask.thinking,
-      budgetCalls: calls, state: result.state, candidateSha256, usage }) + "\n");
-    if (!["completed", "budget_exhausted"].includes(result.state)) throw new Error("Chungus did not settle a diagnostic attempt");
+      budgetCalls: calls, state: result.state, reason, candidateSha256, usage }) + "\n");
+    if (!["completed", "budget_exhausted"].includes(result.state))
+      throw new Error(`Chungus did not settle a diagnostic attempt (${result.state}${reason ? `: ${reason}` : ""})`);
     if (candidateSha256 !== null) {
       const patch = join(result.directory, "attempts", "initial", "candidate", "change.patch");
       if (await sha256File(patch) !== candidateSha256) throw new Error("Frozen candidate identity changed");

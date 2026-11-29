@@ -74,7 +74,8 @@ function fakePi(approve: boolean, model = "fixture-luna") {
     on() {}, getThinkingLevel() { return "medium"; }, appendEntry(_name: string, entry: unknown) { entries.push(entry); },
   } as unknown as ExtensionAPI;
   const ctx = { hasUI: true, cwd: "/fixture", thinkingLevel: "medium", model: { provider: "openai", id: model },
-    modelRegistry: { streamSimple() { throw new Error("offline fixture must not make model requests"); } },
+    modelRegistry: { streamSimple() { throw new Error("offline fixture must not make model requests"); },
+      async getApiKeyForProvider(provider: string) { return provider === "openai" ? "saved-login-key" : undefined; } },
     ui: { confirm: async (_title: string, value: string) => { confirmations.push(value); return approve; },
       notify(value: string) { notifications.push(value); }, setStatus() {}, setWidget(_key: string, lines?: string[]) { if (lines) widgets.push(lines); } },
   } as unknown as ExtensionCommandContext;
@@ -101,6 +102,8 @@ test("interactive Pi launches a paired diagnostic only after validated model sel
     starts++;
     assert.equal(options.calls, 20);
     assert.equal(options.version, "fixture-version");
+    // The key comes from Pi's own OpenAI login; no environment variable is needed.
+    assert.equal(options.apiKey, "saved-login-key");
     options.onStage("Starting Harbor oracle");
     return { directory: "/fixture/diagnostic", result, cancel: () => { cancelled++; } };
   } });

@@ -120,7 +120,9 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
           ctx.ui.setWidget("chungus-benchmark", [state.stage, "Standalone Pi vs Chungus · use /chungus-cancel to stop."]);
         };
         refresh();
-        const handle = (dependencies.startDiagnostic ?? startNativeHarborDiagnostic)({ version, calls,
+        // Use the OpenAI key from Pi's own login, the same credential the selected model uses.
+        const apiKey = await ctx.modelRegistry.getApiKeyForProvider(HARBOR_DIAGNOSTIC.provider);
+        const handle = (dependencies.startDiagnostic ?? startNativeHarborDiagnostic)({ version, calls, apiKey,
           onStage(line) { state.stage = line; refresh(); } });
         activeDiagnostic = handle;
         state.directory = handle.directory;

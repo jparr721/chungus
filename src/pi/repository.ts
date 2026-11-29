@@ -2,7 +2,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { ModelProtocolError, modelReplyRecord } from "../model-protocol.ts";
+import { ModelProtocolError, modelReplyRecord, parseModelJson } from "../model-protocol.ts";
 import type { Config, Mode, RepoPolicy } from "../config.ts";
 import { activeContextQuery, compactObservations, contextArtifact, retrieveContext } from "../context.ts";
 import type { ContextArtifact } from "../context.ts";
@@ -54,10 +54,7 @@ async function repositoryOutput(config: Config, repo: string): Promise<string> {
 }
 
 function parseReply(text: string, role: string): Record<string, unknown> {
-  let value: unknown;
-  try { value = JSON.parse(text.trim()) as unknown; }
-  catch { throw new ModelProtocolError(`${role} returned invalid JSON`); }
-  return modelReplyRecord(value, `${role} reply`);
+  return parseModelJson(text, role);
 }
 
 function field(reply: Record<string, unknown>, name: string): string {

@@ -22,10 +22,30 @@ def pinned_lock(root):
     return root / "dist/src/harbor-bun.lock"
 
 
+# SWE-rebench images set XDG_CONFIG_HOME, so nvm's installer puts nvm in
+# $XDG_CONFIG_HOME/nvm while Harbor's Pi install then loads $HOME/.nvm/nvm.sh.
+# Linking the two before installation fixes setup without changing the
+# environment either agent runs in.
+NVM_HOME_LINK = (
+    'if [ -n "${XDG_CONFIG_HOME:-}" ] && [ ! -e "$HOME/.nvm" ] && [ ! -L "$HOME/.nvm" ]; then '
+    'mkdir -p "$XDG_CONFIG_HOME" && ln -s "$XDG_CONFIG_HOME/nvm" "$HOME/.nvm"; fi'
+)
+
+
+class NativePi(Pi):
+    """Harbor's standard Pi agent; only its installation is made image-compatible."""
+
+    async def install(self, environment):
+        await self.exec_as_agent(environment, command=NVM_HOME_LINK)
+        await super().install(environment)
+
+
 class ChungusPi(Pi):
     # Native Pi's session resume and trajectory converter do not describe
     # Chungus's separate role sessions. Only claim supported capabilities.
-    capabilities = AgentCapabilities(reasoning_effort=True)
+    # base_url must stay enabled: without it Harbor does not resolve the provider
+    # endpoint, so the agent phase's network allowlist omits api.openai.com.
+    capabilities = AgentCapabilities(reasoning_effort=True, base_url=True)
 
     def __init__(self, *args, package_root, version_label, calls, **kwargs):
         super().__init__(*args, **kwargs)
@@ -49,6 +69,7 @@ class ChungusPi(Pi):
     async def install(self, environment):
         # Reuse Harbor's normal pinned Pi installation; do not copy the
         # operator's auth files or local platform-specific node_modules.
+        await self.exec_as_agent(environment, command=NVM_HOME_LINK)
         await super().install(environment)
         with tempfile.TemporaryDirectory(prefix="chungus-harbor-") as temp:
             stage = Path(temp)

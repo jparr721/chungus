@@ -203,6 +203,16 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal((cappedResult.summary as { candidateSha256: string }).candidateSha256, sha256(patch));
   assert.equal(await readFile(original, "utf8"), "before\n");
 
+  // A provider failure explains itself in the run outcome without leaking credentials.
+  faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "401 Incorrect API key provided: sk-proj-abc123SECRET" })]);
+  const failingRun = await startRepository("pi-standard", parseConfig({ output, maxCalls: 3, repo: { allowedPaths: ["src"] } }),
+    { repo: source, task: "Update the value", pi: host });
+  const failedResult = await failingRun.result;
+  assert.equal(failedResult.state, "infra_error");
+  const failureReason = (failedResult.summary as { reason: string }).reason;
+  assert.match(failureReason, /401 Incorrect API key provided/);
+  assert.doesNotMatch(failureReason, /abc123SECRET/);
+
   // A standard role is bounded by its model-call budget, not by a hidden default tool-call ceiling.
   faux.setResponses([
     ...Array.from({ length: 25 }, (_, i) =>

@@ -97,9 +97,16 @@ export function describeUsage(usage?: Usage, catalogPriceKnown = true) {
   };
 }
 
+/** Provider error text for diagnostics, with anything key- or token-like removed and bounded in length. */
+export function redactCredentials(text: string): string {
+  return text.replace(/\b(sk|pk|rk)-[A-Za-z0-9_*.-]+/g, "$1-[redacted]")
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [redacted]").slice(0, 500);
+}
+
 export function describePiReply(message: AssistantMessage, catalogCost?: ModelCost): Record<string, unknown> {
   return { model: message.model, provider: message.provider, responseModel: message.responseModel ?? null,
     responseId: message.responseId ?? null, finishReason: message.stopReason, durationMs: message.durationMs ?? null,
+    errorMessage: message.errorMessage ? redactCredentials(message.errorMessage) : null,
     reportedThinkingLevel: message.thinkingLevel ?? null, providerThinkingLevel: message.providerThinkingLevel ?? null,
     usage: describeUsage(message.usage, catalogCost === undefined || catalogHasPrice(catalogCost)) };
 }

@@ -1,10 +1,67 @@
 """Harbor configuration checks only; no trial or provider calls."""
+import asyncio
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
+from harbor.agents.installed.pi import Pi
+from harbor_agent import NVM_HOME_LINK, ChungusPi, NativePi
 from harbor_pair import trial_config, reward, MODEL, PI_VERSION
+
+
+class _StopAfterLink(Exception):
+    pass
+
+
+class InferenceEndpointTest(unittest.TestCase):
+    def test_both_arms_resolve_the_same_allowlisted_inference_endpoint(self):
+        # Harbor adds only this host to the agent phase's network allowlist.
+        root = Path(__file__).resolve().parents[3]
+        options = {"version": PI_VERSION, "reasoning_effort": "medium", "max_turns": 20}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-not-a-key"}):
+            native = NativePi(logs_dir=Path(directory) / "native", model_name=MODEL, **options)
+            chungus = ChungusPi(logs_dir=Path(directory) / "chungus", model_name=MODEL, package_root=root,
+                                version_label="fixture", calls=20, **options)
+            self.assertEqual(native.model_connection.inference_base_url, "https://api.openai.com/v1")
+            self.assertEqual(chungus.model_connection.inference_base_url, native.model_connection.inference_base_url)
+
+
+class NvmHomeTest(unittest.TestCase):
+    def test_link_follows_xdg_config_home_only_when_needed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home, xdg = root / "home", root / "xdg"
+            home.mkdir()
+            env = {"HOME": str(home), "XDG_CONFIG_HOME": str(xdg), "PATH": os.environ["PATH"]}
+            subprocess.run(["bash", "-c", NVM_HOME_LINK], env=env, check=True)
+            self.assertEqual(os.readlink(home / ".nvm"), str(xdg / "nvm"))
+            subprocess.run(["bash", "-c", NVM_HOME_LINK], env=env, check=True)  # idempotent
+            plain = root / "plain"
+            plain.mkdir()
+            subprocess.run(["bash", "-c", NVM_HOME_LINK], env={"HOME": str(plain), "PATH": os.environ["PATH"]}, check=True)
+            self.assertFalse(os.path.lexists(plain / ".nvm"))
+
+    def test_both_arms_link_nvm_home_before_harbor_installs_pi(self):
+        for cls in (NativePi, ChungusPi):
+            agent = cls.__new__(cls)
+            commands = []
+
+            async def record(_self, _environment, command, **_kwargs):
+                commands.append(command)
+
+            async def harbor_install(_self, _environment):
+                commands.append("harbor-pi-install")
+                raise _StopAfterLink()
+
+            with mock.patch.object(cls, "exec_as_agent", record), mock.patch.object(Pi, "install", harbor_install):
+                with self.assertRaises(_StopAfterLink):
+                    asyncio.run(agent.install(SimpleNamespace(default_user=None)))
+            self.assertEqual(commands, [NVM_HOME_LINK, "harbor-pi-install"], cls.__name__)
+        self.assertEqual(NativePi.name(), "pi")
 
 
 class HarborPairTest(unittest.TestCase):
@@ -22,6 +79,7 @@ class HarborPairTest(unittest.TestCase):
                 self.assertEqual(pi.agent.kwargs[key], expected)
                 self.assertEqual(chungus.agent.kwargs[key], expected)
             self.assertEqual(chungus.agent.import_path, "harbor_agent:ChungusPi")
+            self.assertEqual(pi.agent.import_path, "harbor_agent:NativePi")
             # Neither model arm inherits the task's 3000 s agent deadline.
             self.assertEqual(pi.agent.override_timeout_sec, chungus.agent.override_timeout_sec)
             self.assertGreaterEqual(pi.agent.override_timeout_sec, 7 * 24 * 3600)
