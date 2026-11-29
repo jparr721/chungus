@@ -1,4 +1,4 @@
-import { DEFAULT_MAX_AGENT_RETRY_DELAY_MS, isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
+import { DEFAULT_MAX_AGENT_RETRY_DELAY_MS, isContextOverflow, isRetryableAssistantError, retryDelayMs } from "@earendil-works/pi-ai";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 
 /** Standalone Pi's default recovery from transient provider failures (pi-coding-agent settings defaults:
@@ -22,4 +22,21 @@ export function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
     const stop = () => { clearTimeout(timer); reject(signal.reason); };
     signal.addEventListener("abort", stop, { once: true });
   });
+}
+
+export type ProviderAttempt<T> =
+  | { kind: "success"; value: T }
+  | { kind: "failed"; stopReason: "error"; errorMessage?: string };
+
+/** Retry provider error replies. A thrown dispatch gate, cancellation or protocol failure still ends immediately. */
+export async function withRecovery<T>(attempt: () => Promise<ProviderAttempt<T>>, recovery: ProviderRecovery,
+  contextWindow: number | undefined, signal: AbortSignal,
+  onRetry: (attempt: number, delayMs: number, errorMessage?: string) => void): Promise<ProviderAttempt<T>> {
+  for (let failures = 0; ; failures++) {
+    const outcome = await attempt();
+    if (outcome.kind === "success" || failures >= recovery.maxRetries || !isTransientFailure(outcome, contextWindow)) return outcome;
+    const delayMs = retryDelayMs(recovery, failures + 1);
+    onRetry(failures + 1, delayMs, outcome.errorMessage);
+    await abortableDelay(delayMs, signal);
+  }
 }

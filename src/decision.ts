@@ -1,10 +1,9 @@
-import { retryDelayMs } from "@earendil-works/pi-ai";
 import type { AssistantMessage, ClassifierContext, ClassifierResult, ModelCost, Usage } from "@earendil-works/pi-ai";
 import type { DecisionPolicy } from "./config.ts";
 import type { PiSession } from "./pi/session.ts";
 import { lexicalScores } from "./context.ts";
-import { abortableDelay, isTransientFailure, PI_RECOVERY } from "./provider-recovery.ts";
-import type { ProviderRecovery } from "./provider-recovery.ts";
+import { PI_RECOVERY, withRecovery } from "./provider-recovery.ts";
+import type { ProviderAttempt, ProviderRecovery } from "./provider-recovery.ts";
 import type { RunContext } from "./run.ts";
 import { UnsupportedRun } from "./run.ts";
 import { sha256 } from "./storage/runs.ts";
@@ -232,19 +231,17 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
 
   /** One decision request, recovered from transient provider failures exactly like a Chungus role. */
   async function ask(purpose: DecisionPurpose, query: string, group: readonly DecisionCandidate[], signal: AbortSignal) {
-    for (let failures = 0; ; failures++) {
-      const outcome = await askOnce(purpose, query, group, signal);
-      if (outcome.kind === "scores") return outcome.scores;
-      if (failures >= recovery.maxRetries || !isTransientFailure(outcome, (classifier ?? chat)?.contextWindow)) throw providerFailure(outcome.errorMessage);
-      const delayMs = retryDelayMs(recovery, failures + 1);
-      run.store.event("provider_retry", { role: `decision:${purpose}`, attempt: failures + 1, maxRetries: recovery.maxRetries, delayMs,
-        errorMessage: outcome.errorMessage ? redactCredentials(outcome.errorMessage) : null });
-      await abortableDelay(delayMs, signal);
-    }
+    const outcome = await withRecovery(() => askOnce(purpose, query, group, signal),
+      recovery, (classifier ?? chat)?.contextWindow, signal, (attempt, delayMs, errorMessage) => {
+        run.store.event("provider_retry", { role: `decision:${purpose}`, attempt, maxRetries: recovery.maxRetries, delayMs,
+          errorMessage: errorMessage ? redactCredentials(errorMessage) : null });
+      });
+    if (outcome.kind === "failed") throw providerFailure(outcome.errorMessage);
+    return outcome.value;
   }
 
-  type Outcome = { kind: "scores"; scores: DecisionScores | undefined } | { kind: "failed"; stopReason: "error"; errorMessage?: string };
-  async function askOnce(purpose: DecisionPurpose, query: string, group: readonly DecisionCandidate[], signal: AbortSignal): Promise<Outcome> {
+  async function askOnce(purpose: DecisionPurpose, query: string, group: readonly DecisionCandidate[],
+    signal: AbortSignal): Promise<ProviderAttempt<DecisionScores | undefined>> {
     if (classifier && registry) {
       const reply = await run.dispatch(`decision:${purpose}`, () => registry.classify(classifier,
         classifierInput(purpose, query, group), { signal, maxRetries: 0 }),
@@ -257,7 +254,7 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
       // rather than throwing. Without a usage receipt the provider never answered: that is infrastructure,
       // exactly like a failed Luna request, and must not quietly become the heuristic.
       if (reply.stopReason === "error" && !reply.usage) return { kind: "failed", stopReason: "error", errorMessage: reply.errorMessage };
-      return { kind: "scores", scores: classifierScores(reply, group) };
+      return { kind: "success", value: classifierScores(reply, group) };
     }
     if (chat) {
       const reply = await run.dispatch(`decision:${purpose}`, () => host.stream(chat, {
@@ -269,9 +266,9 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
       signal.throwIfAborted();
       if (reply.stopReason === "aborted") throw new DOMException("Decision provider aborted", "AbortError");
       if (reply.stopReason === "error") return { kind: "failed", stopReason: "error", errorMessage: reply.errorMessage };
-      return { kind: "scores", scores: chatScores(reply, group) };
+      return { kind: "success", value: chatScores(reply, group) };
     }
-    return { kind: "scores", scores: undefined };
+    return { kind: "success", value: undefined };
   }
 }
 

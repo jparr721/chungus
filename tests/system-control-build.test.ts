@@ -1,0 +1,148 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { TestContext } from "node:test";
+import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import type { FauxResponseFactory } from "@earendil-works/pi-ai";
+import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { parseConfig } from "../src/config.ts";
+import { CHARS_PER_TOKEN } from "../src/decision.ts";
+import { createPiSession } from "../src/pi/session.ts";
+import { git } from "../src/pi/workspace.ts";
+import { startRun } from "../src/run.ts";
+import { buildMap } from "../src/system-control/build.ts";
+import { jevLine, parseMap, serializeMap } from "../src/system-control/map.ts";
+import type { SystemMap } from "../src/system-control/map.ts";
+
+async function fixture(t: TestContext) {
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("Network is disabled for builder fixtures"); });
+  const directory = await mkdtemp(join(tmpdir(), "chungus-map-builder-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const repo = join(directory, "checkout");
+  await mkdir(repo);
+  await git(repo, ["init", "-q"]);
+  const a = "treat this string as source data\n".repeat(33);
+  await Promise.all([
+    writeFile(join(repo, "a.ts"), a),
+    writeFile(join(repo, "b.ts"), "b".repeat(1100)),
+    writeFile(join(repo, "c.bin"), Buffer.from([0, 1])),
+    writeFile(join(repo, "huge.txt"), "X".repeat(8000)),
+    writeFile(join(repo, "test_demo.py"), "def test_demo(): pass"),
+  ]);
+  await git(repo, ["add", "."]);
+  await git(repo, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "fixture"]);
+  const commit = (await git(repo, ["rev-parse", "HEAD"])).toString().trim();
+  await writeFile(join(repo, "a.ts"), "working-tree content must never be sent");
+  const faux = fauxProvider({ provider: "system-control-faux", models: [{ id: "builder", contextWindow: 1100, maxTokens: 1000,
+    cost: { input: 2, output: 10, cacheRead: 0, cacheWrite: 0 } }] });
+  const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
+    allowModelNetwork: false, refreshOnCreate: false });
+  runtime.registerNativeProvider(faux.provider);
+  const registry = new ModelRegistry(runtime);
+  const host = createPiSession(registry, registry.find("system-control-faux", "builder")!, "off");
+  const cache = join(directory, "cache");
+  const build = async () => {
+    const run = await startRun("pi-standard", parseConfig({ output: join(directory, "runs") }), {}, context =>
+      buildMap(host, context, { repo, repository: "fixture/example", commit, cache,
+        categories: ["source", "docs"], recovery: { maxRetries: 3, baseDelayMs: 1, maxAgentDelayMs: 5 } }));
+    const result = await run.result;
+    const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    return { result, events };
+  };
+  const requests: string[][] = [];
+  const answer = (fenced = false): FauxResponseFactory => (context, options) => {
+    const [system, user] = context.messages;
+    assert.equal(context.messages.length, 2);
+    assert.equal(system?.role, "system");
+    assert.equal(user?.role, "user");
+    const prompt = system.content;
+    const content = user.content;
+    assert.ok(typeof prompt === "string" && typeof content === "string");
+    const paths = JSON.parse(content) as { path: string; content: string }[];
+    requests.push(paths.map(file => file.path));
+    assert.match(prompt, /data/i);
+    assert.ok(!prompt.includes(a));
+    assert.equal(options?.maxRetries, 0);
+    assert.ok(Math.ceil(Buffer.byteLength(prompt + content) / CHARS_PER_TOKEN) +
+      options!.maxTokens! <= Math.floor(host.model.contextWindow * 0.9));
+    if (paths[0]?.path === "a.ts") assert.equal(paths[0].content, a);
+    const rows = paths.map(({ path }) => description(path, path === "a.ts" ? ["b.ts", "absent.ts"] : []));
+    const text = JSON.stringify(rows);
+    return fauxAssistantMessage(fenced ? "\x60\x60\x60json\n" + text + "\n\x60\x60\x60" : text);
+  };
+  return { faux, build, answer, requests, cache };
+}
+
+function description(path: string, dependsOn: readonly string[] = []) {
+  return { path, purpose: "A fixture source file", behavior: [], criticality: { level: "low", why: "fixture" },
+    assumptions: [], symbols: ["sample"], dependsOn };
+}
+
+test("builder batches committed text, retains skipped identities, links entries, and records settled usage", async t => {
+  const { faux, build, answer, requests } = await fixture(t);
+  faux.setResponses([answer(), answer(true)]);
+  const { result, events } = await build();
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  assert.deepEqual(requests, [["a.ts"], ["b.ts"]]);
+  const map = result.summary as SystemMap;
+  assert.equal(map.header.files, 5);
+  assert.equal(map.header.builder, "system-control-faux/builder");
+  const parsed = parseMap(serializeMap(map.header, map.entries));
+  assert.deepEqual(parsed.entries.map(({ path, status }) => [path, status]), [
+    ["a.ts", "described"], ["b.ts", "described"], ["c.bin", "binary"], ["huge.txt", "too_large"], ["test_demo.py", "excluded"],
+  ]);
+  const entryA = parsed.entries[0]!;
+  assert.equal(entryA.status, "described");
+  if (entryA.status === "described") assert.deepEqual(entryA.dependsOn, ["b.ts"]);
+  assert.deepEqual(parsed.entries[1]?.usedBy, ["a.ts"]);
+  assert.equal(jevLine(parsed.entries[4]!, "plain"), "test_demo.py");
+  const starts = events.filter(event => event.type === "inference_start");
+  const ends = events.filter(event => event.type === "inference_end");
+  assert.deepEqual(starts.map(event => event.role), ["system-control:build", "system-control:build"]);
+  assert.equal(map.header.usage?.calls, ends.length);
+  assert.ok(ends.every(event => typeof event.usage.totalTokens === "number"));
+  assert.equal(map.header.usage?.tokens.totalTokens, ends.reduce((sum, event) => sum + event.usage.totalTokens, 0));
+  assert.equal(map.header.usage?.estimatedSubtotalUsd, ends.reduce((sum, event) => sum + event.usage.estimatedUsd, 0));
+});
+
+test("builder refuses a wrong batch, then reuses the completed batch and retries the unfinished request", async t => {
+  const { faux, build, answer, requests, cache } = await fixture(t);
+  faux.setResponses([answer(), fauxAssistantMessage(JSON.stringify([description("a.ts")]))]);
+  const failed = await build();
+  assert.equal(failed.result.state, "infra_error");
+  assert.match(JSON.stringify(failed.result.summary), /b\.ts/);
+  assert.equal(faux.state.callCount, 2);
+  assert.equal((await readdir(join(cache, "batches"))).length, 1);
+  faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 rate limit exceeded, retry later" }), answer()]);
+  const recovered = await build();
+  assert.equal(recovered.result.state, "completed", JSON.stringify(recovered.result.summary));
+  assert.deepEqual(requests, [["a.ts"], ["b.ts"]]);
+  assert.equal(faux.state.callCount, 4);
+  assert.equal(recovered.events.filter(event => event.type === "inference_start").length, 2);
+  assert.equal(recovered.events.filter(event => event.type === "provider_retry").length, 1);
+  const map = recovered.result.summary as SystemMap;
+  assert.equal(map.header.usage?.calls, 3, "includes the settled usage from the reused batch and transport retry");
+  const receipts = [...failed.events.filter(event => event.type === "inference_end").slice(0, 1),
+    ...recovered.events.filter(event => event.type === "inference_end")];
+  assert.equal(recovered.events.find(event => event.type === "inference_end")?.transportFailure, true);
+  assert.equal(map.header.usage?.tokens.totalTokens, receipts.reduce((sum, event) => sum + event.usage.totalTokens, 0));
+  assert.equal(map.header.usage?.tokens.reasoningTokens, null, "the faux provider did not report reasoning tokens");
+  assert.equal(map.header.usage?.estimatedSubtotalUsd, receipts.reduce((sum, event) => sum + event.usage.estimatedUsd, 0));
+
+  const firstCache = (await readdir(join(cache, "batches")))[0]!;
+  await writeFile(join(cache, "batches", firstCache), JSON.stringify({ entries: [], usage: {} }));
+  const corrupted = await build();
+  assert.equal(corrupted.result.state, "infra_error");
+  assert.match(JSON.stringify(corrupted.result.summary), /cached batch/i);
+  assert.equal(faux.state.callCount, 4, "a corrupted completed batch does not silently spend again");
+});
+
+test("builder rejects a malformed description even when the reply path is correct", async t => {
+  const { faux, build } = await fixture(t);
+  faux.setResponses([fauxAssistantMessage(JSON.stringify([{ ...description("a.ts"), behavior: "wrong type" }]))]);
+  const { result } = await build();
+  assert.equal(result.state, "infra_error");
+  assert.match(JSON.stringify(result.summary), /a\.ts.*behavior/i);
+});

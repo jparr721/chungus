@@ -33,7 +33,7 @@ export type MapEntry = MapFile & (
   | { readonly status: "described"; readonly purpose: string; readonly behavior: readonly string[];
       readonly criticality: Criticality | null; readonly assumptions: readonly string[]; readonly symbols: readonly string[];
       readonly dependsOn: readonly string[]; readonly usedBy: readonly string[] }
-  | { readonly status: "binary" | "too_large"; readonly usedBy?: readonly string[] }
+  | { readonly status: "binary" | "too_large" | "excluded"; readonly usedBy?: readonly string[] }
 );
 
 export interface SystemMap {
@@ -61,7 +61,7 @@ function dollars(value: unknown, label: string): number {
   return value;
 }
 
-function parseUsage(value: unknown): MapUsage | null {
+export function parseMapUsage(value: unknown): MapUsage | null {
   if (value === null) return null;
   const row = keys(value, "map usage", ["calls", "tokens", "billedSubtotalUsd", "estimatedSubtotalUsd", "unknownCostCalls"]);
   const tokens = keys(row.tokens, "map usage tokens", tokenMetrics);
@@ -80,7 +80,7 @@ function parseHeader(value: unknown): MapHeader {
   return { kind: row.kind, version: row.version, repository: requiredText(row.repository, "map repository"),
     commit: matched(row.commit, "map commit", OBJECT_ID), builder: requiredText(row.builder, "map builder"),
     promptSha256: matched(row.promptSha256, "map prompt hash", /^[0-9a-f]{64}$/),
-    files: count(row.files, "map file count"), usage: parseUsage(row.usage) };
+    files: count(row.files, "map file count"), usage: parseMapUsage(row.usage) };
 }
 
 function texts(value: unknown, label: string): string[] {
@@ -99,13 +99,13 @@ function criticality(value: unknown, floor: boolean): Criticality | null {
   return { level: row.level, why: requiredText(row.why, "map criticality reason") };
 }
 
-function parseEntry(value: unknown, floor: boolean): MapEntry {
+export function parseMapEntry(value: unknown, floor = false): MapEntry {
   const basic = ["path", "blob", "status", "usedBy"];
   const row = keys(value, "map entry", [...basic, "purpose", "behavior", "criticality", "assumptions", "symbols", "dependsOn"]);
   const path = repositoryPath(requiredText(row.path, "map file path"));
   const blob = matched(row.blob, `blob for ${path}`, OBJECT_ID);
   const status = row.status;
-  if (status === "binary" || status === "too_large") {
+  if (status === "binary" || status === "too_large" || status === "excluded") {
     keys(row, `${status} map entry`, basic);
     return { path, blob, status, ...(row.usedBy === undefined ? {} : { usedBy: paths(row.usedBy, "usedBy") }) };
   }
@@ -125,7 +125,7 @@ export function parseMap(text: string): SystemMap {
     catch { throw new Error(`Invalid JSON on System Control map line ${index + 1}`); }
   });
   const header = parseHeader(rows[0]);
-  const entries = rows.slice(1).map(row => parseEntry(row, header.builder === "none"));
+  const entries = rows.slice(1).map(row => parseMapEntry(row, header.builder === "none"));
   if (entries.length !== header.files) throw new Error("System Control map file count differs from the header");
   if (new Set(entries.map(entry => entry.path)).size !== entries.length) throw new Error("Duplicate map file path");
   return { header, entries };
@@ -156,6 +156,7 @@ export function linkEntries(input: readonly MapEntry[]): { entries: MapEntry[]; 
 }
 
 export function jevLine(entry: MapEntry, variant: MapLineVariant): string {
+  if (entry.status === "excluded") return entry.path;
   if (entry.status !== "described")
     return `${entry.path} — ${entry.status === "binary" ? "(binary)" : "(too large to describe)"}`;
   const fields = [entry.purpose, variant === "criticality" ? entry.criticality?.level : undefined, entry.symbols.join(", ")]
