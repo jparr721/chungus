@@ -70,3 +70,26 @@ export async function evaluateBuilder(rank: DecisionRanker, tasks: readonly Deve
     medianSelected, requests: results.reduce((sum, row) => sum + row.requests, 0), mapBuildCostUsd, knownMapBuildUsd, mapsWithUnknownCost,
     costPerRecallPointUsd: mapBuildCostUsd !== null && meanRecall ? mapBuildCostUsd / (meanRecall * 100) : null } };
 }
+
+export async function evaluateMaintenance(rank: DecisionRanker, tasks: readonly DevelopmentTask[],
+  prepare: (task: DevelopmentTask) => Promise<{ maintained: SystemMap; fresh: SystemMap }>,
+  options: LocalizationOptions, signal: AbortSignal) {
+  const results = [];
+  let change = 0, gradable = 0;
+  for (const task of tasks) {
+    signal.throwIfAborted();
+    const { maintained, fresh } = await prepare(task);
+    const versions = new Map(fresh.entries.map(file => [file.path, file.blob]));
+    if (maintained.entries.length !== versions.size || maintained.entries.some(file => versions.get(file.path) !== file.blob))
+      throw new Error(`Maintenance and fresh maps do not cover the same patched tree for ${task.id}`);
+    const measure = async (map: SystemMap) => {
+      const scored = await localize(rank, task.statement, map.entries, options, signal);
+      return evaluateSelection(task, map, new Set(scored.selected.map(file => file.path)), scored.requests);
+    };
+    const a = await measure(maintained);
+    const b = await measure(fresh);
+    if (a.recall !== null && b.recall !== null) { change += a.recall - b.recall; gradable++; }
+    results.push({ id: task.id, maintained: a, fresh: b });
+  }
+  return { tasks: results, summary: { tasks: results.length, gradableTasks: gradable, meanRecallChange: gradable ? change / gradable : null } };
+}

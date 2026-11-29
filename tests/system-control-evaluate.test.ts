@@ -33,3 +33,18 @@ test("evaluation sends no gold paths, reports recall and counts reused map build
   assert.equal(result.summary.medianSelected, 1);
   assert.equal(result.summary.mapBuildCostUsd, 1.25);
 });
+
+test("maintenance evaluation compares two maps over the same patched task", async () => {
+  const { evaluateMaintenance } = await import("../src/system-control/evaluate.ts");
+  const seen: string[] = [];
+  const rank: DecisionRanker = async (_purpose, statement, _candidates, _signal, _scope, observer) => {
+    seen.push(statement);
+    observer?.onRequest();
+    return seen.length === 1 ? { f0: 0.9, f1: 0.2 } : { f0: 0.2, f1: 0.9 };
+  };
+  const task = { id: "a", repository: "o/r", baseCommit: map.header.commit, statement: "fixture statement", goldFiles: ["b.ts"] };
+  const result = await evaluateMaintenance(rank, [task], async () => ({ maintained: map, fresh: map }), {}, new AbortController().signal);
+  assert.deepEqual(seen, ["fixture statement", "fixture statement"]);
+  assert.deepEqual(result.tasks.map(row => [row.maintained.recall, row.fresh.recall]), [[0, 1]]);
+  assert.equal(result.summary.meanRecallChange, -1);
+});

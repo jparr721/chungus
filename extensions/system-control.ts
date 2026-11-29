@@ -15,11 +15,13 @@ import { startRun } from "../src/run.ts";
 import type { RunContext } from "../src/run.ts";
 import { assertOutside, atomicWrite, defaultRepositoryOutput, sha256 } from "../src/storage/runs.ts";
 import { buildMap } from "../src/system-control/build.ts";
-import { evaluateBuilder } from "../src/system-control/evaluate.ts";
+import { evaluateBuilder, evaluateMaintenance } from "../src/system-control/evaluate.ts";
 import type { DevelopmentTask } from "../src/system-control/evaluate.ts";
 import { buildFloor } from "../src/system-control/floor.ts";
+import { maintainMap } from "../src/system-control/maintain.ts";
 import { parseMap, serializeMap } from "../src/system-control/map.ts";
 import { builderKey, mapPath, modelParts } from "../src/system-control/paths.ts";
+import { withReferenceSnapshot } from "../src/system-control/reference.ts";
 import { fileCategories, trackedFiles } from "../src/system-control/tree.ts";
 import type { FileCategory } from "../src/system-control/tree.ts";
 
@@ -151,7 +153,8 @@ async function developmentTasks(path: string): Promise<DevelopmentTask[]> {
 
 async function startEvaluation(args: string[], ctx: ExtensionCommandContext, directories: SystemControlDirectories) {
   const { values } = parseArgs({ args, strict: true, options: { builder: { type: "string" }, variant: { type: "string" },
-    jev: { type: "string" }, snapshot: { type: "string", multiple: true } } });
+    jev: { type: "string" }, snapshot: { type: "string", multiple: true },
+    maintain: { type: "string" }, release: { type: "string" } } });
   const builder = values.builder;
   const variant = values.variant ?? "plain";
   if (!builder || (variant !== "plain" && variant !== "criticality")) throw new Error("Use --builder provider/model|none and --variant plain|criticality");
@@ -161,6 +164,15 @@ async function startEvaluation(args: string[], ctx: ExtensionCommandContext, dir
   if (!ctx.model || !ctx.modelRegistry.findOfType("classifier", "typesafe", id))
     throw new Error("Select a Pi model and configure the requested TypeSafe classifier");
   const host = createPiSession(ctx.modelRegistry, ctx.model, ctx.thinkingLevel ?? "off");
+  const modelSession = (name: string) => {
+    const model = ctx.modelRegistry.find(...modelParts(name));
+    if (!model) throw new Error(`Model ${name} is not in Pi's catalog`);
+    return createPiSession(ctx.modelRegistry, model, clampThinkingLevel(model, ctx.thinkingLevel ?? "off"));
+  };
+  const maintainer = values.maintain ? modelSession(values.maintain) : undefined;
+  const freshBuilder = maintainer && builder !== "none" ? modelSession(builder) : undefined;
+  if (values.release && !maintainer) throw new Error("--release applies only to a maintenance evaluation");
+  const release = values.release ? resolve(ctx.cwd, values.release) : join(homedir(), ".cache", "chungus", "benchmarks", "swe-rebench-07-2026");
   async function load({ repository, baseCommit }: DevelopmentSource) {
     const path = mapPath(directories.maps, repository, baseCommit, builder!);
     const map = parseMap(await readFile(path, "utf8"));
@@ -169,14 +181,38 @@ async function startEvaluation(args: string[], ctx: ExtensionCommandContext, dir
     return map;
   }
   for (const task of new Map(tasks.map(task => [selector(task), task])).values()) await load(task);
-  if (!await ctx.ui.confirm("Run System Control localization with Jev?",
-    `Compare ${builder} using the ${variant} variant on ${tasks.length} development tasks. This calls TypeSafe/${id}.`)) return;
+  const patches = new Map<string, string>();
+  if (maintainer) {
+    for (const task of tasks) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/.test(task.id)) throw new Error("Invalid reference task ID");
+      const metadata = JSON.parse(await readFile(join(release, task.id, "tests", "config.json"), "utf8"));
+      if (metadata.instance_id !== task.id || metadata.repo !== task.repository || metadata.base_commit !== task.baseCommit ||
+          typeof metadata.patch !== "string" || !metadata.patch.trim()) throw new Error(`Reference patch does not match ${task.id}`);
+      patches.set(task.id, metadata.patch);
+    }
+  }
+  const scope = `Compare ${builder} using the ${variant} variant on ${tasks.length} development tasks. This calls TypeSafe/${id}.`;
+  const extra = maintainer ? ` Also describe changed files with ${values.maintain} and rebuild ${tasks.length} fresh maps using ${builder}.` : "";
+  if (!await ctx.ui.confirm(maintainer ? "Run the paid System Control maintenance comparison?" : "Run System Control localization with Jev?",
+    scope + extra)) return;
   return startRun("pi-standard", parseConfig({ output: directories.runs }), { work: "system-control:evaluate", builder, variant }, async (run: RunContext) => {
     const rank = createDecisionRanker(host, run, { mode: "native-classifier", model: { provider: "typesafe", id }, threshold: 0.6 })!;
-    const result = await evaluateBuilder(rank, tasks, load, { variant }, run.signal);
-    const reportPath = join(directories.research, "eval", builderKey(builder), variant + ".json");
+    const result = maintainer ? await evaluateMaintenance(rank, tasks, async task => {
+      const base = await load(task);
+      const repo = cacheRepository(join(directories.research, "repos"), task.repository);
+      return withReferenceSnapshot(repo, task.baseCommit, patches.get(task.id)!, async snapshot => {
+        const maintained = await maintainMap(maintainer, run, base, snapshot.changes, join(run.store.attempt, "maintenance-batches"));
+        const options = { repo: snapshot.repo, repository: task.repository, commit: snapshot.commit,
+          categories: base.header.categories, cache: join(directories.research, "builder-cache") };
+        const fresh = freshBuilder ? await buildMap(freshBuilder, run, options) : await buildFloor(options, run.signal);
+        return { maintained, fresh };
+      });
+    }, { variant }, run.signal) : await evaluateBuilder(rank, tasks, load, { variant }, run.signal);
+    const reportPath = join(directories.research, "eval", builderKey(builder), variant +
+      (values.maintain ? "-maintain-" + builderKey(values.maintain) : "") + ".json");
     await mkdir(dirname(reportPath), { recursive: true, mode: 0o700 });
-    await atomicWrite(reportPath, JSON.stringify({ builder, variant, jev: id, ...result }, null, 2) + "\n");
+    await atomicWrite(reportPath, JSON.stringify({ builder, variant, jev: id, ...(values.maintain ? { maintainer: values.maintain } : {}),
+      ...result }, null, 2) + "\n");
     return { reportPath, ...result.summary };
   });
 }
