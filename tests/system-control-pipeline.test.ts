@@ -161,3 +161,34 @@ test("a malformed maintenance reply is an infrastructure failure, not a graded s
   assert.equal(result.state, "infra_error", JSON.stringify(result.summary));
   assert.match(JSON.stringify(result.summary), /system-control:maintain/);
 });
+
+test("returning to an accepted candidate restores that revision's saved map", async t => {
+  const { repo, output, map, faux, pi, provider } = await fixture(t);
+  const config = parseConfig({ output, repo: { allowedPaths: ["*"] }, research: {
+    systemControl: { map, localize: true, maintain: { provider, id: "model" } },
+    decision: { mode: "chat-json", model: { provider, id: "model" } },
+  } });
+  const rank = fauxAssistantMessage('[{"id":"f0","score":0.9},{"id":"f1","score":0.1}]');
+  const plan = { plan: "fixture", tasks: [1, 2, 3, 4].map(i => ({
+    id: String(i), description: `fixture step ${i}`, dependsOn: i === 1 ? [] : [String(i - 1)],
+  })) };
+  const done = fauxAssistantMessage('{"status":"done","notes":"","summary":"finished"}');
+  const edit = (value: number) => fauxAssistantMessage(fauxToolCall("repo_write",
+    { path: "a.ts", text: `export const a = ${value};\n` }, { id: `write-${value}` }), { stopReason: "toolUse" });
+  const describe = (value: number) => fauxAssistantMessage(JSON.stringify([{
+    path: "a.ts", purpose: `Revision value ${value}`, behavior: [], assumptions: [], symbols: [], dependsOn: [],
+    criticality: { level: "low", why: "fixture" },
+  }]));
+  let finalPrompt = "";
+  faux.setResponses([rank, fauxAssistantMessage(JSON.stringify(plan)),
+    rank, edit(9), done, describe(9),
+    rank, edit(10), done, describe(10),
+    rank, edit(9), done,
+    rank, context => { finalPrompt = JSON.stringify(context.messages); return done; }]);
+  const result = await (await startRepository("pi-task-driven", config, { repo, task: "fixture", pi })).result;
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  assert.match(finalPrompt, /Revision value 9/);
+  assert.doesNotMatch(finalPrompt, /Revision value 10/);
+  const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line));
+  assert.equal(events.filter(event => event.type === "inference_start" && event.role === "system-control:maintain").length, 2);
+});
