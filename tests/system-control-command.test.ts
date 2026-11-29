@@ -100,3 +100,33 @@ test("Pi catalog IDs may contain a namespaced model ID", () => {
     join("/maps", "o__r", "a".repeat(40), "openrouter__anthropic%2Fclaude-sonnet-5.jsonl"));
   assert.throws(() => modelParts("openrouter/../hidden"), /provider\/model/);
 });
+
+test("maintenance approval prices both patched builds before any inference", async t => {
+  const root = await mkdtemp(join(tmpdir(), "chungus-maintenance-confirm-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = join(root, "repos", "o__r.git"), maps = join(root, "maps"), release = join(root, "release");
+  await mkdir(repo, { recursive: true });
+  await git(repo, ["init", "-q", "--bare"]);
+  const tree = (await git(repo, ["mktree"])).toString().trim();
+  const baseCommit = (await git(repo, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit-tree", tree, "-m", "base"])).toString().trim();
+  const id = "fixture";
+  const task = { id, repository: "o/r", baseCommit, statement: "add a file", goldFiles: ["a.ts"] };
+  await writeFile(join(root, "devset.json"), JSON.stringify({ schemaVersion: 1, tasks: [task] }));
+  const cache = join(maps, "o__r", baseCommit);
+  await mkdir(cache, { recursive: true });
+  await writeFile(join(cache, "o__builder.jsonl"), JSON.stringify({ kind: "chungus-system-map", version: 1, repository: "o/r",
+    commit: baseCommit, builder: "o/builder", promptSha256: "b".repeat(64), files: 0, usage: null }) + "\n");
+  const testDir = join(release, id, "tests");
+  await mkdir(testDir, { recursive: true });
+  await writeFile(join(testDir, "config.json"), JSON.stringify({ instance_id: id, repo: task.repository, base_commit: baseCommit,
+    patch: "diff --git a/a.ts b/a.ts\nnew file mode 100644\n--- /dev/null\n+++ b/a.ts\n@@ -0,0 +1 @@\n+new\n" }));
+  const model = { provider: "o", id: "builder", reasoning: false, cost: { input: 0, output: 1000 } };
+  let confirmation = "";
+  const ctx = { cwd: root, hasUI: true, model, modelRegistry: {
+    find() { return model; }, findOfType() { return {}; }, streamSimple() { assert.fail("provider called"); },
+  }, ui: { async confirm(_title: string, text: string) { confirmation = text; return false; } } } as unknown as ExtensionCommandContext;
+  const result = await startMapCommand(["evaluate", "--builder", "o/builder", "--maintain", "o/maintainer", "--release", release], ctx,
+    { maps, research: root, runs: join(root, "runs") });
+  assert.equal(result, undefined);
+  assert.match(confirmation, /\$0\.15 to maintain and \$0\.15 to build/);
+});
