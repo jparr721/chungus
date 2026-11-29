@@ -43,9 +43,21 @@ async function fixture(t: TestContext) {
   const registry = new ModelRegistry(runtime);
   const host = createPiSession(registry, registry.find("system-control-faux", "builder")!, "off");
   const cache = join(directory, "cache");
-  const build = async () => {
+  const build = async (failTransport = false) => {
+    const session: typeof host = { ...host, stream(...args) {
+      if (failTransport) throw new Error("fixture connection failed");
+      const stream = host.stream(...args);
+      const result = stream.result.bind(stream);
+      // Faux streams report zero dollars; assign a fixture price to exercise
+      // preservation of nonzero estimates across cache writes.
+      stream.result = async () => {
+        const reply = await result();
+        return { ...reply, usage: { ...reply.usage, cost: { ...reply.usage.cost, total: reply.usage.totalTokens / 1e6 } } };
+      };
+      return stream;
+    } };
     const run = await startRun("pi-standard", parseConfig({ output: join(directory, "runs") }), {}, context =>
-      buildMap(host, context, { repo, repository: "fixture/example", commit, cache,
+      buildMap(session, context, { repo, repository: "fixture/example", commit, cache,
         categories: ["source", "docs"], recovery: { maxRetries: 3, baseDelayMs: 1, maxAgentDelayMs: 5 } }));
     const result = await run.result;
     const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
@@ -114,7 +126,9 @@ test("builder refuses a wrong batch, then reuses the completed batch and retries
   assert.equal(failed.result.state, "infra_error");
   assert.match(JSON.stringify(failed.result.summary), /b\.ts/);
   assert.equal(faux.state.callCount, 2);
-  assert.equal((await readdir(join(cache, "batches"))).length, 1);
+  const cacheDir = join(cache, "batches");
+  const before = await Promise.all((await readdir(cacheDir)).map(async name => JSON.parse(await readFile(join(cacheDir, name), "utf8"))));
+  assert.equal(before.filter(batch => Array.isArray(batch.entries)).length, 1);
   faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 rate limit exceeded, retry later" }), answer()]);
   const recovered = await build();
   assert.equal(recovered.result.state, "completed", JSON.stringify(recovered.result.summary));
@@ -123,13 +137,19 @@ test("builder refuses a wrong batch, then reuses the completed batch and retries
   assert.equal(recovered.events.filter(event => event.type === "inference_start").length, 2);
   assert.equal(recovered.events.filter(event => event.type === "provider_retry").length, 1);
   const map = recovered.result.summary as SystemMap;
-  assert.equal(map.header.usage?.calls, 3, "includes the settled usage from the reused batch and transport retry");
-  const receipts = [...failed.events.filter(event => event.type === "inference_end").slice(0, 1),
+  assert.equal(map.header.usage?.calls, 4, "includes the rejected response from the previous run");
+  assert.equal(before.filter(batch => batch.entries === null && batch.usage.calls === 1).length, 1);
+  const receipts = [...failed.events.filter(event => event.type === "inference_end"),
     ...recovered.events.filter(event => event.type === "inference_end")];
   assert.equal(recovered.events.find(event => event.type === "inference_end")?.transportFailure, true);
   assert.equal(map.header.usage?.tokens.totalTokens, receipts.reduce((sum, event) => sum + event.usage.totalTokens, 0));
   assert.equal(map.header.usage?.tokens.reasoningTokens, null, "the faux provider did not report reasoning tokens");
-  assert.equal(map.header.usage?.estimatedSubtotalUsd, receipts.reduce((sum, event) => sum + event.usage.estimatedUsd, 0));
+  assert.ok(Math.abs(map.header.usage!.estimatedSubtotalUsd -
+    receipts.reduce((sum, event) => sum + event.usage.estimatedUsd, 0)) < 1e-12);
+  const cachedAgain = await build();
+  assert.equal(cachedAgain.result.state, "completed");
+  assert.deepEqual((cachedAgain.result.summary as SystemMap).header.usage, map.header.usage);
+  assert.equal(cachedAgain.events.filter(event => event.type === "inference_start").length, 0);
 
   const firstCache = (await readdir(join(cache, "batches")))[0]!;
   await writeFile(join(cache, "batches", firstCache), JSON.stringify({ entries: [], usage: {} }));
@@ -145,4 +165,23 @@ test("builder rejects a malformed description even when the reply path is correc
   const { result } = await build();
   assert.equal(result.state, "infra_error");
   assert.match(JSON.stringify(result.summary), /a\.ts.*behavior/i);
+});
+
+
+test("a transport attempt without a receipt remains unknown after resuming", async t => {
+  const { faux, build, answer } = await fixture(t);
+  const failed = await build(true);
+  assert.equal(failed.result.state, "infra_error");
+  assert.match(JSON.stringify(failed.result.summary), /a\.ts.*fixture connection failed/);
+  const dispatch = failed.events.find(event => event.type === "system_control_batch_dispatch");
+  assert.match(dispatch?.key, /^[0-9a-f]{64}$/);
+  faux.setResponses([answer(), answer()]);
+  const resumed = await build();
+  assert.equal(resumed.result.state, "completed", JSON.stringify(resumed.result.summary));
+  const usage = (resumed.result.summary as SystemMap).header.usage!;
+  assert.equal(usage.calls, 3);
+  assert.equal(usage.unknownCostCalls, 1);
+  assert.equal(usage.tokens.totalTokens, null);
+  assert.ok(usage.estimatedSubtotalUsd > 0);
+  assert.equal(resumed.events.find(event => event.type === "inference_end")?.batchKey, dispatch.key);
 });

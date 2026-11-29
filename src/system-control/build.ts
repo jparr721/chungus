@@ -96,6 +96,13 @@ function emptyUsage(): MapUsage {
     billedSubtotalUsd: 0, estimatedSubtotalUsd: 0, unknownCostCalls: 0 };
 }
 
+function attemptUsage(receipt?: unknown): MapUsage {
+  const { tokens, billedUsd, estimatedUsd } = normalizeUsage(receipt);
+  return { calls: 1, tokens, billedSubtotalUsd: billedUsd ?? 0,
+    estimatedSubtotalUsd: billedUsd === null ? estimatedUsd ?? 0 : 0,
+    unknownCostCalls: billedUsd === null && estimatedUsd === null ? 1 : 0 };
+}
+
 async function describeBatch(host: PiSession, run: RunContext, batch: readonly EncodedFile[], maxTokens: number,
   cacheDir: string, recovery: ProviderRecovery): Promise<CompletedBatch> {
   const paths = batch.map(({ file }) => file.path);
@@ -107,33 +114,58 @@ async function describeBatch(host: PiSession, run: RunContext, batch: readonly E
     if (error.code === "ENOENT") return undefined;
     throw error;
   });
+  let usage = emptyUsage();
   if (cached !== undefined) {
     try {
       const row = keys(JSON.parse(cached), "batch cache", ["key", "entries", "usage"]);
-      const usage = parseMapUsage(row.usage);
-      if (row.key !== key || !usage?.calls) throw new Error("Wrong batch identity or missing receipts");
-      return { entries: descriptionRows(row.entries, batch, true), usage };
+      const savedUsage = parseMapUsage(row.usage);
+      if (row.key !== key || !savedUsage?.calls) throw new Error("Wrong batch identity or missing receipts");
+      if (row.entries !== null) return { entries: descriptionRows(row.entries, batch, true), usage: savedUsage };
+      usage = savedUsage;
     } catch (error) {
       throw new Error(`Invalid cached batch for ${label}: ${redactCredentials((error as Error).message)}`);
     }
   }
 
-  let usage = emptyUsage();
   const { signal } = run;
   const content = "[" + batch.map(file => file.encoded).join(",") + "]";
+  const persist = (entries: readonly Description[] | null) => atomicWrite(cachePath, JSON.stringify({ key, entries, usage }) + "\n");
   const outcome = await withRecovery(async (): Promise<ProviderAttempt<AssistantMessage>> => {
     signal.throwIfAborted();
-    const reply = await run.dispatch(role, () => host.stream(host.model, {
-      systemPrompt, messages: [{ role: "user", content, timestamp: Date.now() }],
-    }, { signal, maxTokens, maxRetries: 0, disableContinuation: true,
-      reasoning: host.thinkingLevel === "off" ? undefined : host.thinkingLevel }).result(), response => {
-      const receipt = describePiReply(response, host.model.cost);
-      const { tokens, billedUsd, estimatedUsd } = normalizeUsage(receipt.usage);
-      usage = addUsage(usage, { calls: 1, tokens, billedSubtotalUsd: billedUsd ?? 0,
-        estimatedSubtotalUsd: billedUsd === null ? estimatedUsd ?? 0 : 0,
-        unknownCostCalls: billedUsd === null && estimatedUsd === null ? 1 : 0 });
-      return { ...receipt, transportFailure: response.stopReason === "error" || response.stopReason === "aborted" };
-    });
+    let attempted = false;
+    let receiptUsage: MapUsage | undefined;
+    let reply: AssistantMessage;
+    try {
+      reply = await run.dispatch(role, async () => {
+        // RunStore's SQLite dispatch journal survives a kill before the batch
+        // receipt is updated. The batch key ties that evidence to this cache.
+        // A resumed build uses the last successful cache write, so an attempt
+        // interrupted before that write remains visible only in the run journal.
+        run.store.event("system_control_batch_dispatch", { key });
+        attempted = true;
+        try {
+          return await host.stream(host.model, {
+            systemPrompt, messages: [{ role: "user", content, timestamp: Date.now() }],
+          }, { signal, maxTokens, maxRetries: 0, disableContinuation: true,
+            reasoning: host.thinkingLevel === "off" ? undefined : host.thinkingLevel }).result();
+        } catch (error) {
+          signal.throwIfAborted();
+          const detail = error instanceof Error ? redactCredentials(error.message) : "no response";
+          throw new Error(`${label} provider request failed: ${detail}`);
+        }
+      }, response => {
+        const receipt = describePiReply(response, host.model.cost);
+        receiptUsage = attemptUsage(receipt.usage);
+        return { ...receipt, batchKey: key, transportFailure: response.stopReason === "error" || response.stopReason === "aborted" };
+      });
+    } finally {
+      if (attempted) {
+        usage = addUsage(usage, receiptUsage ?? attemptUsage());
+        // A rejected reply or cancelled attempt can incur cost. Record it
+        // before recovery or validation, then replace this checkpoint on success.
+        await persist(null);
+      }
+    }
     if (reply.stopReason === "aborted") throw new DOMException("System Control provider aborted", "AbortError");
     return reply.stopReason === "error" ? { kind: "failed", stopReason: "error", errorMessage: reply.errorMessage }
       : { kind: "success", value: reply };
@@ -154,7 +186,7 @@ async function describeBatch(host: PiSession, run: RunContext, batch: readonly E
   } catch (error) {
     throw new ModelProtocolError(`${label}: ${redactCredentials((error as Error).message)}`);
   }
-  await atomicWrite(cachePath, JSON.stringify({ key, entries, usage }) + "\n");
+  await persist(entries);
   return { entries, usage };
 }
 
