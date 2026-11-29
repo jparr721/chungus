@@ -8,11 +8,12 @@ import type { RunContext } from "./run.ts";
 import { UnsupportedRun } from "./run.ts";
 import { sha256 } from "./storage/runs.ts";
 
-export type DecisionPurpose = "context_relevance" | "context_compaction" | "next_action" | "continue" | "entry_route" | "reasoning_effort";
+export type DecisionPurpose = "file_relevance" | "context_relevance" | "context_compaction" | "next_action" | "continue" | "entry_route" | "reasoning_effort";
 export type DecisionCandidate = { readonly id: string; readonly text: string };
 export type DecisionScores = Readonly<Record<string, number>>;
+interface DecisionObserver { onRequest(): void }
 export type DecisionRanker = (purpose: DecisionPurpose, query: string, candidates: readonly DecisionCandidate[],
-  signal: AbortSignal, scope?: string) => Promise<DecisionScores>;
+  signal: AbortSignal, scope?: string, observer?: DecisionObserver) => Promise<DecisionScores>;
 
 // The decision model's own context window is the only bound on one request: TypeSafe documents no
 // per-request question cap. Its tokenizer is not published, so requests are sized conservatively
@@ -22,6 +23,7 @@ export const CHARS_PER_TOKEN = 3;
 const WINDOW_SHARE = 0.9;
 
 const instructions: Record<DecisionPurpose, string> = {
+  file_relevance: "Is this file likely to need reading or changing to complete the task?",
   context_relevance: "Is this information useful to the current task or role?",
   context_compaction: "Is this observation valuable enough to keep its full content in the immediate context?",
   next_action: "Is this eligible action appropriate and useful as the next step?",
@@ -152,7 +154,7 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
   const cache = new Map<string, DecisionScores>();
   let calls = 0;
 
-  return async (purpose, query, candidates, cancellation, scope) => {
+  return async (purpose, query, candidates, cancellation, scope, observer) => {
     const signal = AbortSignal.any([run.signal, cancellation]);
     signal.throwIfAborted();
     // Snapshot exactly the data keyed in the cache and forwarded to the provider.
@@ -161,6 +163,7 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
     if (ids.some((id) => !id || id.length > 120) || new Set(ids).size !== ids.length) throw new Error("Invalid decision candidate IDs");
     const fallback = (reason: string) => {
       signal.throwIfAborted();
+      if (purpose === "file_relevance") throw new Error(`System Control localization could not obtain model scores (${reason})`);
       // Lexical relevance is meaningful for context and task order. For cost/effort/routing decisions it is not
       // evidence of utility: abstain rather than accidentally stop work or choose an execution mode.
       // An empty context score set explicitly delegates to that policy's own baseline, without applying model thresholds.
@@ -187,7 +190,7 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
     // Do not catch dispatch errors: cancellation and run-level budgets must stop the run.
     const merged: Record<string, number> = {};
     for (const group of groups) {
-      const part = await ask(purpose, query, group, signal);
+      const part = await ask(purpose, query, group, signal, observer);
       if (!part) return fallback("invalid_response");
       Object.assign(merged, part);
     }
@@ -230,8 +233,9 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
   }
 
   /** One decision request, recovered from transient provider failures exactly like a Chungus role. */
-  async function ask(purpose: DecisionPurpose, query: string, group: readonly DecisionCandidate[], signal: AbortSignal) {
-    const outcome = await withRecovery(() => askOnce(purpose, query, group, signal),
+  async function ask(purpose: DecisionPurpose, query: string, group: readonly DecisionCandidate[], signal: AbortSignal,
+    observer?: DecisionObserver) {
+    const outcome = await withRecovery(() => askOnce(purpose, query, group, signal, observer),
       recovery, (classifier ?? chat)?.contextWindow, signal, (attempt, delayMs, errorMessage) => {
         run.store.event("provider_retry", { role: `decision:${purpose}`, attempt, maxRetries: recovery.maxRetries, delayMs,
           errorMessage: errorMessage ? redactCredentials(errorMessage) : null });
@@ -241,10 +245,12 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
   }
 
   async function askOnce(purpose: DecisionPurpose, query: string, group: readonly DecisionCandidate[],
-    signal: AbortSignal): Promise<ProviderAttempt<DecisionScores | undefined>> {
+    signal: AbortSignal, observer?: DecisionObserver): Promise<ProviderAttempt<DecisionScores | undefined>> {
     if (classifier && registry) {
-      const reply = await run.dispatch(`decision:${purpose}`, () => registry.classify(classifier,
-        classifierInput(purpose, query, group), { signal, maxRetries: 0 }),
+      const reply = await run.dispatch(`decision:${purpose}`, () => {
+        observer?.onRequest();
+        return registry.classify(classifier, classifierInput(purpose, query, group), { signal, maxRetries: 0 });
+      },
       (result) => ({ model: result.model, provider: result.provider, responseId: result.responseId ?? null,
         finishReason: result.stopReason, errorMessage: result.errorMessage ? redactCredentials(result.errorMessage) : null,
         usage: describeUsage(result.usage, catalogHasPrice(classifier.cost)) }));
@@ -257,12 +263,14 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
       return { kind: "success", value: classifierScores(reply, group) };
     }
     if (chat) {
-      const reply = await run.dispatch(`decision:${purpose}`, () => host.stream(chat, {
-        systemPrompt: chatSystemPrompt(purpose),
-        messages: [{ role: "user", content: JSON.stringify({ purpose, query, candidates: group }), timestamp: Date.now() }],
-      }, { signal, maxTokens: chat.maxTokens, maxRetries: 0,
-        reasoning: configured?.thinkingLevel === "off" ? undefined : configured?.thinkingLevel }).result(),
-      (reply) => describePiReply(reply, chat.cost));
+      const reply = await run.dispatch(`decision:${purpose}`, () => {
+        observer?.onRequest();
+        return host.stream(chat, {
+          systemPrompt: chatSystemPrompt(purpose),
+          messages: [{ role: "user", content: JSON.stringify({ purpose, query, candidates: group }), timestamp: Date.now() }],
+        }, { signal, maxTokens: chat.maxTokens, maxRetries: 0,
+          reasoning: configured?.thinkingLevel === "off" ? undefined : configured?.thinkingLevel }).result();
+      }, reply => describePiReply(reply, chat.cost));
       signal.throwIfAborted();
       if (reply.stopReason === "aborted") throw new DOMException("Decision provider aborted", "AbortError");
       if (reply.stopReason === "error") return { kind: "failed", stopReason: "error", errorMessage: reply.errorMessage };
