@@ -136,6 +136,12 @@ export async function openHarborWorkspace(source: RepositorySource, destination:
       if (entry.mode === "160000") return "Pinned submodule commit: " + entry.oid;
       return text(await run(["cat-file", "blob", entry.oid]));
     },
+    async readBlob(path) {
+      const name = repositoryPath(path);
+      if (protectedPath(name)) throw new Error("The repository path is protected");
+      const entry = files.get(name);
+      return entry && regular(entry) ? run(["cat-file", "blob", entry.oid]) : undefined;
+    },
     async list(path) {
       const name = path === undefined || path === "." ? undefined : repositoryPath(path);
       if (name && protectedPath(name)) throw new Error("The repository path is protected");

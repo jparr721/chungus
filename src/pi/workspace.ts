@@ -32,6 +32,7 @@ export interface RepositoryWorkspace {
   readonly directory: string;
   readonly base: string;
   read(path: string): Promise<string>;
+  readBlob(path: string): Promise<Buffer | undefined>;
   list(path?: string): Promise<readonly string[]>;
   write(path: string, text: string): Promise<void>;
   remove(path: string): Promise<void>;
@@ -57,7 +58,7 @@ interface Entry {
 type RegularEntry = Entry & { readonly mode: FileMode };
 const regular = (entry: Entry): entry is RegularEntry => entry.mode === "100644" || entry.mode === "100755";
 
-function gitBlobId(oid: string, bytes: Buffer): string {
+export function gitBlobId(oid: string, bytes: Buffer): string {
   return createHash(oid.length === 40 ? "sha1" : "sha256").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 }
 
@@ -589,6 +590,13 @@ export async function openRepository(
       } catch (error) {
         throw new Error("Repository file is not UTF-8 text", { cause: error });
       }
+    },
+    async readBlob(path) {
+      const name = repositoryPath(path);
+      if (isProtected(name)) throw new Error("The repository path is protected");
+      await pending;
+      const file = files.get(name);
+      return file && regular(file) ? readFile(file.blob) : undefined;
     },
     async list(path) {
       const name = path === undefined || path === "." ? undefined : repositoryPath(path);

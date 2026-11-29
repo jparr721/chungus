@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { parseConfig } from "../src/config.ts";
 import { startRepository } from "../src/pi/repository.ts";
@@ -98,4 +98,51 @@ test("task-driven localizes the first role and each worker before they see their
   const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
   assert.deepEqual(events.filter(event => event.type === "system_control_localized").map(({ role, selected, requests }) => [role, selected, requests]),
     [["planner", ["a.ts"], 1], ["worker:1", ["b.ts"], 1]]);
+});
+
+test("maintenance describes only changed files and supplies the updated map to the next worker", async t => {
+  const { repo, output, map, faux, pi, provider } = await fixture(t);
+  const config = parseConfig({ output, repo: { allowedPaths: ["*"] }, research: {
+    systemControl: { map, localize: true, maintain: { provider, id: "model" } },
+    decision: { mode: "chat-json", model: { provider, id: "model" } },
+  } });
+  const userText = (context: Parameters<import("@earendil-works/pi-ai").FauxResponseFactory>[0]) => {
+    const content = context.messages.filter(message => message.role === "user").at(-1)?.content;
+    return typeof content === "string" ? content : content?.flatMap(part => part.type === "text" ? [part.text] : []).join("") ?? "";
+  };
+  const rank: import("@earendil-works/pi-ai").FauxResponseFactory = context => {
+    const { candidates } = JSON.parse(userText(context));
+    return fauxAssistantMessage(JSON.stringify(candidates.map(({ id }: { id: string }) => ({ id, score: 0.9 }))));
+  };
+  const done = fauxAssistantMessage(JSON.stringify({ status: "done", notes: "", summary: "finished" }));
+  const maintained: string[][] = [];
+  const prompts: string[] = [];
+  faux.setResponses([rank, fauxAssistantMessage(JSON.stringify({ plan: "edit", tasks: [
+    { id: "first", description: "make changes", dependsOn: [] },
+    { id: "second", description: "check changed files", dependsOn: ["first"] },
+  ] })), rank, fauxAssistantMessage([
+    fauxToolCall("repo_write", { path: "a.ts", text: "export const a = 9;\n" }, { id: "edit" }),
+    fauxToolCall("repo_write", { path: "n.ts", text: "export const n = 4;\n" }, { id: "add" }),
+    fauxToolCall("repo_remove", { path: "b.ts" }, { id: "remove" }),
+  ], { stopReason: "toolUse" }), done,
+  context => {
+    const rows = JSON.parse(userText(context)) as { path: string; content: string }[];
+    maintained.push(rows.map(row => row.path));
+    assert.deepEqual(rows.map(row => row.content), ["export const a = 9;\n", "export const n = 4;\n"]);
+    return fauxAssistantMessage(JSON.stringify(rows.map(({ path }) => ({
+      path, purpose: `Updated ${path}`, behavior: [], criticality: { level: "low", why: "fixture" },
+      assumptions: [], symbols: [], dependsOn: ["b.ts"],
+    }))));
+  }, rank, context => { prompts.push(userText(context)); return done; }]);
+  const result = await (await startRepository("pi-task-driven", config, { repo, task: "change task", pi })).result;
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  assert.deepEqual(maintained, [["a.ts", "n.ts"]]);
+  assert.match(prompts[0]!, /Updated n.ts/);
+  assert.doesNotMatch(prompts[0]!, /Purpose for b.ts/);
+  const revision = (result.summary as { candidateSha256: string }).candidateSha256;
+  const snapshot = (await readFile(join(result.directory, "attempts", "initial", "system-control", `${revision}.jsonl`), "utf8"));
+  assert.match(snapshot, /"path":"n.ts"/);
+  assert.doesNotMatch(snapshot, /"b.ts"/);
+  const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line));
+  assert.equal(events.filter(event => event.type === "inference_start" && event.role === "system-control:maintain").length, 1);
 });

@@ -13,11 +13,13 @@ import { BudgetExhausted, isBudgetStop, startRun, UnsupportedRun } from "../run.
 import type { RunContext } from "../run.ts";
 import { assertOutside, atomicWrite, defaultRepositoryOutput, sha256 } from "../storage/runs.ts";
 import { localize } from "../system-control/localize.ts";
-import { linkEntries } from "../system-control/map.ts";
+import { linkEntries, parseMap, serializeMap } from "../system-control/map.ts";
+import type { SystemMap } from "../system-control/map.ts";
+import { maintainMap, withPreparedFiles } from "../system-control/maintain.ts";
 import { loadSystemMap } from "../system-control/verify.ts";
 import { createRepositoryChecker } from "../verification/repository.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
-import { createPiRoleRunner, sessionForRole } from "./session.ts";
+import { createPiRoleRunner, resolvePiSession, sessionForRole } from "./session.ts";
 import type { PiSession, RoleSessionInput, RunRole } from "./session.ts";
 import { bounded, OUTPUT_LIMIT, repositoryTools } from "./tools.ts";
 import { runTaskDriven } from "./task-driven.ts";
@@ -99,15 +101,22 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   const workspace = harborWorkspace ?? await openRepository(source, join(context.store.attempt, "workspace"), policy);
   if (harborWorkspace?.prepared.paths.length) context.store.event("harbor_checkout_prepared", { ...harborWorkspace.prepared });
   const systemControl = config.research?.systemControl;
-  const systemMap = systemControl ? await loadSystemMap(systemControl.map, source) : undefined;
+  const verifiedMap = systemControl ? await loadSystemMap(systemControl.map, source) : undefined;
   if (systemControl?.localize && !rank) throw new UnsupportedRun("System Control localization requires a decision model");
-  const paths = systemMap ? accessPolicy(policy) : undefined;
-  const prepared = new Set(source.prepared);
-  const localizationEntries = systemMap ? linkEntries(systemMap.entries.filter(entry => !paths?.isProtected(entry.path))
-    .map(entry => prepared.has(entry.path) ? { path: entry.path, blob: entry.blob, status: "excluded" as const } : entry)).entries : undefined;
-  const locate = systemControl?.localize && rank && localizationEntries
-    ? (query: string) => localize(rank, query, localizationEntries, { variant: systemControl.variant }, context.signal)
-    : undefined;
+  const maintainer = systemControl?.maintain ? resolvePiSession(pi, systemControl.maintain) : undefined;
+  const mapDirectory = join(context.store.attempt, "system-control");
+  const access = verifiedMap ? accessPolicy(policy) : undefined;
+  const initialMap = verifiedMap ? withPreparedFiles(verifiedMap,
+    await Promise.all((source.prepared ?? []).filter(path => !access?.isProtected(path))
+      .map(async path => ({ path, content: await workspace.readBlob(path) })))) : undefined;
+  const initialEntries = new Map(initialMap?.entries.map(entry => [entry.path, entry]));
+  let systemMap = initialMap;
+  const locate = systemControl?.localize && rank ? (query: string) => {
+    const entries = systemMap!.entries;
+    const visible = policy.protectedPaths.length
+      ? linkEntries(entries.filter(entry => !access?.isProtected(entry.path))).entries : entries;
+    return localize(rank, query, visible, { variant: systemControl.variant }, context.signal);
+  } : undefined;
   type Localization = Awaited<ReturnType<typeof localize>>;
   let openingLocalization: Localization | undefined;
   function fileHint(role: string, selection: Localization): string {
@@ -169,6 +178,33 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     return results;
   }
 
+  async function saveMap(digest: string, map: SystemMap) {
+    await mkdir(mapDirectory, { recursive: true, mode: 0o700 });
+    await atomicWrite(join(mapDirectory, digest + ".jsonl"), serializeMap(map.header, map.entries));
+  }
+
+  async function updateMap(candidate: Awaited<ReturnType<typeof workspace.patch>>, restoring: boolean) {
+    if (!maintainer || !systemMap) return;
+    const saved = await readFile(join(mapDirectory, candidate.digest + ".jsonl"), "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (saved !== undefined) {
+      systemMap = parseMap(saved);
+      if (restoring) context.store.event("system_control_restored", { candidateSha256: candidate.digest });
+      return;
+    }
+    if (restoring) throw new Error("System Control map is missing for the restored candidate");
+    const changed = new Set(candidate.files);
+    const paths = [...new Set([...(committed?.files ?? []), ...changed])].sort();
+    const revisions = await Promise.all(paths.map(async path => changed.has(path)
+      ? { path, content: await workspace.readBlob(path) } : { path, known: initialEntries.get(path) }));
+    const updated = await maintainMap(maintainer, context, systemMap, revisions, join(mapDirectory, "batches"));
+    context.signal.throwIfAborted();
+    await saveMap(candidate.digest, updated);
+    systemMap = updated;
+  }
+
   async function checkCandidate(role: string, restoreDigest?: string): Promise<void> {
     const candidate = await workspace.patch();
     context.signal.throwIfAborted();
@@ -182,6 +218,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
         await atomicWrite(join(revisions, candidate.digest + ".patch"), candidate.text);
         recordedRevisions.add(candidate.digest);
       }
+      await updateMap(candidate, restoreDigest !== undefined);
       const parent = committed?.digest ?? baselineDigest;
       const checkpoint = { role, candidateSha256: candidate.digest, parentCandidateSha256: parent === candidate.digest ? null : parent,
         changedFiles: candidate.files };
@@ -332,6 +369,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     const base = await workspace.patch();
     baseline = await runChecks("baseline", base.digest);
     baselineDigest = base.digest;
+    if (maintainer && systemMap) await saveMap(base.digest, systemMap);
     evidence = baseline;
     checkedDigest = base.digest;
     openingLocalization = await locate?.(task);

@@ -5,7 +5,7 @@ export type FileCategory = (typeof fileCategories)[number];
 type TreeFile = { readonly path: string; readonly blob: string; readonly bytes: number };
 export type TrackedFile = TreeFile & { readonly binary: boolean; readonly category: FileCategory };
 
-function category(path: string): FileCategory {
+export function fileCategory(path: string): FileCategory {
   if (/(?:^|\/)(?:vendor|third_party|node_modules|dist)\//i.test(path) ||
       /(?:\.lock(?:\.json)?|\.min\.js|\.snap|\.generated\.[^/]+)$/i.test(path) ||
       /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|bun\.lockb|pnpm-lock\.yaml|go\.sum)$/i.test(path))
@@ -96,7 +96,7 @@ export async function trackedFiles(repo: string, commit: string): Promise<Tracke
   const classifications = new Map<string, boolean>();
   for await (const [blob, sample] of batchBlobs(repo, files.map(file => file.blob), 8000))
     classifications.set(blob, sample.includes(0));
-  return files.map(file => ({ ...file, binary: classifications.get(file.blob)!, category: category(file.path) }));
+  return files.map(file => ({ ...file, binary: classifications.get(file.blob)!, category: fileCategory(file.path) }));
 }
 
 export async function readBlobs(repo: string, blobs: Iterable<string>): Promise<Map<string, Buffer>> {
