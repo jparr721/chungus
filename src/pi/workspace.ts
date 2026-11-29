@@ -16,7 +16,7 @@ export interface RepositoryArchive {
   readonly byteLength: number;
   chunks(): AsyncIterable<Buffer>;
 }
-const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+export const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const LONE_SURROGATE = /[\ud800-\udfff]/u;
 const EMPTY = Buffer.alloc(0);
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
