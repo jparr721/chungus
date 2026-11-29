@@ -92,14 +92,15 @@ From this directory, with Node 22.19+:
 ```
 node management.mjs prepare
 node management.mjs score
-node gates.mjs prepare
-node gates.mjs score
-node effort.mjs prepare
-node effort.mjs score
 ```
 
 The raw model-output JSON files are retained. The management input payloads,
-label keys and detailed scored tables are reproducible using the scripts;
-management-manifest.json records the input and label hashes. The gates use
-the capability study's recorded inputs and outputs. The scripts perform no
-network calls, execute no model-generated code and make no provider requests.
+label keys and detailed scored tables are reproducible using the script;
+management-manifest.json records the input and label hashes. The script
+performs no network calls, executes no model-generated code and makes no
+provider requests.
+
+Not yet reproducible: the entry and continuation gates and the effort replay
+have no scripts (`gates.mjs` and `effort.mjs` were planned but never written),
+and the configured-effort repeat reported in REPORT.md has no recorded
+outputs in `outputs/`.

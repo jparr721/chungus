@@ -176,8 +176,10 @@ unknown when the native runner cannot account for actual usage.
 ## Offline verification
 
 ```sh
-node --experimental-strip-types --test research/round2/benchmark/prepare.test.ts research/round2/benchmark/analyze.test.mjs
+bun run test
 ```
+
+That runs these research tests together with the core suite.
 
 The tests validate public field projection, private label exclusion,
 same-model controls, explicit budgets, frozen manifests and exact Git

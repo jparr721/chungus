@@ -37,7 +37,7 @@
     "prebuild": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\"",
     "build": "tsc -p tsconfig.build.json && node --input-type=module -e \"import { copyFileSync } from 'node:fs'; copyFileSync('bun.lock', 'dist/src/harbor-bun.lock');\"",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test": "node --experimental-strip-types --test tests/*.test.ts research/round2/benchmark/*.test.ts research/round2/benchmark/*.test.mjs",
     "chungus": "node dist/src/cli.js",
     "prepack": "bun run build"
   },
