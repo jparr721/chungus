@@ -6,6 +6,7 @@ import { keys, requiredText } from "../config.ts";
 import { CHARS_PER_TOKEN, describePiReply, redactCredentials } from "../decision.ts";
 import { ModelProtocolError, parseModelJsonArray } from "../model-protocol.ts";
 import type { PiSession } from "../pi/session.ts";
+import { repositoryPath } from "../pi/workspace.ts";
 import { PI_RECOVERY, withRecovery } from "../provider-recovery.ts";
 import type { ProviderAttempt, ProviderRecovery } from "../provider-recovery.ts";
 import type { RunContext } from "../run.ts";
@@ -23,6 +24,7 @@ const systemPrompt = [
   "Return only a JSON array, one object per input path. Copy path exactly. Include a purpose string in issue-facing terms, behavior and assumptions string arrays,",
   "criticality {level: low, medium or high, why: string}, and a symbols array of visible names, flags, keys or errors.",
   "Set dependsOn to a string array of imported checkout-relative file paths when identifiable. Do not guess unresolved paths.",
+  "Include all array fields, using [] when there are no entries. Keep each description concise.",
 ].join(" ");
 const promptSha256 = sha256(systemPrompt);
 const systemPromptBytes = Buffer.byteLength(systemPrompt);
@@ -33,7 +35,10 @@ const replyTokensPerFile = 300;
 type SizedFile = { file: TrackedFile; bytes: number };
 type EncodedFile = SizedFile & { encoded: string };
 type Description = Extract<MapEntry, { status: "described" }>;
-type CompletedBatch = { entries: Description[]; receipt: MapBatchReceipt };
+type BatchFailure = { message: string; length: boolean };
+type BatchResult =
+  | { entries: Description[]; receipt: MapBatchReceipt }
+  | { entries: null; failure: BatchFailure; receipt: MapBatchReceipt };
 type Fits = (bytes: number, size: number) => boolean;
 
 export interface BuildMapOptions {
@@ -65,6 +70,15 @@ function fileIdentity(file: TrackedFile) {
   return { path: file.path, blob: file.blob };
 }
 
+function inferredDependencies(value: unknown) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return value;
+  return value.filter(path => {
+    if (typeof path !== "string") return true; // The map validator rejects wrong field types.
+    try { repositoryPath(path); return true; } catch { return false; }
+  });
+}
+
 function descriptionRows(value: unknown, batch: readonly EncodedFile[], cached: boolean): Description[] {
   if (!Array.isArray(value) || value.length !== batch.length) throw new Error("Expected one description per file");
   const expected = new Map(batch.map(({ file }) => [file.path, file]));
@@ -75,7 +89,10 @@ function descriptionRows(value: unknown, batch: readonly EncodedFile[], cached: 
     const file = expected.get(path);
     if (!file) throw new Error("Reply did not contain exactly the requested paths");
     expected.delete(path);
-    const entry = parseMapEntry(cached ? row : { ...row, blob: file.blob, status: "described", usedBy: [] });
+    const entry = parseMapEntry(cached ? row : { ...row, blob: file.blob, status: "described", usedBy: [],
+      behavior: row.behavior === undefined ? [] : row.behavior,
+      assumptions: row.assumptions === undefined ? [] : row.assumptions,
+      symbols: row.symbols === undefined ? [] : row.symbols, dependsOn: inferredDependencies(row.dependsOn) });
     if (entry.status !== "described" || entry.blob !== file.blob || entry.usedBy.length)
       throw new Error("Description identity does not match its requested file");
     entries.push(entry);
@@ -107,7 +124,7 @@ function attemptUsage(receipt?: unknown): MapUsage {
 }
 
 async function describeBatch(host: PiSession, run: RunContext, batch: readonly EncodedFile[], maxTokens: number,
-  cacheDir: string, recovery: ProviderRecovery, role: DescriptionRole): Promise<CompletedBatch> {
+  cacheDir: string, recovery: ProviderRecovery, role: DescriptionRole, canExpand: boolean): Promise<BatchResult> {
   const paths = batch.map(({ file }) => file.path);
   const label = `System Control batch [${paths.join(", ")}]`;
   const key = sha256(JSON.stringify({ builder: [host.model.provider, host.model.id, host.thinkingLevel], promptSha256, maxTokens,
@@ -119,14 +136,21 @@ async function describeBatch(host: PiSession, run: RunContext, batch: readonly E
   });
   let usage = emptyUsage();
   let receiptId: string | undefined, entries: Description[] | null = null;
+  let failure: BatchFailure | undefined;
   if (cached !== undefined) {
     try {
-      const row = keys(JSON.parse(cached), "batch cache", ["key", "receiptId", "entries", "usage"]);
+      const row = keys(JSON.parse(cached), "batch cache", ["key", "receiptId", "entries", "usage", "failure"]);
       const savedUsage = parseMapUsage(row.usage);
       if (row.key !== key || !savedUsage || (row.entries !== null && !savedUsage.calls))
         throw new Error("Wrong batch identity or missing receipts");
       receiptId = row.receiptId === undefined ? undefined : mapReceiptId(row.receiptId);
       if (row.entries !== null) entries = descriptionRows(row.entries, batch, true);
+      if (row.failure !== undefined) {
+        const previous = keys(row.failure, "batch failure", ["message", "length"]);
+        if (row.entries !== null || !savedUsage.calls || typeof previous.length !== "boolean")
+          throw new Error("Invalid recorded batch failure");
+        failure = { message: requiredText(previous.message, "batch failure message"), length: previous.length };
+      }
       usage = savedUsage;
     } catch (error) {
       throw new Error(`Invalid cached batch for ${label}: ${redactCredentials((error as Error).message)}`);
@@ -134,10 +158,11 @@ async function describeBatch(host: PiSession, run: RunContext, batch: readonly E
   }
 
   const id = receiptId ?? randomUUID();
-  const persist = (entries: readonly Description[] | null) =>
-    atomicWrite(cachePath, JSON.stringify({ key, receiptId: id, entries, usage }) + "\n");
+  const persist = (entries: readonly Description[] | null, failure?: BatchFailure) =>
+    atomicWrite(cachePath, JSON.stringify({ key, receiptId: id, entries, usage, failure }) + "\n");
   if (receiptId === undefined) await persist(entries);
   if (entries !== null) return { entries, receipt: { id, usage } };
+  if (failure) return { entries: null, failure, receipt: { id, usage } };
 
   const { signal } = run;
   const content = "[" + batch.map(file => file.encoded).join(",") + "]";
@@ -194,7 +219,12 @@ async function describeBatch(host: PiSession, run: RunContext, batch: readonly E
     const text = reply.content.flatMap(part => part.type === "text" ? [part.text] : []).join("");
     entries = descriptionRows(parseModelJsonArray(text, role), batch, false);
   } catch (error) {
-    throw new ModelProtocolError(`${label}: ${redactCredentials((error as Error).message)}`);
+    const message = `${label}: ${redactCredentials((error as Error).message)}`;
+    const length = reply.stopReason === "length";
+    if (batch.length === 1 && !(length && canExpand)) throw new ModelProtocolError(message);
+    failure = { message, length };
+    await persist(null, failure);
+    return { entries: null, failure, receipt: { id, usage } };
   }
   await persist(entries);
   return { entries, receipt: { id, usage } };
@@ -203,15 +233,15 @@ async function describeBatch(host: PiSession, run: RunContext, batch: readonly E
 export async function describeMapFiles(host: PiSession, run: RunContext, files: readonly TrackedFile[],
   loadBlobs: (blobs: readonly string[]) => Promise<ReadonlyMap<string, Buffer>>, cacheDir: string, role: DescriptionRole,
   categories?: readonly FileCategory[], recovery = PI_RECOVERY) {
-  const outputPerFile = Math.min(replyTokensPerFile, host.model.maxTokens);
+  const reasoningHeadroom = host.thinkingLevel === "off" ? 0 : Math.min(2048, Math.floor(host.model.maxTokens / 2));
+  const outputPerFile = Math.min(reasoningHeadroom ? 512 : replyTokensPerFile, host.model.maxTokens - reasoningHeadroom);
   const window = Math.floor(host.model.contextWindow * windowShare);
   if (!Number.isSafeInteger(outputPerFile) || outputPerFile < 1 || !Number.isSafeInteger(window) || window < 1)
     throw new Error("System Control builder must declare a context window and output limit");
-  const fits: Fits = (bytes, size) => {
-    const maxTokens = size * outputPerFile;
-    const inputBytes = systemPromptBytes + bytes + size + 1;
-    return maxTokens <= host.model.maxTokens && Math.ceil(inputBytes / CHARS_PER_TOKEN) + maxTokens <= window;
-  };
+  const outputBudget = (size: number) => size * outputPerFile + reasoningHeadroom;
+  const availableOutput = (bytes: number, size: number) =>
+    Math.min(host.model.maxTokens, window - Math.ceil((systemPromptBytes + bytes + size + 1) / CHARS_PER_TOKEN));
+  const fits: Fits = (bytes, size) => outputBudget(size) <= availableOutput(bytes, size);
   run.signal.throwIfAborted();
   await mkdir(cacheDir, { recursive: true, mode: 0o700 });
   const entries: MapEntry[] = [], candidates: SizedFile[] = [];
@@ -225,6 +255,25 @@ export async function describeMapFiles(host: PiSession, run: RunContext, files: 
   }
   let usage = emptyUsage();
   const batchReceipts: MapBatchReceipt[] = [];
+  async function describe(batch: readonly EncodedFile[], maxTokens = outputBudget(batch.length)) {
+    run.signal.throwIfAborted();
+    const available = availableOutput(batch.reduce((sum, file) => sum + file.bytes, 0), batch.length);
+    const canExpand = batch.length === 1 && available > maxTokens;
+    const result = await describeBatch(host, run, batch, maxTokens, cacheDir, recovery, role, canExpand);
+    batchReceipts.push(result.receipt);
+    usage = addUsage(usage, result.receipt.usage);
+    if (result.entries !== null) {
+      for (const entry of result.entries) entries.push(entry);
+    } else if (batch.length > 1) {
+      const half = Math.ceil(batch.length / 2);
+      await describe(batch.slice(0, half));
+      await describe(batch.slice(half));
+    } else if (canExpand && result.failure.length) {
+      await describe(batch, available);
+    } else {
+      throw new ModelProtocolError(result.failure.message);
+    }
+  }
   for (const group of groups(candidates, fits)) {
     run.signal.throwIfAborted();
     const blobs = await loadBlobs(group.map(({ file }) => file.blob));
@@ -235,13 +284,7 @@ export async function describeMapFiles(host: PiSession, run: RunContext, files: 
       if (fits(bytes, 1)) encodedGroup.push({ file, bytes, encoded });
       else skipped(file, "too_large");
     }
-    for (const batch of groups(encodedGroup, fits)) {
-      run.signal.throwIfAborted();
-      const completed = await describeBatch(host, run, batch, batch.length * outputPerFile, cacheDir, recovery, role);
-      batchReceipts.push(completed.receipt);
-      usage = addUsage(usage, completed.receipt.usage);
-      for (const entry of completed.entries) entries.push(entry);
-    }
+    for (const batch of groups(encodedGroup, fits)) await describe(batch);
   }
   run.signal.throwIfAborted();
   return { entries, usage, batchReceipts };

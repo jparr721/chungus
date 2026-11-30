@@ -17,7 +17,7 @@ import { buildFloor } from "../src/system-control/floor.ts";
 import { jevLine, parseMap, serializeMap } from "../src/system-control/map.ts";
 import type { SystemMap } from "../src/system-control/map.ts";
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, contextWindow = 1100) {
   t.mock.method(globalThis, "fetch", async () => { throw new Error("Network is disabled for builder fixtures"); });
   const directory = await mkdtemp(join(tmpdir(), "chungus-map-builder-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -36,7 +36,7 @@ async function fixture(t: TestContext) {
   await git(repo, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "fixture"]);
   const commit = (await git(repo, ["rev-parse", "HEAD"])).toString().trim();
   await writeFile(join(repo, "a.ts"), "working-tree content must never be sent");
-  const faux = fauxProvider({ provider: "system-control-faux", models: [{ id: "builder", contextWindow: 1100, maxTokens: 1000,
+  const faux = fauxProvider({ provider: "system-control-faux", models: [{ id: "builder", contextWindow, maxTokens: 1000,
     cost: { input: 2, output: 10, cacheRead: 0, cacheWrite: 0 } }] });
   const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
     allowModelNetwork: false, refreshOnCreate: false });
@@ -170,6 +170,44 @@ test("builder rejects a malformed description even when the reply path is correc
   assert.match(JSON.stringify(result.summary), /a\.ts.*behavior/i);
 });
 
+
+test("incomplete batches split, capped single files retry and all billable attempts stay in the map", async t => {
+  const { faux, build, answer } = await fixture(t, 3000);
+  faux.setResponses([
+    (context, options) => {
+      assert.match(JSON.stringify(context.messages), /a\.ts.*b\.ts/);
+      assert.equal(options?.maxTokens, 600);
+      return fauxAssistantMessage(JSON.stringify([description("a.ts")]));
+    },
+    (context, options) => {
+      assert.match(JSON.stringify(context.messages), /a\.ts/);
+      assert.equal(options?.maxTokens, 300);
+      return fauxAssistantMessage("", { stopReason: "length" });
+    },
+    (context, options) => {
+      assert.match(JSON.stringify(context.messages), /a\.ts/);
+      assert.ok(options!.maxTokens! > 300);
+      const { assumptions: _assumptions, ...row } = description("a.ts", ["../external", "b.ts"]);
+      return fauxAssistantMessage(JSON.stringify([row]));
+    },
+    answer(),
+  ]);
+  const { result } = await build();
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  const map = result.summary as SystemMap;
+  const a = map.entries.find(({ path }) => path === "a.ts");
+  assert.equal(a?.status, "described");
+  if (a?.status === "described") {
+    assert.deepEqual(a.assumptions, []);
+    assert.deepEqual(a.dependsOn, ["b.ts"]);
+  }
+  assert.equal(map.header.usage?.calls, 4);
+  assert.equal(map.header.batchReceipts?.length, 4);
+  const reused = await build();
+  assert.equal(reused.result.state, "completed");
+  assert.equal(faux.state.callCount, 4, "repeat builds reuse split decisions and child replies");
+  assert.deepEqual((reused.result.summary as SystemMap).header.usage, map.header.usage);
+});
 
 test("a transport attempt without a receipt remains unknown after resuming", async t => {
   const { faux, build, answer } = await fixture(t);
