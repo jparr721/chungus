@@ -189,7 +189,7 @@ test("maintenance describes only changed files and supplies the updated map to t
   assert.equal(events.filter(event => event.type === "inference_start" && event.role === "system-control:maintain").length, 1);
 });
 
-test("a malformed maintenance reply is an infrastructure failure, not a graded solver result", async t => {
+test("a failed maintenance repair retains the edited path without reusing its stale description", async t => {
   const { repo, output, map, faux, pi, provider } = await fixture(t);
   const config = parseConfig({ output, repo: { allowedPaths: ["*"] }, research: {
     systemControl: { map, localize: false, maintain: { provider, id: "model" } },
@@ -198,10 +198,17 @@ test("a malformed maintenance reply is an infrastructure failure, not a graded s
     fauxAssistantMessage(fauxToolCall("repo_write", { path: "a.ts", text: "export const a = 42;\n" }, { id: "edit" }), { stopReason: "toolUse" }),
     fauxAssistantMessage("Done."),
     fauxAssistantMessage("malformed maintainer reply"),
+    fauxAssistantMessage("malformed repair reply"),
   ]);
   const result = await (await startRepository("pi-standard", config, { repo, task: "edit a", pi })).result;
-  assert.equal(result.state, "infra_error", JSON.stringify(result.summary));
-  assert.match(JSON.stringify(result.summary), /system-control:maintain/);
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  const revision = (result.summary as { candidateSha256: string }).candidateSha256;
+  const snapshot = parseMap(await readFile(join(result.directory, "attempts", "initial", "system-control", `${revision}.jsonl`), "utf8"));
+  assert.equal(snapshot.entries.find(entry => entry.path === "a.ts")?.status, "description_failed");
+  assert.equal(snapshot.entries.find(entry => entry.path === "b.ts")?.status, "described");
+  const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(events.filter(e => e.type === "inference_start" && e.role === "system-control:maintain").length, 2);
+  assert.equal(events.find(e => e.type === "system_control_description_failed")?.path, "a.ts");
 });
 
 test("returning to an accepted candidate restores that revision's saved map", async t => {

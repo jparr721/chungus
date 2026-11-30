@@ -286,7 +286,7 @@ Tasks that share a repository and commit are counted once.
 
 **Step 1: Write the failing tests.**
 - (a) Batching: requests fit 90% of the builder's context window, using `CHARS_PER_TOKEN` as in `requestGroups` (`src/decision.ts`). A file larger than one request becomes `too_large`, and binary files become `binary`. Neither is sent.
-- (b) Reply validation: the reply must be a JSON array (bare or one fenced block, via `src/model-protocol.ts`) with exactly the batch's paths and the required field types. A bad reply fails the build with the batch's paths in the error.
+- (b) Each model reply must be a JSON array with exactly the requested paths and field types. Split malformed batches and retry an isolated file once with an explicit JSON example. If the second reply also fails validation, retain its path and blob as `description_failed`, record the reason, and continue. Both attempts contribute usage receipts.
 - (c) Each dispatch goes through `run.dispatch("system-control:build", …)`, with a `describePiReply` receipt.
 - (d) Transient provider failures retry with the `PI_RECOVERY` policy.
 - (e) Finished batches are cached at `<cache>/batches/<sha256(model, promptSha256, blobs)>.json`. A rerun after a failure re-sends only the unfinished batches.

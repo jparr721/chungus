@@ -121,9 +121,9 @@ test("builder batches committed text, retains skipped identities, links entries,
   assert.equal(map.header.usage?.estimatedSubtotalUsd, ends.reduce((sum, event) => sum + event.usage.estimatedUsd, 0));
 });
 
-test("builder refuses a wrong batch, then reuses the completed batch and retries the unfinished request", async t => {
+test("after a provider failure the builder reuses the completed batch and retries the unfinished request", async t => {
   const { faux, build, answer, requests, cache } = await fixture(t);
-  faux.setResponses([answer(), fauxAssistantMessage(JSON.stringify([description("a.ts")]))]);
+  faux.setResponses([answer(), fauxAssistantMessage("", { stopReason: "error", errorMessage: "401 Unauthorized" })]);
   const failed = await build();
   assert.equal(failed.result.state, "infra_error");
   assert.match(JSON.stringify(failed.result.summary), /b\.ts/);
@@ -163,12 +163,54 @@ test("builder refuses a wrong batch, then reuses the completed batch and retries
   assert.equal(faux.state.callCount, 4, "a corrupted completed batch does not silently spend again");
 });
 
-test("builder rejects a malformed description even when the reply path is correct", async t => {
-  const { faux, build } = await fixture(t);
-  faux.setResponses([fauxAssistantMessage(JSON.stringify([{ ...description("a.ts"), behavior: "wrong type" }]))]);
+for (const [label, invalid] of [
+  ["invalid JSON", "{"],
+  ["combined fields", JSON.stringify([{ ...description("a.ts"), "behavior and assumptions": [] }])],
+  ["invalid symbol", JSON.stringify([{ ...description("a.ts"), symbols: [null] }])],
+  ["wrong path", JSON.stringify([description("b.ts")])],
+] as const) {
+  test(`one malformed file description (${label}) is repaired and cached with every receipt`, async t => {
+    const { faux, build, answer } = await fixture(t);
+    faux.setResponses([fauxAssistantMessage(invalid), answer(), answer()]);
+    const { result } = await build();
+    assert.equal(result.state, "completed", JSON.stringify(result.summary));
+    const map = result.summary as SystemMap;
+    assert.equal(map.entries.find(e => e.path === "a.ts")?.status, "described");
+    assert.equal(map.header.usage?.calls, 3);
+    const cached = await build();
+    assert.deepEqual(cached.result.summary, map);
+    assert.equal(faux.state.callCount, 3);
+  });
+}
+
+test("a repeatedly malformed file keeps its identity and receipts while other files are mapped", async t => {
+  const { faux, build, answer } = await fixture(t);
+  faux.setResponses([fauxAssistantMessage("{"), fauxAssistantMessage(JSON.stringify([description("b.ts")])), answer()]);
   const { result } = await build();
-  assert.equal(result.state, "infra_error");
-  assert.match(JSON.stringify(result.summary), /a\.ts.*behavior/i);
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  const map = result.summary as SystemMap;
+  const parsed = parseMap(serializeMap(map.header, map.entries));
+  assert.equal(parsed.entries.find(e => e.path === "a.ts")?.status, "description_failed");
+  assert.equal(jevLine(parsed.entries.find(e => e.path === "a.ts")!, "plain"), "a.ts");
+  assert.equal(parsed.entries.find(e => e.path === "b.ts")?.status, "described");
+  assert.equal(map.header.usage?.calls, 3);
+  assert.deepEqual((await build()).result.summary, map);
+  assert.equal(faux.state.callCount, 3);
+});
+
+test("after a repair transport failure the builder resumes just the repair and accounts for both attempts", async t => {
+  const { faux, build, answer } = await fixture(t);
+  faux.setResponses([fauxAssistantMessage("{"), fauxAssistantMessage("", { stopReason: "error", errorMessage: "401 Unauthorized" })]);
+  const first = await build();
+  assert.equal(first.result.state, "infra_error");
+  assert.match(JSON.stringify(first.result.summary), /401 Unauthorized/);
+  faux.setResponses([answer(), answer()]);
+  const second = await build();
+  assert.equal(second.result.state, "completed", JSON.stringify(second.result.summary));
+  const map = second.result.summary as SystemMap;
+  assert.equal(map.header.usage?.calls, 4);
+  assert.deepEqual(map.header.batchReceipts?.map(r => r.usage.calls), [1, 2, 1]);
+  assert.equal(faux.state.callCount, 4);
 });
 
 

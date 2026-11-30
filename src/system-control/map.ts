@@ -42,7 +42,7 @@ export type MapEntry = MapFile & (
   | { readonly status: "described"; readonly purpose: string; readonly behavior: readonly string[];
       readonly criticality: Criticality | null; readonly assumptions: readonly string[]; readonly symbols: readonly string[];
       readonly dependsOn: readonly string[]; readonly usedBy: readonly string[] }
-  | { readonly status: "binary" | "too_large" | "excluded"; readonly usedBy?: readonly string[] }
+  | { readonly status: "binary" | "too_large" | "excluded" | "description_failed"; readonly usedBy?: readonly string[] }
 );
 
 export interface SystemMap {
@@ -144,7 +144,7 @@ export function parseMapEntry(value: unknown, floor = false): MapEntry {
   const path = repositoryPath(requiredText(row.path, "map file path"));
   const blob = matched(row.blob, `blob for ${path}`, OBJECT_ID);
   const status = row.status;
-  if (status === "binary" || status === "too_large" || status === "excluded") {
+  if (status === "binary" || status === "too_large" || status === "excluded" || status === "description_failed") {
     keys(row, `${status} map entry`, basic);
     return { path, blob, status, ...(row.usedBy === undefined ? {} : { usedBy: paths(row.usedBy, "usedBy") }) };
   }
@@ -195,7 +195,7 @@ export function linkEntries(input: readonly MapEntry[]): { entries: MapEntry[]; 
 }
 
 export function jevLine(entry: MapEntry, variant: MapLineVariant): string {
-  if (entry.status === "excluded") return entry.path;
+  if (entry.status === "excluded" || entry.status === "description_failed") return entry.path;
   if (entry.status !== "described")
     return `${entry.path} — ${entry.status === "binary" ? "(binary)" : "(too large to describe)"}`;
   const fields = [entry.purpose, variant === "criticality" ? entry.criticality?.level : undefined, entry.symbols.join(", ")]
