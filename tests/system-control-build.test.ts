@@ -78,8 +78,9 @@ async function fixture(t: TestContext, contextWindow = 1100) {
     assert.match(prompt, /data/i);
     assert.ok(!prompt.includes(a));
     assert.equal(options?.maxRetries, 0);
-    assert.ok(Math.ceil(Buffer.byteLength(prompt + content) / CHARS_PER_TOKEN) +
-      options!.maxTokens! <= Math.floor(host.model.contextWindow * 0.9));
+    const inputTokens = Math.ceil(Buffer.byteLength(prompt + content) / CHARS_PER_TOKEN);
+    const outputTokens = Math.floor(host.model.contextWindow * 0.9) - inputTokens;
+    assert.equal(options?.maxTokens, Math.min(host.model.maxTokens, outputTokens));
     if (paths[0]?.path === "a.ts") assert.equal(paths[0].content, a);
     const rows = paths.map(({ path }) => description(path, path === "a.ts" ? ["b.ts", "absent.ts"] : []));
     const text = JSON.stringify(rows);
@@ -171,22 +172,17 @@ test("builder rejects a malformed description even when the reply path is correc
 });
 
 
-test("incomplete batches split, capped single files retry and all billable attempts stay in the map", async t => {
+test("builder uses the model output limit and keeps the receipts when a truncated batch splits", async t => {
   const { faux, build, answer } = await fixture(t, 3000);
   faux.setResponses([
     (context, options) => {
       assert.match(JSON.stringify(context.messages), /a\.ts.*b\.ts/);
-      assert.equal(options?.maxTokens, 600);
-      return fauxAssistantMessage(JSON.stringify([description("a.ts")]));
+      assert.equal(options?.maxTokens, 1000);
+      return fauxAssistantMessage(JSON.stringify([description("a.ts")]), { stopReason: "length" });
     },
     (context, options) => {
       assert.match(JSON.stringify(context.messages), /a\.ts/);
-      assert.equal(options?.maxTokens, 300);
-      return fauxAssistantMessage("", { stopReason: "length" });
-    },
-    (context, options) => {
-      assert.match(JSON.stringify(context.messages), /a\.ts/);
-      assert.ok(options!.maxTokens! > 300);
+      assert.equal(options?.maxTokens, 1000);
       const { assumptions: _assumptions, ...row } = description("a.ts", ["../external", "b.ts"]);
       return fauxAssistantMessage(JSON.stringify([row]));
     },
@@ -201,11 +197,11 @@ test("incomplete batches split, capped single files retry and all billable attem
     assert.deepEqual(a.assumptions, []);
     assert.deepEqual(a.dependsOn, ["b.ts"]);
   }
-  assert.equal(map.header.usage?.calls, 4);
-  assert.equal(map.header.batchReceipts?.length, 4);
+  assert.equal(map.header.usage?.calls, 3);
+  assert.equal(map.header.batchReceipts?.length, 3);
   const reused = await build();
   assert.equal(reused.result.state, "completed");
-  assert.equal(faux.state.callCount, 4, "repeat builds reuse split decisions and child replies");
+  assert.equal(faux.state.callCount, 3, "repeat builds reuse split decisions and child replies");
   assert.deepEqual((reused.result.summary as SystemMap).header.usage, map.header.usage);
 });
 

@@ -30,15 +30,13 @@ const promptSha256 = sha256(systemPrompt);
 const systemPromptBytes = Buffer.byteLength(systemPrompt);
 const descriptionFields = ["path", "purpose", "behavior", "criticality", "assumptions", "symbols", "dependsOn"];
 const windowShare = 0.9;
-const replyTokensPerFile = 300;
+const estimatedDescriptionTokens = 300;
 
 type SizedFile = { file: TrackedFile; bytes: number };
 type EncodedFile = SizedFile & { encoded: string };
 type Description = Extract<MapEntry, { status: "described" }>;
 type BatchFailure = { message: string; length: boolean };
-type BatchResult =
-  | { entries: Description[]; receipt: MapBatchReceipt }
-  | { entries: null; failure: BatchFailure; receipt: MapBatchReceipt };
+type BatchResult = { entries: Description[] | null; receipt: MapBatchReceipt };
 type Fits = (bytes: number, size: number) => boolean;
 
 export interface BuildMapOptions {
@@ -124,7 +122,7 @@ function attemptUsage(receipt?: unknown): MapUsage {
 }
 
 async function describeBatch(host: PiSession, run: RunContext, batch: readonly EncodedFile[], maxTokens: number,
-  cacheDir: string, recovery: ProviderRecovery, role: DescriptionRole, canExpand: boolean): Promise<BatchResult> {
+  cacheDir: string, recovery: ProviderRecovery, role: DescriptionRole): Promise<BatchResult> {
   const paths = batch.map(({ file }) => file.path);
   const label = `System Control batch [${paths.join(", ")}]`;
   const key = sha256(JSON.stringify({ builder: [host.model.provider, host.model.id, host.thinkingLevel], promptSha256, maxTokens,
@@ -147,7 +145,7 @@ async function describeBatch(host: PiSession, run: RunContext, batch: readonly E
       if (row.entries !== null) entries = descriptionRows(row.entries, batch, true);
       if (row.failure !== undefined) {
         const previous = keys(row.failure, "batch failure", ["message", "length"]);
-        if (row.entries !== null || !savedUsage.calls || typeof previous.length !== "boolean")
+        if (batch.length === 1 || row.entries !== null || !savedUsage.calls || typeof previous.length !== "boolean")
           throw new Error("Invalid recorded batch failure");
         failure = { message: requiredText(previous.message, "batch failure message"), length: previous.length };
       }
@@ -161,8 +159,7 @@ async function describeBatch(host: PiSession, run: RunContext, batch: readonly E
   const persist = (entries: readonly Description[] | null, failure?: BatchFailure) =>
     atomicWrite(cachePath, JSON.stringify({ key, receiptId: id, entries, usage, failure }) + "\n");
   if (receiptId === undefined) await persist(entries);
-  if (entries !== null) return { entries, receipt: { id, usage } };
-  if (failure) return { entries: null, failure, receipt: { id, usage } };
+  if (entries !== null || failure) return { entries, receipt: { id, usage } };
 
   const { signal } = run;
   const content = "[" + batch.map(file => file.encoded).join(",") + "]";
@@ -220,11 +217,9 @@ async function describeBatch(host: PiSession, run: RunContext, batch: readonly E
     entries = descriptionRows(parseModelJsonArray(text, role), batch, false);
   } catch (error) {
     const message = `${label}: ${redactCredentials((error as Error).message)}`;
-    const length = reply.stopReason === "length";
-    if (batch.length === 1 && !(length && canExpand)) throw new ModelProtocolError(message);
-    failure = { message, length };
-    await persist(null, failure);
-    return { entries: null, failure, receipt: { id, usage } };
+    if (batch.length === 1) throw new ModelProtocolError(message);
+    await persist(null, { message, length: reply.stopReason === "length" });
+    return { entries: null, receipt: { id, usage } };
   }
   await persist(entries);
   return { entries, receipt: { id, usage } };
@@ -234,14 +229,14 @@ export async function describeMapFiles(host: PiSession, run: RunContext, files: 
   loadBlobs: (blobs: readonly string[]) => Promise<ReadonlyMap<string, Buffer>>, cacheDir: string, role: DescriptionRole,
   categories?: readonly FileCategory[], recovery = PI_RECOVERY) {
   const reasoningHeadroom = host.thinkingLevel === "off" ? 0 : Math.min(2048, Math.floor(host.model.maxTokens / 2));
-  const outputPerFile = Math.min(reasoningHeadroom ? 512 : replyTokensPerFile, host.model.maxTokens - reasoningHeadroom);
+  const estimatedPerFile = Math.min(reasoningHeadroom ? 512 : estimatedDescriptionTokens, host.model.maxTokens - reasoningHeadroom);
   const window = Math.floor(host.model.contextWindow * windowShare);
-  if (!Number.isSafeInteger(outputPerFile) || outputPerFile < 1 || !Number.isSafeInteger(window) || window < 1)
+  if (!Number.isSafeInteger(estimatedPerFile) || estimatedPerFile < 1 || !Number.isSafeInteger(window) || window < 1)
     throw new Error("System Control builder must declare a context window and output limit");
-  const outputBudget = (size: number) => size * outputPerFile + reasoningHeadroom;
   const availableOutput = (bytes: number, size: number) =>
     Math.min(host.model.maxTokens, window - Math.ceil((systemPromptBytes + bytes + size + 1) / CHARS_PER_TOKEN));
-  const fits: Fits = (bytes, size) => outputBudget(size) <= availableOutput(bytes, size);
+  // The per-file estimate packs batches. The provider gets the available output capacity.
+  const fits: Fits = (bytes, size) => size * estimatedPerFile + reasoningHeadroom <= availableOutput(bytes, size);
   run.signal.throwIfAborted();
   await mkdir(cacheDir, { recursive: true, mode: 0o700 });
   const entries: MapEntry[] = [], candidates: SizedFile[] = [];
@@ -255,23 +250,18 @@ export async function describeMapFiles(host: PiSession, run: RunContext, files: 
   }
   let usage = emptyUsage();
   const batchReceipts: MapBatchReceipt[] = [];
-  async function describe(batch: readonly EncodedFile[], maxTokens = outputBudget(batch.length)) {
+  async function describe(batch: readonly EncodedFile[]) {
     run.signal.throwIfAborted();
     const available = availableOutput(batch.reduce((sum, file) => sum + file.bytes, 0), batch.length);
-    const canExpand = batch.length === 1 && available > maxTokens;
-    const result = await describeBatch(host, run, batch, maxTokens, cacheDir, recovery, role, canExpand);
+    const result = await describeBatch(host, run, batch, available, cacheDir, recovery, role);
     batchReceipts.push(result.receipt);
     usage = addUsage(usage, result.receipt.usage);
     if (result.entries !== null) {
       for (const entry of result.entries) entries.push(entry);
-    } else if (batch.length > 1) {
+    } else {
       const half = Math.ceil(batch.length / 2);
       await describe(batch.slice(0, half));
       await describe(batch.slice(half));
-    } else if (canExpand && result.failure.length) {
-      await describe(batch, available);
-    } else {
-      throw new ModelProtocolError(result.failure.message);
     }
   }
   for (const group of groups(candidates, fits)) {
