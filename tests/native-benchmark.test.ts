@@ -405,6 +405,35 @@ test("the Pi resume command accepts a quoted directory and confirms the pending 
   assert.match(fake.confirmations[0]!, /7 remaining trials, 6 at a time/);
 });
 
+test("retry-errors prepares a separate selection and spends only against its confirmed digest", async () => {
+  const digest = "a".repeat(64), phases: string[] = [];
+  await runHarborBenchmarkPhases({ resume: true, retrySource: "/original", directory: "/retry",
+    environment: {}, openaiKey: "offline-openai", decisionKey: "offline-jev", signal: new AbortController().signal,
+    onStage() {}, confirm: async plan => plan.remaining === 10,
+    async run(phase, args, env) {
+      phases.push(phase);
+      if (phase === "prepare-retry") {
+        assert.deepEqual(args, ["--output", "/retry", "--source", "/original"]);
+        assert.equal(env.OPENAI_API_KEY, undefined);
+        return JSON.stringify({ version: "frozen", parallel: 12, selected: 10, remaining: 10, selectionSha256: digest });
+      }
+      assert.equal(phase, "live");
+      assert.ok(args.includes(digest)); assert.ok(args.includes("--selection-sha256"));
+      return "";
+    } });
+  assert.deepEqual(phases, ["prepare-retry", "live"]);
+  const fake = fakePi(true, "gpt-6-luna");
+  let selected = false;
+  chungus(fake.pi, { startBenchmarkResume: async options => {
+    selected = options.retryErrors === true && options.directory === "/original";
+    await options.confirm({ version: "frozen", parallel: 6, remaining: 10 });
+    return { directory: "/retry", result: new Promise(() => {}), cancel() {} };
+  } });
+  await fake.handlers.get("chungus")!("benchmark swe-rebench retry-errors /original --parallel 6", fake.ctx);
+  assert.equal(selected, true);
+  assert.match(fake.confirmations[0]!, /10.*confirmed/i);
+});
+
 test("the Docker watchdog interrupts a running helper only after consecutive failures", async () => {
   let markReady!: () => void;
   const ready = new Promise<void>(resolve => { markReady = resolve; });

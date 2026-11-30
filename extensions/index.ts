@@ -216,23 +216,25 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
     });
   }
 
-  async function resumeFullBenchmark(args: string, ctx: ExtensionCommandContext) {
+  async function resumeFullBenchmark(args: string, ctx: ExtensionCommandContext, retryErrors = false) {
     if (!lunaSelected(ctx, "the benchmark", "The benchmark")) return;
     await launching(ctx, "Harbor benchmark failed to resume", async () => {
       const { values, positionals } = parseArgs({ args: wordsOf(args), options: { parallel: { type: "string" } },
         strict: true, allowPositionals: true });
       const parallel = values.parallel === undefined ? undefined : Number(values.parallel);
       if (positionals.length > 1 || (parallel !== undefined && (!Number.isSafeInteger(parallel) || parallel < 1)))
-        throw new Error("Use /chungus benchmark swe-rebench resume [DIR] [--parallel N]");
+        throw new Error(`Use /chungus benchmark swe-rebench ${retryErrors ? "retry-errors" : "resume"} [DIR] [--parallel N]`);
       const directory = positionals[0] === undefined ? undefined : resolve(ctx.cwd, positionals[0]);
       const apiKey = await ctx.modelRegistry.getApiKeyForProvider(HARBOR_DIAGNOSTIC.provider);
       const decisionKey = await ctx.modelRegistry.getApiKeyForProvider("typesafe");
       await trackHarborRun(ctx, { stage: "Checking the benchmark for resumption (no model calls)",
         status: "Chungus · SWE-rebench benchmark", hint: "Use /chungus-cancel to stop.", kind: "swe-rebench-benchmark",
         finished: report => `Benchmark finished. Report: ${report}`, failed: "Harbor benchmark failed" },
-      onStage => (dependencies.startBenchmarkResume ?? resumeNativeHarborBenchmark)({ directory, parallel, apiKey, decisionKey, onStage,
-        confirm: async plan => !shutdown && await ctx.ui.confirm("Resume the SWE-rebench benchmark?",
-          `Version: ${plan.version}\n${plan.controlsPending ? "Finish the no-model controls, then run up to " : ""}${plan.remaining} remaining trials, ${plan.parallel} at a time. Proceed only with provider spending approval.`) }));
+      onStage => (dependencies.startBenchmarkResume ?? resumeNativeHarborBenchmark)({ directory, parallel, apiKey, decisionKey, onStage, retryErrors,
+        confirm: async plan => !shutdown && (retryErrors || plan.selectionSha256
+          ? await ctx.ui.confirm("Retry confirmed Chungus errors?", `${plan.remaining} confirmed failed attempts will run with the repaired implementation, up to ${plan.parallel} at a time. Original grades are preserved.`)
+          : await ctx.ui.confirm("Resume the SWE-rebench benchmark?",
+            `Version: ${plan.version}\n${plan.controlsPending ? "Finish the no-model controls, then run up to " : ""}${plan.remaining} remaining trials, ${plan.parallel} at a time. Proceed only with provider spending approval.`)) }));
     });
   }
 
@@ -265,6 +267,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
     if (active || activeBenchmark || activeControls || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
     if (/^swe-rebench full(?:\s|$)/.test(raw.trim())) return startFullBenchmark(raw.trim().slice("swe-rebench full".length), ctx);
     if (/^swe-rebench resume(?:\s|$)/.test(raw.trim())) return resumeFullBenchmark(raw.trim().slice("swe-rebench resume".length), ctx);
+    if (/^swe-rebench retry-errors(?:\s|$)/.test(raw.trim())) return resumeFullBenchmark(raw.trim().slice("swe-rebench retry-errors".length), ctx, true);
     if (/^swe-rebench run(?:\s|$)/.test(raw.trim())) return startPairedDiagnostic(raw.trim().slice("swe-rebench run".length), ctx);
     if (raw.trim() === "swe-rebench controls") {
       if (!ctx.hasUI) { ctx.ui.notify("Start Harbor controls from interactive Pi.", "warning"); return; }
@@ -429,6 +432,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       if (!raw.trim()) {
         ctx.ui.notify("For the full SWE-rebench benchmark, run /chungus benchmark swe-rebench full.\n" +
           "To continue a cancelled benchmark, run /chungus benchmark swe-rebench resume [DIR].\n" +
+          "To retry confirmed Chungus errors, run /chungus benchmark swe-rebench retry-errors [DIR].\n" +
           "For the one-task paired diagnostic, run /chungus benchmark swe-rebench run.\n" +
           "For the readiness review, run /chungus benchmark swe-rebench.\n" +
           "For a repository task, run /chungus --config FILE --live --allow-private-repo -- TASK.\n" +

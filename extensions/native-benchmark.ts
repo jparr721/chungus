@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { access, mkdir, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { VERSION } from "@earendil-works/pi-coding-agent";
@@ -448,8 +448,9 @@ export interface HarborBenchmarkPlan {
 }
 export interface HarborBenchmarkResume {
   readonly version: string; readonly parallel: number; readonly remaining: number; readonly controlsPending?: true;
+  readonly selected?: number; readonly selectionSha256?: string;
 }
-type BenchmarkPhaseRunner = (phase: DiagnosticPhase | "resume" | "report" | "cleanup", args: readonly string[], env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<string>;
+type BenchmarkPhaseRunner = (phase: DiagnosticPhase | "prepare-retry" | "resume" | "report" | "cleanup", args: readonly string[], env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<string>;
 
 /** The trial count the user confirms must be exactly what preparation froze. */
 function benchmarkPlan(reply: string): HarborBenchmarkPlan {
@@ -470,7 +471,7 @@ function benchmarkPlan(reply: string): HarborBenchmarkPlan {
 type BenchmarkStart =
   | { resume?: false; release: string; version: string; attempts: number; parallel: number;
       confirm: (plan: HarborBenchmarkPlan) => Promise<boolean>; systemControl?: HarborSystemControlOptions }
-  | { resume: true; parallel?: number; confirm: (plan: HarborBenchmarkResume) => Promise<boolean> };
+  | { resume: true; retrySource?: string; parallel?: number; confirm: (plan: HarborBenchmarkResume) => Promise<boolean> };
 
 /** Both fresh and resumed runs forward provider keys only to the live phase. */
 export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
@@ -501,9 +502,12 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
   }
 
   let parallel = options.parallel;
+  let selectionSha256: string | undefined;
   if (options.resume) {
-    onStage("Checking the frozen benchmark and counting its remaining trials (no model calls)");
-    const reply = await run("resume", output, env, signal);
+    onStage(options.retrySource ? "Checking original trial receipts for confirmed Chungus failures" :
+      "Checking the frozen benchmark and counting its remaining trials (no model calls)");
+    const reply = options.retrySource ? await run("prepare-retry", [...output, "--source", options.retrySource], env, signal)
+      : await run("resume", output, env, signal);
     let plan: HarborBenchmarkResume | undefined;
     try { plan = JSON.parse(reply); } catch { /* Validate the reply below. */ }
     signal.throwIfAborted();
@@ -511,6 +515,12 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
         !Number.isSafeInteger(plan.remaining) || plan.remaining < 0 ||
         (plan.controlsPending !== undefined && plan.controlsPending !== true))
       throw new Error("Benchmark resumption did not report a valid plan. No paid attempts started.");
+    if (options.retrySource || plan.selectionSha256 !== undefined || plan.selected !== undefined) {
+      if (typeof plan.selectionSha256 !== "string" || !/^[0-9a-f]{64}$/.test(plan.selectionSha256) ||
+          !Number.isSafeInteger(plan.selected) || plan.remaining > plan.selected! || plan.controlsPending)
+        throw new Error("Invalid targeted retry plan. No paid attempts started.");
+      selectionSha256 = plan.selectionSha256;
+    }
     parallel = options.parallel ?? plan.parallel;
     if (plan.remaining === 0 && !plan.controlsPending) {
       await run("report", output, env, signal);
@@ -538,7 +548,8 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
     onStage("Controls finished. Starting the paid benchmark trials.");
   }
   signal.throwIfAborted();
-  await runTrials("live", [...output, "--parallel", String(parallel), "--confirm-live"],
+  await runTrials("live", [...output, "--parallel", String(parallel), "--confirm-live",
+    ...(selectionSha256 ? ["--selection-sha256", selectionSha256] : [])],
     { ...env, OPENAI_API_KEY: options.openaiKey, TYPESAFE_API_KEY: options.decisionKey });
   return "finished";
 }
@@ -593,7 +604,7 @@ export function startNativeHarborBenchmark(options: BenchmarkCredentials & {
 }
 
 export async function resumeNativeHarborBenchmark(options: BenchmarkCredentials & {
-  directory?: string; parallel?: number; confirm: (plan: HarborBenchmarkResume) => Promise<boolean>;
+  directory?: string; retryErrors?: boolean; parallel?: number; confirm: (plan: HarborBenchmarkResume) => Promise<boolean>;
 }): Promise<HarborDiagnosticHandle> {
   if (options.parallel !== undefined && (!Number.isSafeInteger(options.parallel) || options.parallel < 1))
     throw new Error("Invalid parallelism");
@@ -610,6 +621,10 @@ export async function resumeNativeHarborBenchmark(options: BenchmarkCredentials 
     }));
     directory = candidates.flat().sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path))[0]?.path;
     if (!directory) throw new Error("No prepared SWE-rebench benchmark was found.");
+  }
+  if (options.retryErrors) {
+    const source = await realpath(directory);
+    return launchHarborBenchmark(join(dirname(source), "retries", basename(source)), { ...options, resume: true, retrySource: source });
   }
   return launchHarborBenchmark(directory, { ...options, resume: true });
 }
