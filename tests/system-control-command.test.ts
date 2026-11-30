@@ -88,9 +88,8 @@ test("Pi forwards explicit map settings for the paired benchmark configuration",
   const ctx = { cwd: "/fixture", hasUI: true, model: { provider: "openai", id: "gpt-6-luna" }, thinkingLevel: "medium",
     modelRegistry: { async getApiKeyForProvider() { return "fixture"; } }, ui: { notify() {}, setStatus() {}, setWidget() {} },
   } as unknown as ExtensionCommandContext;
-  await handlers.get("chungus")!("benchmark swe-rebench full --map-builder openai/sol --map-variant criticality --map-maintainer openai/luna --map-maintainer-thinking low --maps-dir maps", ctx);
-  assert.deepEqual(settings, { builder: "openai/sol", variant: "criticality", maintain: { provider: "openai", id: "luna", thinkingLevel: "low" },
-    mapsDirectory: "/fixture/maps" });
+  await handlers.get("chungus")!("benchmark swe-rebench full --map-builder openai/sol --map-variant criticality --map-maintainer openai/luna --map-maintainer-thinking low", ctx);
+  assert.deepEqual(settings, { builder: "openai/sol", variant: "criticality", maintain: { provider: "openai", id: "luna", thinkingLevel: "low" } });
 });
 
 

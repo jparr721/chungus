@@ -14,6 +14,7 @@ import type { RunContext } from "../run.ts";
 import { assertOutside, atomicWrite, defaultRepositoryOutput, sha256 } from "../storage/runs.ts";
 import { selectRoleHandoff } from "../system-control/handoff.ts";
 import type { RoleHandoffInput } from "../system-control/handoff.ts";
+import { buildFloor, buildMap } from "../system-control/build.ts";
 import { localize } from "../system-control/localize.ts";
 import { linkEntries, parseMap, serializeMap } from "../system-control/map.ts";
 import type { SystemMap } from "../system-control/map.ts";
@@ -76,6 +77,8 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
     throw new UnsupportedRun("Joint System Control handoff requires pi-task-driven");
   if (options.harbor && (!options.expectedBaseCommit || policy.checks.length || config.sandbox))
     throw new Error("Harbor's diagnostic uses a frozen base and the independent verifier, not nested OCI checks");
+  if (config.research?.systemControl?.build && !options.harbor)
+    throw new Error("In-trial System Control builds require a Harbor checkout");
   const checker = config.sandbox ? createRepositoryChecker(config.sandbox) : undefined;
   if (policy.checks.length && !checker) throw new UnsupportedRun("Repository checks require a configured OCI sandbox");
   const source = options.harbor
@@ -106,14 +109,33 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   const workspace = harborWorkspace ?? await openRepository(source, join(context.store.attempt, "workspace"), policy);
   if (harborWorkspace?.prepared.paths.length) context.store.event("harbor_checkout_prepared", { ...harborWorkspace.prepared });
   const systemControl = config.research?.systemControl;
-  const verifiedMap = systemControl ? await loadSystemMap(systemControl.map, source) : undefined;
   if (systemControl?.localize && !rank) throw new UnsupportedRun("System Control localization requires a decision model");
   const maintainer = systemControl?.maintain ? resolvePiSession(pi, systemControl.maintain) : undefined;
   const mapDirectory = join(context.store.attempt, "system-control");
-  const access = verifiedMap ? accessPolicy(policy) : undefined;
-  const initialMap = verifiedMap ? withPreparedFiles(verifiedMap,
-    await Promise.all((source.prepared ?? []).filter(path => !access?.isProtected(path))
-      .map(async path => ({ path, content: await workspace.readBlob(path) })))) : undefined;
+  const access = systemControl ? accessPolicy(policy) : undefined;
+  let initialMap: SystemMap | undefined;
+  if (systemControl?.build && harborWorkspace) {
+    await context.phase("system-control:build");
+    const started = performance.now();
+    const { repository, builder } = systemControl.build;
+    const tree = harborWorkspace.prepared.startTree;
+    const options = { repo: source.root, repository, commit: source.base, tree, cache: join(mapDirectory, "build"),
+      include: (path: string) => !access?.isProtected(path) };
+    initialMap = builder === "none" ? await buildFloor(options, context.signal)
+      : await buildMap(resolvePiSession(pi, builder), context, options);
+    const bytes = serializeMap(initialMap.header, initialMap.entries);
+    await mkdir(mapDirectory, { recursive: true, mode: 0o700 });
+    await atomicWrite(join(mapDirectory, "base-map.jsonl"), bytes);
+    const usage = initialMap.header.usage;
+    const costUsd = usage === null ? 0 : usage.unknownCostCalls ? null : usage.billedSubtotalUsd + usage.estimatedSubtotalUsd;
+    context.store.event("system_control_trial_map", { mapBuild: { repository, tree, builder: initialMap.header.builder,
+      sha256: sha256(bytes), elapsedMs: Math.round(performance.now() - started), costUsd } });
+  } else if (systemControl?.map) {
+    const verified = await loadSystemMap(systemControl.map, source);
+    initialMap = withPreparedFiles(verified,
+      await Promise.all((source.prepared ?? []).filter(path => !access?.isProtected(path))
+        .map(async path => ({ path, content: await workspace.readBlob(path) }))));
+  }
   const initialEntries = new Map(initialMap?.entries.map(entry => [entry.path, entry]));
   let systemMap = initialMap;
   function visibleMapEntries() {

@@ -74,10 +74,10 @@ async function* batchBlobs(repo: string, ids: Iterable<string>, sampleBytes = In
   } finally { await chunks.return?.(); }
 }
 
-export async function trackedFileBlobs(repo: string, commit: string): Promise<TreeFile[]> {
-  if (!OBJECT_ID.test(commit) || (await git(repo, ["cat-file", "-t", commit])).toString().trim() !== "commit")
-    throw new Error("Use an exact commit ID for a System Control inventory");
-  const tree = gitPathRows(await git(repo, ["ls-tree", "-rlz", "--full-tree", commit]));
+export async function trackedFileBlobs(repo: string, revision: string, kind: "commit" | "tree" = "commit"): Promise<TreeFile[]> {
+  if (!OBJECT_ID.test(revision) || (await git(repo, ["cat-file", "-t", revision])).toString().trim() !== kind)
+    throw new Error(`Use an exact ${kind} ID for a System Control inventory`);
+  const tree = gitPathRows(await git(repo, ["ls-tree", "-rlz", "--full-tree", revision]));
   const files: TreeFile[] = [];
   for (const row of tree) {
     const tab = row.indexOf("\t");
@@ -91,8 +91,9 @@ export async function trackedFileBlobs(repo: string, commit: string): Promise<Tr
   return files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 }
 
-export async function trackedFiles(repo: string, commit: string): Promise<TrackedFile[]> {
-  const files = await trackedFileBlobs(repo, commit);
+export async function trackedFiles(repo: string, commit: string, options?: { tree?: string; include?: (path: string) => boolean }): Promise<TrackedFile[]> {
+  const files = (await trackedFileBlobs(repo, options?.tree ?? commit, options?.tree === undefined ? "commit" : "tree"))
+    .filter(({ path }) => options?.include?.(path) ?? true);
   const classifications = new Map<string, boolean>();
   for await (const [blob, sample] of batchBlobs(repo, files.map(file => file.blob), 8000))
     classifications.set(blob, sample.includes(0));

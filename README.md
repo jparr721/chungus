@@ -62,12 +62,13 @@ findings under one optional prompt budget. The required assignment and check
 status stay in the prompt. Workers can retrieve omitted findings by keyword
 or artifact ID. See the [handoff decision and alternative](docs/plans/2026-11-29-fresh-role-handoff.md).
 
-When maps for the reviewed cohort are available, add
-`--map-builder provider/id` (or `none`) to the full benchmark command to compare
+Add `--map-builder openai/id` (or `none`) to the full benchmark command to compare
 standard and task-driven Chungus with and without System Control against
-standalone Pi. `--map-variant criticality` changes Jev's scoring input and
-`--map-maintainer openai/id` enables map updates as files change. Reports show
-the one-time build cost separately from trial inference.
+standalone Pi. Each mapped trial builds its map from the checkout Harbor
+prepared after the trial starts and before Jev ranks files. The trial's
+cost and time include the build, which the report also itemizes.
+`--map-variant criticality` changes Jev's scoring input and
+`--map-maintainer openai/id` enables map updates as files change.
 
 The mapped benchmark includes a task-driven arm where Jev ranks files and
 findings together under a 4,096-token optional handoff budget. Set

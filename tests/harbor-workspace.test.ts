@@ -241,9 +241,13 @@ test("a Harbor trial keeps the run's event log and counts how each decision was 
   await mkdir(ledger, { recursive: true });
   const taskMap = '{"candidateSha256":"fixture","findings":[]}\n';
   await writeFile(join(ledger, "task-map.json"), taskMap);
+  const mapDirectory = join(run, "attempts", "initial", "system-control");
+  await mkdir(mapDirectory, { recursive: true });
+  await writeFile(join(mapDirectory, "base-map.jsonl"), "trial-built map\n");
   await preserveRunEvidence(run, logs);
   assert.equal(await readFile(join(logs, "chungus-events.jsonl"), "utf8"), await readFile(join(run, "events.jsonl"), "utf8"));
   assert.equal(await readFile(join(logs, "chungus-task-map.json"), "utf8"), taskMap);
+  assert.equal(await readFile(join(logs, "chungus-repository-map.jsonl"), "utf8"), "trial-built map\n");
   assert.deepEqual(decisionOutcomes(events), { decisions: { model: 2, cache: 1, context_window: 1 },
     decisionsByPurpose: { handoff_relevance: { model: 1, cache: 1 }, file_relevance: { model: 1 },
       context_compaction: { context_window: 1 } } });

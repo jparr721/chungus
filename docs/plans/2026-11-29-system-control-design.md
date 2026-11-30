@@ -61,24 +61,22 @@ Each further line is one entry per tracked text file. Binary files are skipped.
 ## Where it sits in the pipeline
 
 ```
-Before any run, once per repository + commit
-  BUILD     builder model writes the map
-
-Every run (runRepository, src/pi/repository.ts)
-  open workspace → load map (commit must equal the task base; file hashes checked)
+Mapped Harbor trial (runRepository, src/pi/repository.ts)
+  open Harbor workspace → BUILD from the prepared starting tree
   LOCALIZE  Jev: task + one line per file → selected files
   pi-standard:     standard ──► MAINTAIN
   pi-gvs5h:        planner → brainstormer → [manager → worker:N ──► MAINTAIN]… → finalizer ──► MAINTAIN
   pi-task-driven:  (entry route) → planner → [pick task → LOCALIZE task → worker ──► MAINTAIN → (manager if blocked)]… → finalizer ──► MAINTAIN
 ```
 
-- **Build** (`/chungus map build --model <model>`):
-  - It runs from Pi as its own command, so keys come only from Pi's authentication.
-  - It works on a shallow fetch of the task's base commit (`git fetch --depth=1 origin <commit>`), whose tracked files are identical to the trial container's checkout.
-  - It runs before the benchmark. The benchmark's preparation phase only checks that a map exists for each task's base commit.
-  - Each trial container receives a copy of the map, the same way `ChungusPi` copies `dist/src`.
-  - The map's hash joins the implementation identity, so every trial uses the same map.
-  - The build cost is reported as a separate one-time cost.
+- **Build**:
+  - Harbor starts each mapped attempt with its own prepared checkout. The selected
+    builder reads its tracked source after the timed agent phase starts.
+  - The build uses a cache scoped to that attempt. Harbor archives the resulting
+    map and records its digest, starting tree, time, and cost. Total trial time
+    and cost include the build.
+  - The standalone `/chungus map build --model <model>` command is available for
+    development-set evaluation and ordinary repository sessions.
 - **Localize:**
   - It runs right after the workspace opens, before entry routing, the planner or the standard role.
   - Candidates are one line per file, split across requests to fit Jev's 64,000-token window. Candidate IDs are file indexes, because a path can be longer than the 120-character ID limit.
@@ -96,7 +94,7 @@ Every run (runRepository, src/pi/repository.ts)
 - Jev or the System Control model failing after Pi's retries: an infrastructure error, not a silent skip.
 
 **Configuration:** `research.systemControl`, with three settings:
-- the map file;
+- the map file for ordinary repository sessions, or the in-trial builder for Harbor;
 - whether localization is on;
 - the maintenance model.
 

@@ -72,12 +72,13 @@ function* inputBatches(files: readonly TrackedFile[]) {
   if (batch.length) yield batch;
 }
 
-type FloorOptions = Pick<BuildMapOptions, "repo" | "repository" | "commit" | "categories">;
+type FloorOptions = Pick<BuildMapOptions, "repo" | "repository" | "commit" | "categories" | "tree" | "include">;
 
-export async function buildFloor({ repo, repository, commit, categories }: FloorOptions, signal?: AbortSignal): Promise<SystemMap> {
+export async function buildFloor(options: FloorOptions, signal?: AbortSignal): Promise<SystemMap> {
+  const { repo, repository, commit, categories } = options;
   signal?.throwIfAborted();
   const name = requiredText(repository, "map repository");
-  const files = await trackedFiles(repo, commit);
+  const files = await trackedFiles(repo, commit, options);
   const eligible = (file: TrackedFile) => !file.binary && (!categories || categories.includes(file.category));
   const supported = (file: TrackedFile) => languages[extname(file.path).toLowerCase()];
   const descriptions = new Map<string, ReturnType<typeof describe>>();

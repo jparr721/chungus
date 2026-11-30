@@ -422,14 +422,13 @@ export interface HarborSystemControlOptions {
   readonly builder: string;
   readonly variant?: "plain" | "criticality";
   readonly maintain?: ModelSpec;
-  readonly mapsDirectory?: string;
   readonly handoffTokens?: number;
   readonly allConditions?: boolean;
 }
 
 function harborMapArgs(control: HarborSystemControlOptions | undefined): string[] {
   if (!control) return [];
-  const { builder, variant, maintain, mapsDirectory, handoffTokens, allConditions } = control;
+  const { builder, variant, maintain, handoffTokens, allConditions } = control;
   builderKey(builder);
   if ((variant !== undefined && variant !== "plain" && variant !== "criticality") ||
       (maintain !== undefined && (maintain.provider !== "openai" || !/^[A-Za-z0-9_.-]+$/.test(maintain.id))))
@@ -437,14 +436,16 @@ function harborMapArgs(control: HarborSystemControlOptions | undefined): string[
   if (handoffTokens !== undefined && (!Number.isSafeInteger(handoffTokens) || handoffTokens < 0))
     throw new Error("Use a nonnegative integer for --handoff-tokens");
   return ["--map-builder", builder, ...(variant === undefined ? [] : ["--map-variant", variant]),
-    ...(mapsDirectory === undefined ? [] : ["--maps-dir", resolve(mapsDirectory)]),
     ...(handoffTokens === undefined ? [] : ["--handoff-tokens", String(handoffTokens)]),
     ...(allConditions ? ["--all-conditions"] : []),
     ...(maintain === undefined ? [] : ["--map-maintainer", `${maintain.provider}/${maintain.id}`,
       ...(maintain.thinkingLevel === undefined ? [] : ["--map-maintainer-thinking", maintain.thinkingLevel])])];
 }
 
-export interface HarborBenchmarkPlan { readonly tasks: number; readonly conditions: number; readonly attempts: number; readonly trials: number }
+export interface HarborBenchmarkPlan {
+  readonly tasks: number; readonly conditions: number; readonly attempts: number; readonly trials: number;
+  readonly mapBuilds?: number;
+}
 export interface HarborBenchmarkResume {
   readonly version: string; readonly parallel: number; readonly remaining: number; readonly controlsPending?: true;
 }
@@ -460,7 +461,10 @@ function benchmarkPlan(reply: string): HarborBenchmarkPlan {
       plan.trials !== (plan.tasks as number) * (plan.conditions as number) * (plan.attempts as number))
     throw new Error("Benchmark preparation did not report a valid plan. No paid attempts started.");
   const [tasks, conditions, attempts, trials] = counts as number[];
-  return { tasks: tasks!, conditions: conditions!, attempts: attempts!, trials: trials! };
+  const mapBuilds = plan.mapBuilds;
+  if (mapBuilds !== undefined && (typeof mapBuilds !== "number" || !Number.isSafeInteger(mapBuilds) || mapBuilds < 1 || mapBuilds > trials!))
+    throw new Error("Benchmark preparation did not report a valid map build count");
+  return { tasks: tasks!, conditions: conditions!, attempts: attempts!, trials: trials!, ...(mapBuilds === undefined ? {} : { mapBuilds }) };
 }
 
 type BenchmarkStart =
@@ -510,6 +514,8 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
     const plan = benchmarkPlan(await run("prepare", [...output, "--release", options.release, "--version", options.version,
       "--attempts", String(options.attempts), "--parallel", String(options.parallel), ...harborMapArgs(options.systemControl)], env, signal));
     signal.throwIfAborted();
+    if (options.systemControl && plan.mapBuilds === undefined)
+      throw new Error("Mapped benchmark preparation did not report its in-trial map build count.");
     if (!await options.confirm(plan)) return "declined";
     signal.throwIfAborted();
     onStage("Running the official controls for every task (no model calls)");

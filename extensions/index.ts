@@ -158,13 +158,13 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
     const usage = `Use /chungus benchmark swe-rebench full [--attempts N] [--parallel N] [--version LABEL] [--map-builder provider/model|none [--handoff-tokens N] [--all-conditions]] (defaults: ${HARBOR_BENCHMARK.attempts} attempts, ${HARBOR_BENCHMARK.parallel} at a time)`;
     await launching(ctx, "Harbor benchmark failed to start", async () => {
       let values: { attempts?: string; parallel?: string; version?: string; "map-builder"?: string; "map-variant"?: string;
-        "map-maintainer"?: string; "map-maintainer-thinking"?: string; "maps-dir"?: string;
+        "map-maintainer"?: string; "map-maintainer-thinking"?: string;
         "handoff-tokens"?: string; "all-conditions"?: boolean };
       try {
         ({ values } = parseArgs({ args: wordsOf(args),
           options: { attempts: { type: "string" }, parallel: { type: "string" }, version: { type: "string" },
             "map-builder": { type: "string" }, "map-variant": { type: "string" }, "map-maintainer": { type: "string" },
-            "map-maintainer-thinking": { type: "string" }, "maps-dir": { type: "string" },
+            "map-maintainer-thinking": { type: "string" },
             "handoff-tokens": { type: "string" }, "all-conditions": { type: "boolean" } }, strict: true }));
       } catch { ctx.ui.notify(usage, "warning"); return; }
       const attempts = values.attempts === undefined ? HARBOR_BENCHMARK.attempts : Number(values.attempts);
@@ -174,9 +174,9 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
         ctx.ui.notify(usage, "warning"); return;
       }
       const builder = values["map-builder"], variant = values["map-variant"], maintainer = values["map-maintainer"];
-      const effort = values["map-maintainer-thinking"], mapsDir = values["maps-dir"];
+      const effort = values["map-maintainer-thinking"];
       const handoff = values["handoff-tokens"], allConditions = values["all-conditions"];
-      if (!builder && [variant, maintainer, effort, mapsDir, handoff, allConditions].some(value => value !== undefined))
+      if (!builder && [variant, maintainer, effort, handoff, allConditions].some(value => value !== undefined))
         throw new Error("Map options require --map-builder");
       const handoffTokens = handoff === undefined ? undefined : Number(handoff);
       if (handoff !== undefined && (!/^\d+$/.test(handoff) || !Number.isSafeInteger(handoffTokens)))
@@ -193,8 +193,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
         if (maintain && maintain[0] !== "openai") throw new Error("Harbor map maintenance uses an OpenAI model");
         systemControl = { builder, ...(variant === undefined ? {} : { variant }),
           ...(maintain === undefined ? {} : { maintain: { provider: maintain[0], id: maintain[1], ...(thinkingLevel ? { thinkingLevel } : {}) } }),
-          ...(handoffTokens === undefined ? {} : { handoffTokens }), ...(allConditions ? { allConditions } : {}),
-          ...(mapsDir === undefined ? {} : { mapsDirectory: resolve(ctx.cwd, mapsDir) }) };
+          ...(handoffTokens === undefined ? {} : { handoffTokens }), ...(allConditions ? { allConditions } : {}) };
       }
       // Both keys come from Pi's own logins (/login and /login typesafe); they reach only the paid phase.
       const apiKey = await ctx.modelRegistry.getApiKeyForProvider(HARBOR_DIAGNOSTIC.provider);
@@ -209,7 +208,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
         ...(systemControl ? { systemControl } : {}),
         confirm: async plan => !shutdown && await ctx.ui.confirm("Run the full SWE-rebench benchmark?",
           `Model: openai/gpt-6-luna · medium · decision model typesafe/jev-latest\nVersion: ${version}\n` +
-          (systemControl ? `Map builder: ${systemControl.builder} · ${systemControl.variant ?? "plain"} variant\n` : "") +
+          (systemControl ? `In-trial map builder: ${systemControl.builder} · ${systemControl.variant ?? "plain"} variant. Up to ${plan.mapBuilds} repository maps.\n` : "") +
           `${plan.tasks} reviewed tasks × ${plan.conditions} configurations × ` +
           `${plan.attempts} attempts = ${plan.trials} trials, ${parallel} at a time.\n` +
           "The official no-model controls run first; tasks that fail them are left out, so the paid count can only be lower. " +

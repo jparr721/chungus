@@ -10,7 +10,7 @@ import { parseConfig } from "../src/config.ts";
 import { startRepository } from "../src/pi/repository.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import { git } from "../src/pi/workspace.ts";
-import { serializeMap } from "../src/system-control/map.ts";
+import { parseMap, serializeMap } from "../src/system-control/map.ts";
 import type { MapEntry, MapHeader } from "../src/system-control/map.ts";
 import { trackedFiles } from "../src/system-control/tree.ts";
 
@@ -43,6 +43,48 @@ async function fixture(t: TestContext) {
   const pi = createPiSession(registry, registry.find(provider, "model")!, "off");
   return { repo, output, map, header, entries, faux, pi, provider };
 }
+
+test("a mapped Harbor trial builds from its prepared tree before it localizes or solves", async t => {
+  const { repo, output, header, faux, pi, provider } = await fixture(t);
+  await writeFile(join(repo, "a.ts"), "export const a = 42; // prepared by Harbor\n");
+  const config = parseConfig({ output, repo: { allowedPaths: ["*"], protectedPaths: ["b.ts"] }, research: {
+    systemControl: { build: { repository: "o/r", builder: { provider, id: "model" } }, localize: true },
+    decision: { mode: "chat-json", model: { provider, id: "model" } },
+  } });
+  faux.setResponses([
+    context => {
+      const request = JSON.stringify(context.messages);
+      assert.match(request, /export const a = 42; \/\/ prepared by Harbor/);
+      assert.doesNotMatch(request, /\bb\.ts\b|export const a = 1;/);
+      return fauxAssistantMessage(JSON.stringify([{ path: "a.ts", purpose: "Prepared behavior", behavior: [], symbols: ["a"],
+        assumptions: [], dependsOn: [], criticality: { level: "low", why: "fixture" } }]));
+    },
+    context => {
+      assert.match(JSON.stringify(context.messages), /Prepared behavior/);
+      return fauxAssistantMessage('[{"id":"f0","score":0.9}]');
+    },
+    context => {
+      assert.match(JSON.stringify(context.messages), /Prepared behavior/);
+      return fauxAssistantMessage("Done.");
+    },
+  ]);
+  assert.equal(faux.state.callCount, 0);
+  const result = await (await startRepository("pi-standard", config, {
+    repo, task: "check the prepared value", pi, harbor: true, expectedBaseCommit: header.commit,
+  })).result;
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  const text = await readFile(join(result.directory, "attempts", "initial", "system-control", "base-map.jsonl"), "utf8");
+  const map = parseMap(text);
+  assert.equal(map.header.commit, header.commit);
+  assert.equal(map.header.usage?.calls, 1);
+  assert.deepEqual(map.entries.map(({ path }) => path), ["a.ts"]);
+  const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  const build = events.find(event => event.type === "system_control_trial_map").mapBuild;
+  assert.equal(build.tree, events.find(event => event.type === "harbor_checkout_prepared").startTree);
+  assert.equal(build.builder, `${provider}/model`);
+  assert.ok(build.elapsedMs >= 0);
+  assert.equal(faux.state.callCount, 3);
+});
 
 test("the repository validates the whole base map before any inference", async t => {
   const { repo, output, map, header, entries, faux, pi } = await fixture(t);

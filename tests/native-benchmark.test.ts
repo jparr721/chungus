@@ -9,10 +9,7 @@ import { benchmarkAssets, HARBOR_DIAGNOSTIC, LCB_SMOKE, preparationEnvironment, 
 import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborDiagnosticHandle } from "../extensions/native-benchmark.ts";
 import { prepare } from "../research/round2/benchmark/prepare.ts";
 import { sha256 } from "../src/storage/runs.ts";
-import { validateMapSource } from "../research/round2/benchmark/harbor-conditions.mjs";
 import { benchmarkConfig } from "../src/harbor-diagnostic.ts";
-import { parseMap, serializeMap } from "../src/system-control/map.ts";
-import type { MapHeader } from "../src/system-control/map.ts";
 
 const dataset = "livecodebench/code_generation_lite:v6-smoke-sliced";
 const revision = "0fe84c3912ea0c4d4a78037083943e8f0c4dd505:test6.jsonl:bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5";
@@ -451,15 +448,15 @@ test("the map benchmark binds builder, selection, and maintenance during its no-
   const outcome = await runHarborBenchmarkPhases({ directory: "/fixture/run", release: "/fixture/release",
     version: "mapped", attempts: 1, parallel: 2, openaiKey: "openai-key", decisionKey: "jev-key",
     environment: {}, signal: new AbortController().signal, onStage() {},
-    systemControl: { builder: "openai/gpt-6.2-sol", variant: "criticality", mapsDirectory: "/fixture/maps",
+    systemControl: { builder: "openai/gpt-6.2-sol", variant: "criticality",
       handoffTokens: 2048, allConditions: true, maintain: { provider: "openai", id: "gpt-6-luna", thinkingLevel: "low" } },
-    confirm: async plan => { assert.equal(plan.conditions, 22); return false; },
-    run: async (phase, args, env) => { phases.push({ phase, args, env }); return '{"tasks":24,"conditions":22,"attempts":1,"trials":528}'; } });
+    confirm: async plan => { assert.equal(plan.conditions, 22); assert.equal(plan.mapBuilds, 72); return false; },
+    run: async (phase, args, env) => { phases.push({ phase, args, env }); return '{"tasks":24,"conditions":22,"attempts":1,"trials":528,"mapBuilds":72}'; } });
   assert.equal(outcome, "declined");
   assert.deepEqual(phases.map(({ phase }) => phase), ["prepare"]);
   const { args, env } = phases[0]!;
   for (const [name, value] of Object.entries({ "map-builder": "openai/gpt-6.2-sol", "map-variant": "criticality",
-    "maps-dir": "/fixture/maps", "map-maintainer": "openai/gpt-6-luna", "map-maintainer-thinking": "low", "handoff-tokens": "2048" }))
+    "map-maintainer": "openai/gpt-6-luna", "map-maintainer-thinking": "low", "handoff-tokens": "2048" }))
     assert.equal(args[args.indexOf("--" + name) + 1], value);
   assert.ok(args.includes("--all-conditions"));
   assert.equal(env.OPENAI_API_KEY, undefined);
@@ -467,42 +464,17 @@ test("the map benchmark binds builder, selection, and maintenance during its no-
 });
 
 
-test("map preflight validates the builder and base, then the runtime binds the frozen path", async t => {
-  const directory = await mkdtemp(join(tmpdir(), "chungus-harbor-map-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const map = join(directory, "map.jsonl");
-  const header: MapHeader = { kind: "chungus-system-map", version: 1, repository: "fixture/repo",
-    commit: "a".repeat(40), builder: "none", promptSha256: "f".repeat(64), files: 1, usage: null };
-  const text = serializeMap(header, [{ path: "fixture.ts", blob: "b".repeat(40), status: "excluded" }]);
-  await writeFile(map, text);
-  const source = { source: map, file: "maps/map.jsonl", task: "fixture__repo-7", repository: header.repository,
-    commit: header.commit };
-  const validated = await validateMapSource(source, "none", parseMap);
-  assert.deepEqual(validated, { file: source.file, sha256: sha256(text), buildCostUsd: 0 });
-  await assert.rejects(validateMapSource(source, "openai/other", parseMap), /Invalid System Control map for fixture__repo-7/);
-  await assert.rejects(validateMapSource({ ...source, commit: "c".repeat(40) }, "none", parseMap), /base commit/);
-  await writeFile(map, text + text);
-  await assert.rejects(validateMapSource(source, "none", parseMap), /Invalid System Control map for fixture__repo-7/);
-
-  const id = "00000000-0000-4000-8000-000000000001";
-  const usage = { calls: 1, tokens: { inputTokens: null, outputTokens: null, cacheReadTokens: null,
-    cacheWriteTokens: null, reasoningTokens: null, totalTokens: null },
-    billedSubtotalUsd: 0.125, estimatedSubtotalUsd: 0, unknownCostCalls: 1 };
-  const paid = serializeMap({ ...header, builder: "openai/builder", usage, batchReceipts: [{ id, usage }] },
-    [{ path: "fixture.ts", blob: "b".repeat(40), status: "excluded" }]);
-  await writeFile(map, paid);
-  assert.deepEqual(await validateMapSource(source, "openai/builder", parseMap), {
-    file: source.file, sha256: sha256(paid), buildCostUsd: null,
-    buildReceipts: [{ id, knownUsd: 0.125, unknownCostCalls: 1 }],
-  });
-
+test("the Harbor agent configuration requires an in-trial map builder for mapped arms", () => {
+  const directory = "/fixture/run";
+  const build = { repository: "fixture/repo", builder: "openai/gpt-6-luna" };
   const mapped = { research: { systemControl: { localize: true, variant: "plain", handoffTokens: 768 },
     decision: { mode: "native-classifier", model: { provider: "typesafe", id: "jev-latest" } } } };
-  const policy = benchmarkConfig(mapped, directory, undefined, map).research?.systemControl;
-  assert.equal(policy?.map, map);
+  const policy = benchmarkConfig(mapped, directory, undefined, build).research?.systemControl;
+  assert.deepEqual(policy?.build, { repository: build.repository, builder: { provider: "openai", id: "gpt-6-luna" } });
   assert.equal(policy?.handoffTokens, 768);
-  assert.throws(() => benchmarkConfig(mapped, directory), /frozen --map/);
-  assert.throws(() => benchmarkConfig({}, directory, undefined, map), /frozen --map/);
+  assert.throws(() => benchmarkConfig(mapped, directory), /in-trial builder/);
+  assert.throws(() => benchmarkConfig({}, directory, undefined, build), /in-trial builder/);
+  assert.throws(() => benchmarkConfig(mapped, directory, undefined, { ...build, builder: "other/model" }), /OpenAI provider/);
   assert.throws(() => benchmarkConfig({ research: {
     scheduler: { earlyStop: true }, decision: mapped.research.decision,
   } }, directory), /requires reviewed public checks/);
