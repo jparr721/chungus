@@ -13,6 +13,7 @@ import html
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -40,6 +41,7 @@ DECISION_KEY_ENV = "TYPESAFE_API_KEY"
 CONDITION_SETTINGS = {"decisionModel": DECISION_MODEL, "decisionMode": "native-classifier",
                       "effortLevelsFor": {"provider": "openai", "id": "gpt-6-luna"}}
 CHUNGUS_AGENT = "chungus-pi-diagnostic"
+DOCKER_POOL_EXHAUSTED = "all predefined address pools have been fully subnetted"
 
 
 def implementation_identity(root):
@@ -94,7 +96,8 @@ def prepare(release, output, version, attempts, calls=None, *, parallel, system_
             entry["systemControl"] = condition["systemControl"]
         conditions.append(entry)
     plan = {"schemaVersion": 1, "dataset": scope["dataset"], "revision": scope["revision"], "releasePath": str(release),
-            "version": version, "implementationSha256": implementation, "piVersion": PI_VERSION, "model": MODEL,
+            "version": version, "runNamespace": uuid4().hex[:12], "implementationSha256": implementation,
+            "piVersion": PI_VERSION, "model": MODEL,
             "thinking": "medium", "decisionModel": DECISION_MODEL, "attempts": attempts, "parallel": parallel, "budgetCalls": calls,
             "timeoutSec": None, "tasks": tasks, "conditions": conditions, "studies": generated["studies"]}
     (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
@@ -127,6 +130,11 @@ def validate_frozen_inputs(output, plan):
             raise ValueError(f"Frozen task package changed: {task['id']}")
 
 
+def trial_name(plan, task, label):
+    # Harbor derives its Compose project from trial_name.
+    return f"{task['id']}__{label}__{plan['runNamespace']}"
+
+
 def trial_config(output, plan, task, condition, attempt):
     options = {"version": PI_VERSION, "reasoning_effort": "medium",
                **({} if plan["budgetCalls"] is None else {"max_turns": plan["budgetCalls"]})}
@@ -145,13 +153,15 @@ def trial_config(output, plan, task, condition, attempt):
         agent = AgentConfig(import_path="harbor_agent:ChungusPi", model_name=MODEL, kwargs=kwargs,
                             extra_allowed_hosts=hosts, **timeouts)
     # Harbor names the Docker Compose project after the trial, so the name must be unique across the whole run.
-    return TrialConfig(task=TaskConfig(path=output / task["package"]), trial_name=f"{task['id']}__{condition['id']}-{attempt}",
+    return TrialConfig(task=TaskConfig(path=output / task["package"]),
+                       trial_name=trial_name(plan, task, f"{condition['id']}-{attempt}"),
                        trials_dir=output / "trials" / task["id"], agent=agent,
                        environment=EnvironmentConfig(type="docker", delete=True, force_build=False), **NO_DEADLINES)
 
 
-def control_config(output, task, name):
-    return TrialConfig(task=TaskConfig(path=output / task["package"]), trial_name=f"{task['id']}__{name}",
+def control_config(output, plan, task, name):
+    return TrialConfig(task=TaskConfig(path=output / task["package"]),
+                       trial_name=trial_name(plan, task, name),
                        trials_dir=output / "trials" / task["id"] / "controls", agent=AgentConfig(name=name),
                        environment=EnvironmentConfig(type="docker", delete=True, force_build=False), **NO_DEADLINES)
 
@@ -170,13 +180,21 @@ def saved_result(config):
     return result
 
 
+def network_allocation_failed(result):
+    if result is None or result.get("agent_execution") is not None or not result.get("environment_setup"):
+        return False
+    error = result.get("exception_info")
+    return isinstance(error, dict) and DOCKER_POOL_EXHAUSTED in (error.get("exception_message") or "")
+
+
 def settled(config):
-    return saved_result(config) is not None
+    result = saved_result(config)
+    return result is not None and not network_allocation_failed(result)
 
 
-def archive_interrupted(config):
+def archive_pending_attempt(config):
     directory = config.trials_dir / config.trial_name
-    if directory.exists() and not settled(config):
+    if directory.exists():
         # Keep partial logs and usage outside the path the new trial will occupy.
         directory.rename(directory.with_name(f"{directory.name}.interrupted-{uuid4().hex}"))
 
@@ -224,21 +242,77 @@ def trial_row(task, condition, attempt, result):
             "decisions": decision_receipt.get("decisions"), "decisionsByPurpose": decision_receipt.get("decisionsByPurpose")}
 
 
+def require_trial_networks(count):
+    # The reviewed tasks use shared verifiers and one Compose bridge per trial.
+    # Hold the probes simultaneously to verify capacity at the requested parallelism.
+    networks = []
+    prefix = f"chungus-network-check-{uuid4().hex}"
+    try:
+        for i in range(count):
+            name = f"{prefix}-{i}"
+            subprocess.run(["docker", "network", "create", "--driver", "bridge", "--internal", name],
+                           check=True, capture_output=True, text=True, timeout=15)
+            networks.append(name)
+    except (OSError, subprocess.SubprocessError) as error:
+        detail = f" ({DOCKER_POOL_EXHAUSTED})" if DOCKER_POOL_EXHAUSTED in str(getattr(error, "stderr", "")) else ""
+        raise RuntimeError(f"Docker allocated only {len(networks)} of {count} trial networks{detail}. "
+                           "Free Docker network capacity or resume with lower parallelism.") from None
+    finally:
+        if networks:
+            try:
+                subprocess.run(["docker", "network", "rm", *networks], check=True, capture_output=True, text=True, timeout=15)
+            except (OSError, subprocess.SubprocessError):
+                raise RuntimeError(f"Docker could not remove temporary networks with prefix {prefix}") from None
+
+
+def cleanup_trial_projects(plan):
+    # Only act on exact Compose project labels from this frozen run. The
+    # reviewed tasks use the agent environment for verification as well.
+    if not re.fullmatch(r"[0-9a-f]{12}", plan["runNamespace"]):
+        raise ValueError("Invalid benchmark Docker namespace")
+    labels = ["nop", "oracle"] + [f"{condition['id']}-{attempt}" for condition in plan["conditions"]
+                                   for attempt in range(1, plan["attempts"] + 1)]
+    projects = {f"{trial_name(plan, task, label).lower()}__env" for task in plan["tasks"] for label in labels}
+    project_label = "com.docker.compose.project"
+    output_format = '{{.ID}} {{.Label "com.docker.compose.project"}}'
+    try:
+        for listing, remove in ((["ps", "-a"], ["rm", "-f"]), (["network", "ls"], ["network", "rm"])):
+            result = subprocess.run(["docker", *listing, "--no-trunc", "--filter", f"label={project_label}",
+                                     "--format", output_format], check=True, capture_output=True, text=True, timeout=15)
+            ids = [rid for row in result.stdout.splitlines() for rid, _, project in [row.partition(" ")] if project in projects]
+            if ids:
+                subprocess.run(["docker", *remove, *ids], check=True, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("Docker could not complete cleanup for this benchmark. Resume after Docker recovers.") from None
+
+
 async def run_trials(configs, parallel, on_done):
     gate = asyncio.Semaphore(parallel)
     failures = []
+    network_blocked = False
 
     async def one(config, item):
+        nonlocal network_blocked
         async with gate:
+            if network_blocked:
+                return
             try:
                 trial = await Trial.create(config)
                 await trial.run()
-            except Exception as error:  # One trial that cannot start must not abort the others in flight.
-                failures.append(f"{config.trials_dir.name}/{config.trial_name}: {type(error).__name__}: {error}")
-                print(f"trial {config.trials_dir.name}/{config.trial_name} could not run: {type(error).__name__}: {error}", flush=True)
+            except Exception as error:
+                failures.append(config.trial_name)
+                print(f"trial {config.trial_name} could not run: {type(error).__name__}. See private trial logs.", flush=True)
+                return
+            if network_allocation_failed(saved_result(config)):
+                network_blocked = True
+                print(f"trial {config.trial_name} could not run: Docker subnet pool exhausted. "
+                      "Pausing new trials while active trials finish.", flush=True)
                 return
             on_done(config, item)
     await asyncio.gather(*(one(config, item) for config, item in configs))
+    if network_blocked:
+        raise RuntimeError("Docker subnet pool exhausted. Settled trials are kept. "
+                           "Free Docker network capacity and resume.")
     if failures:
         raise RuntimeError(f"{len(failures)} trial(s) could not run; see the lines above. Settled trials are kept.")
 
@@ -246,19 +320,36 @@ async def run_trials(configs, parallel, on_done):
 async def run_controls(output, parallel):
     require_docker()
     plan = load_plan(output)
-    pending = [(control_config(output, task, name), (task, name)) for task in plan["tasks"] for name in ("nop", "oracle")
-               if not settled(control_config(output, task, name))]
+    validate_frozen_inputs(output, plan)
+    grades = {}
+    pending = []
+    for task in plan["tasks"]:
+        for name in ("nop", "oracle"):
+            config = control_config(output, plan, task, name)
+            grade = reward(receipt(config, task, name))
+            grades[task["id"], name] = grade
+            if grade is None:
+                pending.append((config, (task, name)))
 
     def done(config, item):
         task, name = item
-        print(f"control {task['id']} {name}: reward {reward(receipt(config, task, name))}", flush=True)
+        grade = reward(receipt(config, task, name))
+        grades[task["id"], name] = grade
+        outcome = "no valid grade" if grade is None else f"reward {grade}"
+        print(f"control {task['id']} {name}: {outcome}", flush=True)
+    cleanup_trial_projects(plan)
+    require_trial_networks(min(parallel, len(pending)))
     for config, _ in pending:
-        archive_interrupted(config)
+        archive_pending_attempt(config)
     await run_trials(pending, parallel, done)
+    ungraded = [f"{task} {name}" for (task, name), grade in grades.items() if grade is None]
+    if ungraded:
+        raise RuntimeError(f"{len(ungraded)} control(s) have no valid grade. First: {ungraded[0]}. "
+                           "Inspect the trial logs before resuming. Paid trials did not start.")
     controls = {}
     for task in plan["tasks"]:
-        grades = {name: reward(receipt(control_config(output, task, name), task, name)) for name in ("nop", "oracle")}
-        controls[task["id"]] = {**grades, "eligible": grades == {"nop": 0, "oracle": 1}}
+        scores = {name: grades[task["id"], name] for name in ("nop", "oracle")}
+        controls[task["id"]] = {**scores, "eligible": scores == {"nop": 0, "oracle": 1}}
     controls_path = output / "controls.json"
     temporary = controls_path.with_suffix(".tmp")
     temporary.write_text(json.dumps(controls, indent=2) + "\n")
@@ -373,11 +464,18 @@ def write_report(output, plan, rows, controls):
     return summary
 
 
-def read_controls(output):
+def read_controls(output, plan):
     try:
-        return json.loads((output / "controls.json").read_text())
+        controls = json.loads((output / "controls.json").read_text())
     except FileNotFoundError:
         raise ValueError("This benchmark has no completed controls and cannot resume live trials") from None
+    if not isinstance(controls, dict) or controls.keys() != {task["id"] for task in plan["tasks"]}:
+        raise ValueError("Saved controls do not match the frozen task set")
+    for task, entry in controls.items():
+        if (not isinstance(entry, dict) or entry.get("nop") not in (0, 1) or entry.get("oracle") not in (0, 1)
+                or entry.get("eligible") is not (entry["nop"] == 0 and entry["oracle"] == 1)):
+            raise ValueError(f"Saved controls do not give a valid grade and eligibility for {task}")
+    return controls
 
 
 def resume_plan(output):
@@ -385,7 +483,7 @@ def resume_plan(output):
     validate_frozen_inputs(output, plan)
     result = {"version": plan["version"], "parallel": plan["parallel"]}
     if (output / "controls.json").is_file():
-        eligible = {task for task, entry in read_controls(output).items() if entry["eligible"]}
+        eligible = {task for task, entry in read_controls(output, plan).items() if entry["eligible"]}
     else:
         # Until the controls finish, every reviewed task could still qualify.
         eligible = {task["id"] for task in plan["tasks"]}
@@ -396,7 +494,7 @@ def resume_plan(output):
 async def run_live(output, parallel):
     require_docker()
     plan = load_plan(output)
-    controls = read_controls(output)
+    controls = read_controls(output, plan)
     validate_frozen_inputs(output, plan)
     eligible = [task for task, entry in controls.items() if entry["eligible"]]
     if not eligible:
@@ -418,10 +516,14 @@ async def run_live(output, parallel):
         print(f"trial {done_count[0]}/{total} {task['id']} {condition['id']} attempt {attempt}: {outcome}", flush=True)
         write_report(output, plan, collect(output, plan), controls)
     pending = [(trial_config(output, plan, *item), item) for item in items]
+    cleanup_trial_projects(plan)
+    require_trial_networks(min(parallel, len(pending)))
     for config, _ in pending:
-        archive_interrupted(config)
-    await run_trials(pending, parallel, done)
-    summary = write_report(output, plan, collect(output, plan), controls)
+        archive_pending_attempt(config)
+    try:
+        await run_trials(pending, parallel, done)
+    finally:
+        summary = write_report(output, plan, collect(output, plan), controls)
     print(f"report: {output / 'report.html'}", flush=True)
     return summary
 
@@ -448,7 +550,7 @@ async def run_managed_phase(output, phase, parallel):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("prepare", "controls", "live", "resume", "report"))
+    parser.add_argument("phase", choices=("prepare", "controls", "live", "resume", "report", "cleanup"))
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--release", type=Path)
     parser.add_argument("--version")
@@ -501,7 +603,9 @@ def main():
                     print(json.dumps(resume_plan(output)), flush=True)
                 elif args.phase == "report":
                     plan = load_plan(output)
-                    write_report(output, plan, collect(output, plan), read_controls(output))
+                    write_report(output, plan, collect(output, plan), read_controls(output, plan))
+                elif args.phase == "cleanup":
+                    cleanup_trial_projects(load_plan(output))
                 else:
                     if args.parallel is None or args.parallel < 1:
                         parser.error(f"{args.phase} requires --parallel N")

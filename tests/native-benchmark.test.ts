@@ -443,6 +443,24 @@ test("resuming interrupted controls confirms the live upper bound and runs contr
   assert.deepEqual(phases, ["resume"]);
 });
 
+test("failed controls stop the paid phase and run cleanup without model credentials", async () => {
+  const phases: string[] = [];
+  await assert.rejects(runHarborBenchmarkPhases({
+    directory: "/fixture/run", release: "/fixture/release", version: "v", attempts: 1, parallel: 12,
+    environment: {}, openaiKey: "openai-key", decisionKey: "jev-key", signal: new AbortController().signal,
+    onStage() {}, confirm: async () => true,
+    run: async (phase, _args, env, signal) => {
+      phases.push(phase);
+      assert.equal(env.OPENAI_API_KEY, undefined);
+      assert.equal(env.TYPESAFE_API_KEY, undefined);
+      assert.equal(signal.aborted, false);
+      if (phase === "controls") throw new Error("Docker subnet pool exhausted");
+      return '{"tasks":24,"conditions":6,"attempts":1,"trials":144}';
+    },
+  }), /Docker subnet pool exhausted/);
+  assert.deepEqual(phases, ["prepare", "controls", "cleanup"]);
+});
+
 test("the map benchmark binds builder, selection, and maintenance during its no-model preparation", async () => {
   const phases: { phase: string; args: readonly string[]; env: NodeJS.ProcessEnv }[] = [];
   const outcome = await runHarborBenchmarkPhases({ directory: "/fixture/run", release: "/fixture/release",

@@ -449,7 +449,7 @@ export interface HarborBenchmarkPlan {
 export interface HarborBenchmarkResume {
   readonly version: string; readonly parallel: number; readonly remaining: number; readonly controlsPending?: true;
 }
-type BenchmarkPhaseRunner = (phase: DiagnosticPhase | "resume" | "report", args: readonly string[], env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<string>;
+type BenchmarkPhaseRunner = (phase: DiagnosticPhase | "resume" | "report" | "cleanup", args: readonly string[], env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<string>;
 
 /** The trial count the user confirms must be exactly what preparation froze. */
 function benchmarkPlan(reply: string): HarborBenchmarkPlan {
@@ -485,6 +485,21 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
   if (!options.openaiKey?.trim()) throw new Error("No OpenAI API key: log in to OpenAI in Pi (/login). No paid attempts started.");
   if (!options.decisionKey?.trim()) throw new Error("No TypeSafe API key: log in to TypeSafe in Pi (/login typesafe). No paid attempts started.");
 
+  async function runTrials(phase: "controls" | "live", args: readonly string[], phaseEnv: NodeJS.ProcessEnv) {
+    try {
+      await run(phase, args, phaseEnv, signal);
+    } catch (error) {
+      // The trial helper and its process group have exited. Harbor can leave
+      // Compose resources after an interrupted shutdown.
+      try {
+        await run("cleanup", output, env, new AbortController().signal);
+      } catch {
+        onStage("Docker cleanup could not finish. Resume after Docker recovers.");
+      }
+      throw error;
+    }
+  }
+
   let parallel = options.parallel;
   if (options.resume) {
     onStage("Checking the frozen benchmark and counting its remaining trials (no model calls)");
@@ -505,7 +520,7 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
     signal.throwIfAborted();
     if (plan.controlsPending) {
       onStage("Resuming the official controls (no model calls)");
-      await run("controls", [...output, "--parallel", String(parallel)], env, signal);
+      await runTrials("controls", [...output, "--parallel", String(parallel)], env);
     }
     onStage(plan.controlsPending ? "Controls finished. Starting the paid benchmark trials."
       : `Resuming ${plan.remaining} pending benchmark trials.`);
@@ -519,12 +534,12 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
     if (!await options.confirm(plan)) return "declined";
     signal.throwIfAborted();
     onStage("Running the official controls for every task (no model calls)");
-    await run("controls", [...output, "--parallel", String(parallel)], env, signal);
+    await runTrials("controls", [...output, "--parallel", String(parallel)], env);
     onStage("Controls finished. Starting the paid benchmark trials.");
   }
   signal.throwIfAborted();
-  await run("live", [...output, "--parallel", String(parallel), "--confirm-live"],
-    { ...env, OPENAI_API_KEY: options.openaiKey, TYPESAFE_API_KEY: options.decisionKey }, signal);
+  await runTrials("live", [...output, "--parallel", String(parallel), "--confirm-live"],
+    { ...env, OPENAI_API_KEY: options.openaiKey, TYPESAFE_API_KEY: options.decisionKey });
   return "finished";
 }
 

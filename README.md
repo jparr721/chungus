@@ -40,8 +40,14 @@ plus every comparison against standalone Pi. The summary records how many
 decisions used Jev, a cache, or a fallback for each decision purpose.
 
 The runner pauses the full benchmark if Docker fails two consecutive health
-checks. Use `/chungus benchmark swe-rebench resume [DIR] [--parallel N]` after
-Docker recovers or to continue a cancelled run. Omit `DIR` to use
+checks. Each phase also verifies that Docker can allocate a bridge network for
+each concurrent trial. If Docker runs out of subnets during a phase, the runner
+lets active trials finish and pauses the queue. Every control must return a valid
+grade before paid trials begin. A control without a grade is retried on resume.
+The launcher clears the run's Docker trial containers and networks after an
+interrupted phase and retries that cleanup when resuming.
+Use `/chungus benchmark swe-rebench resume [DIR] [--parallel N]` after Docker
+recovers or to continue a cancelled run. Omit `DIR` to use
 the latest prepared run. Resume checks the original implementation fingerprint
 and uses the run's original parallelism unless you override it. It skips saved
 trials and completes any unfinished controls before starting paid trials.

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -31,11 +32,128 @@ def plan_fixture(root):
     for t in tasks:
         (root / t["package"]).mkdir(parents=True)
         t["taskTreeSha256"] = tree_digest(root / t["package"])
-    return {"version": "fixture", "attempts": 2, "budgetCalls": None, "tasks": tasks, "conditions": conditions,
+    return {"version": "fixture", "runNamespace": "123456789abc", "attempts": 2, "budgetCalls": None,
+            "tasks": tasks, "conditions": conditions,
             "studies": [{"id": "versus-native-pi", "comparisons": [{"baseline": "native-pi", "condition": "entry"}]}]}
 
 
+def write_control_fixture(root, plan):
+    controls = {task["id"]: {"nop": 0, "oracle": 0, "eligible": False} for task in plan["tasks"]}
+    controls["task-0"] = {"nop": 0, "oracle": 1, "eligible": True}
+    (root / "controls.json").write_text(json.dumps(controls))
+
+
 class RunnerTest(unittest.TestCase):
+    def test_cleanup_removes_only_container_and_network_ids_from_the_run(self):
+        from harbor_benchmark import cleanup_trial_projects
+
+        own = "task-0__nop__123456789abc__env"
+        rows = {
+            ("ps", "-a"): f"own-container {own}\nforeign-container task-0__nop__abcdef123456__env\n",
+            ("network", "ls"): f"own-network {own}\nforeign-network unrelated__123456789abc__env\n",
+        }
+        removed = []
+
+        def run(args, **_kwargs):
+            key = tuple(args[1:3])
+            if key in rows:
+                return SimpleNamespace(stdout=rows[key])
+            removed.append(args[1:])
+            return SimpleNamespace(stdout="")
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch("harbor_benchmark.subprocess.run", side_effect=run):
+            root = Path(directory)
+            cleanup_trial_projects(plan_fixture(root))
+        self.assertEqual(removed, [["rm", "-f", "own-container"], ["network", "rm", "own-network"]])
+
+    def test_capacity_probe_removes_allocated_networks_when_the_pool_runs_out(self):
+        from harbor_benchmark import DOCKER_POOL_EXHAUSTED, require_trial_networks
+
+        commands = []
+
+        def run(args, **_kwargs):
+            commands.append(args)
+            if len(commands) == 3:
+                raise subprocess.CalledProcessError(1, args, stderr=DOCKER_POOL_EXHAUSTED)
+
+        with mock.patch("harbor_benchmark.subprocess.run", side_effect=run):
+            with self.assertRaisesRegex(RuntimeError, "only 2 of 3 trial networks"):
+                require_trial_networks(3)
+        self.assertEqual(commands[-1], ["docker", "network", "rm", commands[0][-1], commands[1][-1]])
+
+    def test_ungraded_controls_pause_the_run_and_resume_only_ungraded_controls(self):
+        from harbor_benchmark import run_controls
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = plan_fixture(root)
+            grades = {}
+            broken = ("task-0", "oracle")
+            leave_broken = True
+
+            def receipt(_config, task, name):
+                score = grades.get((task["id"], name))
+                if score is None:
+                    return None
+                return SimpleNamespace(reward_valid=True, exception_info=None,
+                                       verifier_result=SimpleNamespace(rewards={"reward": score}))
+
+            async def dispatch(configs, _parallel, done):
+                for config, item in configs:
+                    task, name = item
+                    key = (task["id"], name)
+                    if key == broken and leave_broken:
+                        continue
+                    # A genuine control mismatch still excludes this task.
+                    grades[key] = int(name == "oracle" and task["id"] != "task-1")
+                    done(config, item)
+
+            with mock.patch("harbor_benchmark.load_plan", return_value=plan), \
+                 mock.patch("harbor_benchmark.require_docker"), \
+                 mock.patch("harbor_benchmark.cleanup_trial_projects"), \
+                 mock.patch("harbor_benchmark.require_trial_networks") as probe, \
+                 mock.patch("harbor_benchmark.receipt", side_effect=receipt), \
+                 mock.patch("harbor_benchmark.run_trials", side_effect=dispatch) as trials:
+                with self.assertRaisesRegex(RuntimeError, "1 control.*valid grade"):
+                    asyncio.run(run_controls(root, 2))
+                self.assertFalse((root / "controls.json").exists())
+                leave_broken = False
+                controls = asyncio.run(run_controls(root, 2))
+                self.assertEqual([(task["id"], name) for _, (task, name) in trials.call_args.args[0]], [broken])
+                self.assertTrue(controls["task-0"]["eligible"])
+                self.assertFalse(controls["task-1"]["eligible"])
+                self.assertEqual(probe.call_args_list, [mock.call(2), mock.call(1)])
+
+    def test_network_exhaustion_pauses_queued_trials_and_leaves_the_failure_pending(self):
+        from harbor_benchmark import run_trials
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = plan_fixture(root)
+            items = list(work_items(root, plan, ["task-0"]))
+            configs = [(trial_config(root, plan, *item), item) for item in items]
+            result = {"environment_setup": {"started_at": "fixture"}, "agent_execution": None,
+                      "exception_info": {"exception_type": "RuntimeError", "exception_message":
+                                         "Docker compose command failed: all predefined address pools have been fully subnetted"}}
+
+            async def create(config):
+                async def run():
+                    path = config.trials_dir / config.trial_name
+                    path.mkdir(parents=True)
+                    (path / "result.json").write_text(json.dumps(result))
+                return SimpleNamespace(run=run)
+
+            with mock.patch("harbor_benchmark.Trial.create", side_effect=create) as trials:
+                with self.assertRaisesRegex(RuntimeError, "Docker.*subnet"):
+                    asyncio.run(run_trials(configs, 1, lambda _config, _item: None))
+                self.assertEqual(trials.call_count, 1)
+            self.assertEqual(list(work_items(root, plan, ["task-0"])), items)
+            first = configs[0][0]
+            path = first.trials_dir / first.trial_name / "result.json"
+            result["agent_execution"] = {"started_at": "fixture"}
+            path.write_text(json.dumps(result))
+            self.assertEqual(list(work_items(root, plan, ["task-0"])), items[1:])
+
     def test_trial_configs_match_the_condition(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -59,7 +177,7 @@ class RunnerTest(unittest.TestCase):
                 self.assertGreaterEqual(trial.agent.override_setup_timeout_sec, 7 * 24 * 3600)
             # The task spec's verifier (3000 s) and build/start (1800 s) deadlines are lifted too, for
             # trials and controls alike: on one CPU a slow verifier must not turn into an error.
-            for trial in (native, entry, control_config(root, plan["tasks"][0], "oracle")):
+            for trial in (native, entry, control_config(root, plan, plan["tasks"][0], "oracle")):
                 self.assertGreaterEqual(trial.verifier.override_timeout_sec, 7 * 24 * 3600)
                 self.assertGreaterEqual(trial.environment_build_timeout_multiplier * 1, 7 * 24 * 3600)
             self.assertNotEqual(native.trials_dir / native.trial_name, entry.trials_dir / entry.trial_name)
@@ -72,8 +190,14 @@ class RunnerTest(unittest.TestCase):
             plan = plan_fixture(root)
             names = [trial_config(root, plan, task, condition, attempt).trial_name
                      for task in plan["tasks"] for condition in plan["conditions"] for attempt in (1, 2)]
-            names += [control_config(root, task, name).trial_name for task in plan["tasks"] for name in ("nop", "oracle")]
+            names += [control_config(root, plan, task, name).trial_name for task in plan["tasks"] for name in ("nop", "oracle")]
             self.assertEqual(len(names), len(set(name.lower() for name in names)))
+            another = root / "another-run"
+            other_plan = {**plan, "runNamespace": "abcdef123456"}
+            self.assertNotEqual(trial_config(root, plan, plan["tasks"][0], plan["conditions"][0], 1).trial_name,
+                                trial_config(another, other_plan, plan["tasks"][0], plan["conditions"][0], 1).trial_name)
+            self.assertNotEqual(control_config(root, plan, plan["tasks"][0], "oracle").trial_name,
+                                control_config(another, other_plan, plan["tasks"][0], "oracle").trial_name)
 
     def test_work_interleaves_tasks_and_conditions_and_skips_settled_trials(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -96,7 +220,7 @@ class RunnerTest(unittest.TestCase):
             root = Path(directory)
             plan = {**plan_fixture(root), "parallel": 9, "implementationSha256": "frozen"}
             (root / "plan.json").write_text(json.dumps(plan))
-            (root / "controls.json").write_text(json.dumps({"task-0": {"eligible": True}}))
+            write_control_fixture(root, plan)
             items = list(work_items(root, plan, ["task-0"]))
             finished, partial, cancelled = [trial_config(root, plan, *item) for item in items[:3]]
             finished_dir = finished.trials_dir / finished.trial_name
@@ -118,7 +242,9 @@ class RunnerTest(unittest.TestCase):
 
             with mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"), \
                  mock.patch.dict(os.environ, {"OPENAI_API_KEY": "fixture", "TYPESAFE_API_KEY": "fixture"}), \
-                 mock.patch("harbor_benchmark.require_docker"), mock.patch("harbor_benchmark.collect"), \
+                 mock.patch("harbor_benchmark.require_docker"), mock.patch("harbor_benchmark.require_trial_networks"), \
+                 mock.patch("harbor_benchmark.cleanup_trial_projects"), \
+                 mock.patch("harbor_benchmark.collect"), \
                  mock.patch("harbor_benchmark.write_report"), mock.patch("harbor_benchmark.run_trials", side_effect=check_pending):
                 self.assertEqual(resume_plan(root), {"version": "fixture", "parallel": 9, "remaining": 5})
                 self.assertTrue(partial_dir.is_dir(), "preflight does not mutate trial artifacts")
@@ -134,7 +260,7 @@ class RunnerTest(unittest.TestCase):
             root = Path(directory)
             plan = {**plan_fixture(root), "parallel": 9, "implementationSha256": "frozen"}
             (root / "plan.json").write_text(json.dumps(plan))
-            (root / "controls.json").write_text(json.dumps({"task-0": {"eligible": True}}))
+            write_control_fixture(root, plan)
             config = root / plan["conditions"][1]["configFile"]
             with mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"), \
                  mock.patch("harbor_benchmark.require_docker"), mock.patch("harbor_benchmark.run_trials") as trials:
