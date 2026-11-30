@@ -39,6 +39,21 @@ task-driven mode, map snapshot, and decision model. The mapped benchmark uses
 a 4,096-token optional handoff budget by default. This comparison measures the
 whole handoff policy, including its budget and the inclusion of prior findings.
 
+### Task map
+
+Each attempt begins with an empty task map. Roles can report an observation
+alongside a checkout-relative path and a short, exact quotation. Chungus pins
+the quotation to a unique line range in the role's final checkout and records
+the file hash, candidate revision, and originating role. Evidence from an
+unchanged file stays eligible after edits elsewhere. A changed or deleted file
+retires its findings from automatic handoff. Earlier findings remain in the
+attempt's ledger and are retrievable by ID for review.
+
+Inspect the recorded history in `ledger/task-map.json`. Harbor copies it to
+`chungus-task-map.json` alongside the trial's agent logs. Jev ranks eligible
+source-linked observations together with the repository map and other retained
+work under the same optional prompt budget.
+
 ## Alternative to test if the joint ranking underperforms
 
 Score file entries and findings separately under the **same combined optional

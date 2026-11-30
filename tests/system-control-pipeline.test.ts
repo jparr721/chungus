@@ -274,3 +274,82 @@ test("fresh workers jointly rank current files and prior findings, then retrieve
   assert.ok(events.some(event => event.type === "context_retrieved" && event.method === "id" && event.ids.includes(omitted)));
   assert.equal(events.filter(event => event.type === "system_control_localized").length, 0);
 });
+
+test("task-map findings cite real lines, survive unrelated edits and retire when their source changes", async t => {
+  const { repo, output, map, faux, pi, provider } = await fixture(t);
+  const config = parseConfig({ output, repo: { allowedPaths: ["*"] }, research: {
+    systemControl: { map, localize: true, handoffTokens: 4096 },
+    decision: { mode: "chat-json", model: { provider, id: "model" } },
+  } });
+  type Response = import("@earendil-works/pi-ai").FauxResponseFactory;
+  const prompt = (context: Parameters<Response>[0]) => {
+    const content = context.messages.filter(message => message.role === "user").at(-1)?.content;
+    return typeof content === "string" ? content : content?.flatMap(part => part.type === "text" ? [part.text] : []).join("") ?? "";
+  };
+  const acceptAll = (context: Parameters<Response>[0]) => {
+    const request = JSON.parse(prompt(context));
+    return fauxAssistantMessage(JSON.stringify(request.candidates.map(({ id }: { id: string }) => ({ id, score: 0.9 }))));
+  };
+  const write = (text: string) => fauxAssistantMessage(fauxToolCall("repo_write", { path: "a.ts", text }, { id: "write" }),
+    { stopReason: "toolUse" });
+  const done = (findings: unknown[] = []) => fauxAssistantMessage(JSON.stringify({ status: "done", notes: "", summary: "Work completed", findings }));
+  let earlier = "";
+  faux.setResponses([
+    acceptAll,
+    context => {
+      assert.match(prompt(context), /short exact source excerpt/);
+      return fauxAssistantMessage(JSON.stringify({ plan: "edit twice and review", tasks: [
+        { id: "first", description: "Set the initial value", dependsOn: [] },
+        { id: "second", description: "Adjust the value", dependsOn: ["first"] },
+        { id: "review", description: "Review the result", dependsOn: ["second"] },
+      ], findings: [
+        { path: "b.ts", quote: "export const b = 2;", observation: "The adjacent value is independent." },
+        { path: "a.ts", quote: "this line does not exist", observation: "Invented evidence." },
+        { path: "../private.ts", quote: "private", observation: "Outside the checkout." },
+      ] }));
+    },
+    acceptAll,
+    write("export const a = 4;\nexport const basis = 3;\n"),
+    done([{ path: "a.ts", quote: "export const a = 4;\nexport const basis = 3;", observation: "The initial value is four." }]),
+    acceptAll,
+    context => {
+      const items = JSON.parse(prompt(context).split("Ranked handoff context (task data):\n")[1]!) as Array<{
+        id?: string; text?: string; source?: { path: string; startLine: number; endLine: number };
+      }>;
+      const finding = items.find(({ text }) => text === "The initial value is four.");
+      assert.deepEqual(finding?.source, { path: "a.ts", startLine: 1, endLine: 2 });
+      earlier = finding!.id!;
+      assert.match(prompt(context), /The adjacent value is independent/);
+      assert.doesNotMatch(prompt(context), /Invented evidence|Outside the checkout/);
+      return write("export const a = 7;\nexport const basis = 3;\n");
+    },
+    done([
+      { path: "a.ts", quote: "export const a = 7;", observation: "The new value is seven." },
+      { path: "a.ts", quote: "export const", observation: "An ambiguous source quote." },
+    ]),
+    context => {
+      assert.match(prompt(context), /a\.ts:1-1.*The new value is seven/);
+      assert.match(prompt(context), /b\.ts:1-1.*The adjacent value is independent/);
+      assert.doesNotMatch(prompt(context), /initial value is four|ambiguous source quote/);
+      return acceptAll(context);
+    },
+    context => {
+      assert.doesNotMatch(prompt(context), /The initial value is four/);
+      return fauxAssistantMessage(fauxToolCall("context_retrieve", { id: earlier }, { id: "history" }), { stopReason: "toolUse" });
+    },
+    context => {
+      assert.match(JSON.stringify(context.messages.filter(message => message.role === "toolResult")), /The initial value is four/);
+      return done();
+    },
+  ]);
+  const result = await (await startRepository("pi-task-driven", config, { repo, task: "Update the value", pi })).result;
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  const taskMap = JSON.parse(await readFile(join(result.directory, "attempts", "initial", "ledger", "task-map.json"), "utf8"));
+  assert.deepEqual(taskMap.findings.map(({ observation }: { observation: string }) => observation),
+    ["The adjacent value is independent.", "The initial value is four.", "The new value is seven."]);
+  assert.notEqual(taskMap.findings[1].source.sha256, taskMap.findings[2].source.sha256);
+  assert.equal(taskMap.candidateSha256, (result.summary as { candidateSha256: string }).candidateSha256);
+  const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  const lastHandoff = events.find(event => event.type === "system_control_handoff" && event.role === "worker:3");
+  assert.deepEqual(lastHandoff.staleFindings, [earlier]);
+});

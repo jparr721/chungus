@@ -40,10 +40,13 @@ export async function selectRoleHandoff(input: RoleHandoffInput, files: readonly
       item: { kind: "file" as const, entry } })),
     ...evidence.map((artifact, index) => {
       const { origin } = artifact;
+      const source = origin?.source;
+      const location = source ? `${source.path}:${source.startLine}-${source.endLine} — ` : "";
       const freshness = origin?.revision === input.revision ? "current revision" : "earlier revision";
       const label = origin ? [freshness, origin.role, origin.taskId].filter(Boolean).join(", ") : "unversioned";
-      return { id: `e${index}`, text: preview(`Finding (${label}) — ${artifact.semanticText ?? artifact.text}`),
-        item: { kind: "finding" as const, id: artifact.id, text: artifact.text,
+      return { id: `e${index}`, text: preview(`Finding (${label}) — ${location}${artifact.semanticText ?? artifact.text}`),
+        item: { kind: "finding" as const, id: artifact.id, text: source ? artifact.semanticText ?? artifact.text : artifact.text,
+          ...(source ? { source: { path: source.path, startLine: source.startLine, endLine: source.endLine } } : {}),
           ...(origin ? { revision: origin.revision, earlierRevision: origin.revision !== input.revision } : {}) } };
     }),
   ];

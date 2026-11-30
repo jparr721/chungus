@@ -67,10 +67,15 @@ export function decisionOutcomes(events: readonly unknown[]) {
   return { decisions, decisionsByPurpose };
 }
 
-/** The run store lives in the trial container, which Harbor deletes; keep its event log in the mounted logs. */
+/** Copy evidence out of the run store before Harbor deletes the trial container. */
 export async function preserveRunEvidence(runDirectory: string, logs: string): Promise<void> {
-  const source = join(runDirectory, "events.jsonl");
-  if (existsSync(source)) await copyFile(source, join(logs, "chungus-events.jsonl"));
+  for (const [from, to] of [
+    ["events.jsonl", "chungus-events.jsonl"],
+    ["attempts/initial/ledger/task-map.json", "chungus-task-map.json"],
+  ] as const) {
+    const source = join(runDirectory, from);
+    if (existsSync(source)) await copyFile(source, join(logs, to));
+  }
 }
 
 /** Plain Chungus orchestration for the paired comparison: the research scheduler settings, but no

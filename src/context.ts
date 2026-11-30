@@ -15,6 +15,13 @@ export interface ContextArtifactOrigin {
   readonly role: string;
   readonly revision: string;
   readonly taskId?: string;
+  readonly source?: {
+    readonly path: string;
+    readonly startLine: number;
+    readonly endLine: number;
+    readonly sha256: string;
+    readonly quote: string;
+  };
 }
 
 export interface ContextArtifact {
@@ -70,7 +77,9 @@ function relevance(query: string, candidates: readonly ContextArtifact[]): { art
   const wanted = terms(query);
   return candidates.map((artifact, index) => {
     const exact = query.includes(artifact.id);
-    return { artifact, exact, score: exact ? 1 : overlap(wanted, artifact.semanticText ?? artifact.text), index };
+    const text = artifact.semanticText ?? artifact.text;
+    const source = artifact.origin?.source;
+    return { artifact, exact, score: exact ? 1 : overlap(wanted, source ? `${source.path} ${text}` : text), index };
   }).sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score || b.index - a.index);
 }
 

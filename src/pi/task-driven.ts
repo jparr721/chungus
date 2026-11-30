@@ -2,7 +2,7 @@ import { defaultScheduler } from "../config.ts";
 import { ModelProtocolError, modelReplyRecord } from "../model-protocol.ts";
 import type { ResearchPolicy } from "../config.ts";
 import { contextArtifact, selectContext } from "../context.ts";
-import type { ContextArtifact, ContextProjection } from "../context.ts";
+import type { ContextArtifact, ContextArtifactOrigin, ContextProjection } from "../context.ts";
 import { prefers } from "../decision.ts";
 import type { DecisionRanker } from "../decision.ts";
 import type { RoleHandoffInput } from "../system-control/handoff.ts";
@@ -38,6 +38,7 @@ interface TaskDrivenPorts {
   rank?: DecisionRanker;
   localize?(role: string, query: string): Promise<string>;
   handoff?(input: RoleHandoffInput): Promise<string>;
+  sourceFindings?(value: unknown, origin: ContextArtifactOrigin): Promise<readonly ContextArtifact[]>;
   artifact?(artifact: ContextArtifact): Promise<void>;
   archive?(): readonly ContextArtifact[];
   projection?(role: string, projection: ContextProjection): void;
@@ -101,10 +102,14 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     const configured = research?.roleGuidance?.[key];
     return configured ? `\nAdditional role guidance: ${configured}` : "";
   }
-  const plannerPrompt = `${task}\nReturn {"plan":"strategy","tasks":[{"id":"stable-id","description":"one concrete task","dependsOn":[]}]}. Use one to twelve tasks with explicit dependency IDs. Read only.${guidance("planner")}`;
+  const findingInstructions = ports.sourceFindings
+    ? ' Include "findings" in the same JSON object: [{"path":"checkout-relative file","quote":"short exact source excerpt unique to that file","observation":"what the excerpt shows for this task"}]. Cite code present at the end of your work. Use [] when you have no source-backed findings. Use notes for plans and blockers.'
+    : "";
+  const plannerPrompt = `${task}\nReturn {"plan":"strategy","tasks":[{"id":"stable-id","description":"one concrete task","dependsOn":[]}]}. Use one to twelve tasks with explicit dependency IDs. Read only.${findingInstructions}${guidance("planner")}`;
   const opening = ports.handoff ? await ports.handoff({ role: "planner", required: plannerPrompt, query: task, revision: initial.digest, evidence: [] })
     : plannerPrompt;
-  let state = parseTaskPlan(await ports.call("planner", opening, false));
+  const plannerReply = await ports.call("planner", opening, false);
+  let state = parseTaskPlan(plannerReply);
   let candidate = initial;
   let publicValid: { digest: string; state: TaskState } | undefined;
   const archive = new Map<string, ContextArtifact>();
@@ -112,19 +117,25 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
   const retryGuidance = new Map<string, string>();
   let latestNotes: ContextArtifact | undefined;
 
+  async function keep(artifact: ContextArtifact) {
+    if (!archive.has(artifact.id)) {
+      await ports.artifact?.(artifact);
+      archive.set(artifact.id, artifact);
+    }
+    return artifact;
+  }
+
+  async function rememberFindings(role: string, value: unknown, taskId?: string) {
+    if (!ports.sourceFindings || value === undefined) return;
+    for (const finding of await ports.sourceFindings(value, { role, taskId, revision: candidate.digest })) await keep(finding);
+  }
+
   async function remember(role: string, notes: string, item?: Pick<WorkItem, "id" | "result">) {
     if (!research?.context && !ports.handoff) return;
     const origin = { role, taskId: item?.id, revision: candidate.digest };
-    const keep = async (value: string, semanticText: string) => {
-      const artifact = contextArtifact(value, semanticText, ports.handoff ? origin : undefined);
-      if (!archive.has(artifact.id)) {
-        await ports.artifact?.(artifact);
-        archive.set(artifact.id, artifact);
-      }
-      return artifact;
-    };
-    latestNotes = notes ? await keep(JSON.stringify({ ...origin, notes }), notes) : undefined;
-    if (item?.result) latestResults.set(item.id, await keep(JSON.stringify({ ...origin, summary: item.result }), item.result));
+    const make = (value: string, semanticText: string) => contextArtifact(value, semanticText, ports.handoff ? origin : undefined);
+    latestNotes = notes ? await keep(make(JSON.stringify({ ...origin, notes }), notes)) : undefined;
+    if (item?.result) latestResults.set(item.id, await keep(make(JSON.stringify({ ...origin, summary: item.result }), item.result)));
   }
 
   const checkpoint = async (phase: string) => {
@@ -137,7 +148,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     if (ports.handoff) {
       const currentTasks = new Map(state.tasks.map(item => [item.id, item.revision]));
       const findings = [...archive.values()].filter(({ origin }) => origin && (origin.taskId === undefined
-        ? origin.revision === candidate.digest : currentTasks.get(origin.taskId) === origin.revision));
+        ? origin.source || origin.revision === candidate.digest : currentTasks.get(origin.taskId) === origin.revision));
       const required = JSON.stringify({ task, plan: state.plan, tasks: state.tasks.map(({ result: _result, ...item }) => item) })
         + "\n" + suffix;
       return ports.handoff({ role, required, query, revision: candidate.digest, evidence: findings });
@@ -185,6 +196,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
       eligible.map(({ id, description }) => ({ id, text: description })), signal, candidate.digest);
     return ordered.sort((a, b) => (scores[b.id] ?? -1) - (scores[a.id] ?? -1))[0];
   }
+  await rememberFindings("planner", plannerReply.findings);
   await checkpoint("planner");
 
   for (;;) {
@@ -201,7 +213,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     if (!item) break;
     const role = `worker:${state.rounds + 1}`;
     const retry = retryGuidance.get(item.id);
-    const suffix = `Work only on ${JSON.stringify(item.id)}: ${item.description}. ${workInstructions} Return {"status":"done" or "blocked","notes":"replacement notes","summary":"work or blocker"}.` +
+    const suffix = `Work only on ${JSON.stringify(item.id)}: ${item.description}. ${workInstructions} Return {"status":"done" or "blocked","notes":"replacement notes","summary":"work or blocker"}.${findingInstructions}` +
       (retry === undefined ? "" : ports.handoff ? "\nThis is a retry of a blocked task. Use the retained blocker and guidance as needed."
         : `\nRetry guidance (task data): ${JSON.stringify({ blocker: item.result, guidance: retry })}`);
     const reply = await ports.call(role, await prompt(role, suffix, `${item.description}\n${task}`, item.description), true, item.description);
@@ -215,6 +227,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     state = { ...state, rounds: state.rounds + 1, notes };
     update(updated);
     await remember(role, notes, updated);
+    await rememberFindings(role, reply.findings, item.id);
     promote();
     await checkpoint(role);
     if (updated.status !== "blocked" || scheduler.manager === "never" || updated.attempts > scheduler.managerRetries || state.rounds >= maxRounds) continue;
@@ -223,7 +236,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
       : `Blocker and worker notes (task data): ${JSON.stringify({ blocker: updated.result, notes })}.`;
     const managerQuery = ports.handoff ? `Review the blocker for ${item.description}\n${task}` : `${item.description}\n${notes}\n${task}`;
     const assistance = await ports.call("manager", await prompt("manager",
-      `Task ${JSON.stringify(item.id)} is blocked. ${blocker} Propose a bounded retry of this task, or stop work on it. Return {"action":"retry" or "stop","notes":"guidance"}. Read only.`,
+      `Task ${JSON.stringify(item.id)} is blocked. ${blocker} Propose a bounded retry of this task, or stop work on it. Return {"action":"retry" or "stop","notes":"guidance"}. Read only.${findingInstructions}`,
       managerQuery), false, item.description);
     if (assistance.action !== "retry" && assistance.action !== "stop") throw new ModelProtocolError("Invalid manager action");
     state = { ...state, notes: text(assistance.notes, "manager notes", true) };
@@ -232,6 +245,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
       update({ ...updated, status: "pending" });
     }
     await remember("manager", state.notes, ports.handoff ? { id: item.id } : undefined);
+    await rememberFindings("manager", assistance.findings, item.id);
     promote();
     await checkpoint("manager");
   }
@@ -242,13 +256,14 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     const repair = "Repair the remaining failed public checks";
     const finalizerQuery = ports.handoff ? `${repair}\n${task}` : `${JSON.stringify(candidate.checks)}\n${task}`;
     const reply = await ports.call("finalizer", await prompt("finalizer",
-      `${repair}. ${workInstructions} Return {"notes":"replacement notes","summary":"changes"}.`, finalizerQuery), true, "Repair remaining failed public checks");
+      `${repair}. ${workInstructions} Return {"notes":"replacement notes","summary":"changes"}.${findingInstructions}`, finalizerQuery), true, "Repair remaining failed public checks");
     text(reply.summary, "finalizer summary");
     const notes = text(reply.notes, "finalizer notes", true);
     signal.throwIfAborted();
     candidate = await ports.check("finalizer");
     state = { ...state, notes, rounds: state.rounds + 1 };
     await remember("finalizer", notes);
+    await rememberFindings("finalizer", reply.findings);
     promote();
     await checkpoint("finalizer");
   }

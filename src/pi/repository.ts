@@ -18,6 +18,7 @@ import { localize } from "../system-control/localize.ts";
 import { linkEntries, parseMap, serializeMap } from "../system-control/map.ts";
 import type { SystemMap } from "../system-control/map.ts";
 import { maintainMap, withPreparedFiles } from "../system-control/maintain.ts";
+import { currentTaskFindings, resolveTaskFindings } from "../system-control/task-map.ts";
 import { loadSystemMap } from "../system-control/verify.ts";
 import { createRepositoryChecker } from "../verification/repository.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
@@ -161,7 +162,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   const handoff = handoffTokens === undefined || !rank ? undefined : async (input: RoleHandoffInput) => {
     if (input.revision !== checkedDigest) throw new Error("Handoff does not match the current checked candidate");
     const checks = evidence.map(({ id, status, exitCode }) => ({ id, status, exitCode }));
-    const findings = [...input.evidence];
+    const { eligible: findings, stale } = await currentTaskFindings(input.evidence, path => workspace.readBlob(path), context.signal);
     for (const { id, status, output } of evidence) {
       if (status === "pass" || !output) continue;
       const origin = { role: "verification", revision: input.revision };
@@ -177,13 +178,17 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     const offeredFileInventory = await context.artifact(JSON.stringify(files.map(({ path, blob }) => ({ path, blob }))));
     const offeredFindings = [...new Set(findings.map(({ id }) => id))];
     context.store.event("system_control_handoff", { role: input.role, candidateSha256: input.revision, maxTokens: handoffTokens,
-      offeredFileInventory, offeredFindings, ...metrics });
+      offeredFileInventory, offeredFindings, staleFindings: stale, ...metrics });
     return text;
   };
 
   async function writeLedger(phase: string, state: { plan: string; notes: string; tasks: unknown }) {
+    const findings = handoff ? [...artifacts.values()].filter(artifact => artifact.origin?.source)
+      .map(({ id, origin, semanticText }) => ({ id, ...origin, observation: semanticText })) : undefined;
     await context.ledger({ "task.md": task, "plan.md": state.plan, "notes.md": state.notes,
-      "tasks.json": JSON.stringify(state.tasks, null, 2) }, { phase, rounds });
+      "tasks.json": JSON.stringify(state.tasks, null, 2),
+      ...(findings ? { "task-map.json": JSON.stringify({ candidateSha256: checkedDigest ?? null, findings }, null, 2) + "\n" } : {}),
+    }, { phase, rounds });
   }
   function ledger(phase: string) { return writeLedger(phase, { plan, notes, tasks }); }
 
@@ -456,6 +461,13 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
           async call(role, prompt, writable, focus) { return parseModelJson(await call(role, prompt, writable, host, focus), role); },
           async check(role) { await checkCandidate(role); return candidate(); },
           rank, handoff,
+          ...(handoff ? { async sourceFindings(value, origin) {
+            const confirmed = await resolveTaskFindings(value, origin, path => workspace.readBlob(path),
+              path => access?.isProtected(path) ?? false, context.signal);
+            context.store.event("task_map_findings", { role: origin.role, revision: origin.revision,
+              reported: Array.isArray(value) ? value.length : null, recorded: confirmed.map(({ id }) => id) });
+            return confirmed;
+          } } : {}),
           ...(locate ? { async localize(role: string, query: string) { return fileHint(role, await locate(query)); } } : {}),
           async artifact(artifact) { await retain(artifact, "handoff", artifact.origin && { origin: artifact.origin }); },
           archive() { return [...artifacts.values()]; },
