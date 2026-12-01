@@ -27,6 +27,7 @@
     "research/round2/benchmark/swe-rebench-2026-07-r4-provenance.json",
     "configs",
     "README.md",
+    "docs/usage.md",
     "THIRD_PARTY_NOTICES.md"
   ],
   "pi": {
