@@ -1,12 +1,39 @@
 # SWE-rebench results, December 1, 2026
 
-At 05:26 UTC, Harbor had graded **143 of 144** task–configuration pairs across 24 tasks. Nine of ten targeted retries had returned an official grade. The remaining retry was `microsoft__typescript-go-4062` under Task-driven + map. Its outcome is pending in this snapshot.
+We gave a coding AI the same 24 real bug reports six different ways. Each time it started with the buggy code and tried to fix it. **Luna** wrote the code. **Pi** gave it tools to work in the project. **Chungus** changed how it worked in five of the six setups. **Harbor** ran the official check and recorded whether the fix passed.
+
+## What each setup tests
+
+| Name in the report | What the coding AI does | What we learn by comparing it |
+|---|---|---|
+| Standalone Pi | Luna works on the bug in one conversation using Pi’s usual tools. | How many bugs can Pi fix on its own? This is the baseline. |
+| Standard | Luna still works in one conversation, this time using Chungus’s instructions and tools for reading and editing files. | Compare with standalone Pi to see what changes just by using Chungus. |
+| Standard + map | Before that conversation, Luna writes a short description of each file it maps. Jev reads the bug report and ranks those descriptions. Luna gets a list of promising files to investigate. | Compare with Standard to see whether a file guide helps a single session find a fix. |
+| Task-driven | One Luna session makes a plan. Fresh Luna sessions take individual steps, working on the same proposed fix. | Compare with Standard to see whether splitting up the work helps. |
+| Task-driven + map | The planner and workers also get suggestions about which files to read, using the same kind of map. | Compare with Task-driven to see whether a file guide helps when the work is split up. |
+| Task-driven + map + handoff | Before a fresh session starts, Jev ranks file descriptions **and findings from earlier steps**. The session gets its assignment and the most relevant material that fits. | Compare with Task-driven + map to see whether selecting which earlier discoveries to pass on helps the next session. |
+
+## Do the scores include the corrected runs?
+
+Yes. The original run produced **134 grades**. Ten runs stopped on errors in Chungus before they produced a usable grade. We fixed Chungus and reran those ten. By 05:26 UTC on December 1, nine retries had a grade. **134 original + 9 completed retries = 143 of 144 grades.** Four retries solved the assigned bug and five received a failing grade. For each rerun, only its new grade counts toward the score.
+
+| Setup that had errors | Original grades kept | Completed retries included | Score shown | Still pending |
+|---|---:|---:|---:|---:|
+| Standard + map | 9 solved out of 21 | 1 solved out of 3 | 10 / 24 | 0 |
+| Task-driven + map | 7 solved out of 21 | 1 solved out of 2 | 8 / 23 | 1 |
+| Task-driven + map + handoff | 7 solved out of 20 | 2 solved out of 4 | 9 / 24 | 0 |
+
+The other three setups kept all 24 original grades each. The pending retry is `typescript-go-4062`. When it finishes with a grade, Task-driven + map will have either 8 or 9 solves out of 24. All other setup scores are settled for this run.
+
+For example, Standard + map originally stopped on `arcadedb-4411` because Chungus sent Jev too much text at once. After we fixed that, the same setup ran again and passed the official check. It contributes **one** of the ten Standard + map solves.
+
+## Results
 
 Standalone Pi and Standard + map each solved **10 of 24**. They solved eight of the same tasks. Standard + map spent at least **$41.22** on its graded attempts, including **$39.84** building repository maps. Standalone Pi spent **$0.33**.
 
 ![Solved tasks and mean recorded inference cost for each of the six configurations](cost-and-outcomes.png)
 
-| Configuration | Solved / graded | Graded inference USD | USD per grade | Cost vs. Pi on matched tasks | Mean agent minutes |
+| Setup | Bugs solved / graded | AI cost for graded runs | Average cost per graded run | Cost vs. Pi on the same bugs | Average minutes per graded run |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Standalone Pi | 10 / 24 | $0.3310 | $0.0138 | 1.0× | 5.3 |
 | Standard | 7 / 24 | $0.4726 | $0.0197 | 1.4× | 14.3 |
@@ -61,9 +88,7 @@ The 143 graded attempts account for at least **$118.28** in model inference. Inc
 
 The benchmark used SWE-rebench July 2026 revision `2026-07-r4`, Pi 1.7.0 and GPT-6 Luna at medium reasoning effort. All 24 tasks passed Harbor's controls. The untouched checkout scored 0 and the reference fix scored 1. Each configuration received one attempt per task. The retries replaced selected Chungus errors with attempts using a corrected implementation. Each settled grade comes from the official verifier.
 
-Of the ten trials selected for a retry, eight originally failed while producing map descriptions and two exceeded Jev’s request size. At this snapshot, four retries had solved the bug, five had received an official unsolved grade, and one was pending. The recorded-spend total includes the original attempts.
-
-**Standalone Pi** uses Harbor's native Pi agent. **Standard** runs one Pi session with Chungus's repository tools. **Task-driven** schedules work across Pi roles from a task dependency graph. Each **+ map** configuration builds a fresh System Control map with Luna inside the timed trial and uses Jev to rank files. **+ handoff** also lets Jev rank prior task findings alongside files under a 4,096-token optional context budget.
+Eight of the ten original errors occurred while writing file descriptions. In the other two, Chungus sent Jev more text than it could accept. In the handoff setup, Chungus allowed up to 4,096 tokens for selected files and findings in the next session’s instructions.
 
 The results describe a single attempt per configuration on this cohort. Differences in solved tasks also reflect run-to-run variation. The dashboard records both the original and retry implementation fingerprints.
 

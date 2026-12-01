@@ -1,12 +1,27 @@
 # Chungus
 
-Chungus is a native Pi extension for research on coding-agent orchestration and context management. It preserves the GVS5H v2 reference and standard Pi controls, and adds configurable task-driven scheduling, context policies and advisory decision models. It uses Pi's model catalog and authentication.
+Pi is a program that lets an AI read and edit code. Chungus is an extension for Pi. We use it to test whether giving the AI a guide to the files, or splitting a bug fix into smaller steps, helps it fix more bugs. We also measure what each fix costs.
 
-## What did the repository map change?
+## The experiment
 
-On 24 SWE-rebench bugs, Chungus Standard solved seven with GPT-6 Luna. When Luna first built a repository map and Jev ranked files for the task, Standard kept those seven solves and added three. Standalone Pi also solved ten, with eight solves in common.
+We gave six setups the same 24 real bug reports from SWE-rebench. Each started with the project as it was before the bug was fixed. **Luna** is the AI that writes the code in every setup. **Jev** is a second AI that chooses which files or earlier findings look relevant. **Harbor** runs the benchmark’s official check on the proposed fix. A bug counts as solved when that check passes.
 
-The map came at a cost. Standard + map spent at least **$41.22** in model inference on the 24 graded attempts, including **$39.84** building maps. Standalone Pi spent **$0.33**. A separate Task-driven + map trial was still pending in the December 1 snapshot.
+| Name in the report | What the coding AI does | What we learn by comparing it |
+|---|---|---|
+| Standalone Pi | Luna works on the bug in one conversation using Pi’s usual tools. | How many bugs can Pi fix on its own? This is the baseline. |
+| Standard | Luna still works in one conversation, this time using Chungus’s instructions and tools for reading and editing files. | Compare with standalone Pi to see what changes just by using Chungus. |
+| Standard + map | Before that conversation, Luna writes a short description of each file it maps. Jev reads the bug report and ranks those descriptions. Luna gets a list of promising files to investigate. | Compare with Standard to see whether a file guide helps a single session find a fix. |
+| Task-driven | One Luna session makes a plan. Fresh Luna sessions take individual steps, working on the same proposed fix. | Compare with Standard to see whether splitting up the work helps. |
+| Task-driven + map | The planner and workers also get suggestions about which files to read, using the same kind of map. | Compare with Task-driven to see whether a file guide helps when the work is split up. |
+| Task-driven + map + handoff | Before a fresh session starts, Jev ranks file descriptions **and findings from earlier steps**. The session gets its assignment and the most relevant material that fits. | Compare with Task-driven + map to see whether selecting which earlier discoveries to pass on helps the next session. |
+
+We call the file guide a **System Control map**. In this experiment we built a fresh one at the start of each run that used a map. Its cost and time are included in that setup’s results.
+
+## What we found
+
+Luna fixed **7 of 24** bugs in Standard. With the file guide it fixed **10 of 24**, keeping all seven earlier successes. Standalone Pi also fixed **10 of 24**, including eight of the same bugs. Standard + map spent at least **$41.22** on AI calls, including **$39.84** building the guides. Standalone Pi spent **$0.33**.
+
+**Do these scores include the fixes to Chungus?** Yes. Ten runs originally stopped because Chungus hit an error. We reran those ten with the corrected code. At the December 1 snapshot, **134 original grades + 9 retry grades = 143 of 144**. Four of the nine retries solved the assigned bug and five received a failing grade. Each result counts once. The tenth retry, Task-driven + map on `typescript-go-4062`, was still pending.
 
 Read the [research tracker](research/STATUS.md) for what each change gained or lost and what to try next. The [December 1 benchmark report](research/round2/benchmark/snapshots/2026-12-01/README.md) includes the cost plot, six configurations and individual bug outcomes.
 

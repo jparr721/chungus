@@ -1,12 +1,18 @@
 # Research tracker
 
-Updated December 1, 2026. The tracker covers 18 research questions. The earlier coding and context pilots used Luna and Terra. The repository benchmark used GPT-6 Luna at medium effort and Jev for file ranking. The DeepSeek questions remain open.
+Updated December 1, 2026. This page starts with our test on real bugs, followed by 18 questions from the wider research project. The earlier studies used the Luna and Terra models. The DeepSeek questions remain open.
 
 ## Repository benchmark
 
-**Does building a repository map help fix more bugs, and what does it cost?** We compared six configurations on 24 SWE-rebench bugs. Each used the same task checkout and official verifier. The December 1 snapshot has 143 of 144 grades, with one retry pending. Each configuration has at most one effective grade per bug.
+**Can we help a coding AI fix more bugs by telling it where to look?** We gave six setups the same 24 bug reports. Luna wrote the code in all six. Harbor tested each proposed fix. Here is how to read the names before comparing the scores.
 
-| What changed | Matched bugs | Solves before → after | Gained / lost | Graded inference USD before → after | Mean agent minutes before → after |
+- **Standalone Pi** is Luna working in one conversation with Pi’s usual coding tools. **Standard** is the same model in one conversation using Chungus’s instructions and tools.
+- **Task-driven** means one session plans the fix and fresh sessions work through the steps. This tests whether breaking up the job helps.
+- **+ map** means Luna first builds a guide describing project files. Jev, a second AI, uses the bug report to suggest files to read. **+ handoff** also lets Jev choose relevant discoveries from earlier steps to give the next session.
+
+The December 1 scores combine **134 grades from the original run and nine from retries on the corrected code**. Those retries contributed four solves and five misses. One retry was still pending. [What each setup tests and how the retries count](round2/benchmark/snapshots/2026-12-01/README.md)
+
+| Setups being compared | Bugs graded in both | Bugs solved | Gained / lost | AI cost for those bugs | Average minutes per bug |
 |---|---:|---:|---:|---:|---:|
 | Standalone Pi → Chungus Standard | 24 | 10 → 7 | 2 / 5 | $0.33 → $0.47 | 5.3 → 14.3 |
 | Standard → Standard + map | 24 | 7 → 10 | 3 / 0 | $0.47 → ≥$41.22 | 14.3 → 100.1 |
@@ -14,7 +20,7 @@ Updated December 1, 2026. The tracker covers 18 research questions. The earlier 
 | Task-driven → Task-driven + map | 23 | 8 → 8 | 3 / 3 | $0.76 → ≥$31.13 | 12.7 → 83.0 |
 | Task-driven + map → add ranked handoff | 23 | 8 → 8 | 1 / 1 | ≥$31.13 → $30.49 | 83.0 → 91.7 |
 
-Each row counts only bugs graded for both configurations. A gain is a bug solved only after the change. A loss is a bug solved only before it. The two 23-bug comparisons exclude `typescript-go-4062`, which was awaiting its Task-driven + map grade. Agent time includes map building. The ≥ symbol marks missing call charges.
+Read each arrow from left to right. For example, Standard solved seven bugs. Standard + map solved those same seven and three others, so its row shows **3 gained, 0 lost**. The two 23-bug comparisons leave out the pending TypeScript result on both sides. Time includes map building. **≥** means “at least” because some call prices are missing.
 
 Standard + map and standalone Pi both solved ten. They shared eight solves. The mapped configuration gained `marimo-9766` and `typescript-go-4062` relative to Pi and lost `fallow-913` and `gleam-5797`. Building the maps alone accounted for $39.84 of Standard + map's recorded spend. [Cost plot, configuration definitions and per-task grades](round2/benchmark/snapshots/2026-12-01/README.md)
 

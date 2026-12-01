@@ -8,7 +8,19 @@
 </style></head>
 <body><main><h1>Chungus benchmark history</h1><p class="stamp" id="stamp"></p>
 <div class="controls"><label>Benchmark version<select id="version"></select></label><button id="export" type="button">Export trial measurements (CSV)</button></div>
-<p id="status"></p><h2>Cost and solve rate</h2><p>One point per configuration with an official grade and a measured cost. Horizontal positions use a logarithmic USD scale. Numbered points match the table.</p>
+<p id="status"></p>
+<details><summary>What do the six Pi setups test?</summary>
+<p>Pi gives a coding AI tools to fix a bug. In the six-setup study, Luna writes the code and Harbor runs the official check. Each setup starts with the same bug report and buggy code.</p>
+<ul>
+<li><strong>Standalone Pi</strong> lets Luna fix the bug in one conversation with Pi’s usual tools. This gives us a baseline.</li>
+<li><strong>Standard</strong> gives Luna one conversation using Chungus’s instructions and tools. Compare it with standalone Pi to see what the extension changes.</li>
+<li><strong>Standard + map</strong> adds a file guide. Luna describes project files and a second AI, Jev, picks likely places to look. Compare it with Standard to see whether the guide helps.</li>
+<li><strong>Task-driven</strong> has one session plan the fix and fresh sessions work through the steps. Compare it with Standard to see whether splitting up the work helps.</li>
+<li><strong>Task-driven + map</strong> gives those sessions file suggestions too. Compare it with Task-driven to see whether the guide helps the workers.</li>
+<li><strong>Task-driven + map + handoff</strong> also lets Jev choose useful findings from earlier steps for the next session. Compare it with Task-driven + map to test whether passing on those findings helps.</li>
+</ul></details>
+<p class="note">“Solved / graded” counts bugs that passed the official check out of all bugs that received a grade. When we rerun a Chungus error on fixed code, a completed retry supplies the grade for that bug and setup. A pending retry stays out of both numbers.</p>
+<h2>Cost and solve rate</h2><p>One point per configuration with an official grade and a measured cost. Horizontal positions use a logarithmic USD scale. Numbered points match the table.</p>
 <div id="figure"></div><div class="scroll"><table id="summary"></table></div>
 <p class="note">Graded spend counts the effective attempt for each graded task, including unsolved tasks. Recorded spend also counts original errors, superseded attempts and available interrupted traces. ≥ marks a priced subtotal with missing measurements. Pending runs can accrue additional spend.</p>
 <details><summary>Tokens, calls and price coverage by configuration</summary><div class="scroll"><table id="telemetry"></table></div><p class="note">Means use the graded attempts that reported each metric. Coverage counts attempts with complete price receipts or a fully reconstructible estimate.</p></details>
