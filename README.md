@@ -91,6 +91,8 @@ findings together under a 4,096-token optional handoff budget. Set
 grades after the agent finishes, so early stopping and finalizer comparisons
 require the [study with reviewed public checks](research/round2/benchmark/RUN_STUDY.md).
 
+See the [December 1 benchmark results](research/round2/benchmark/snapshots/2026-12-01/README.md) for per-task outcomes, inference costs and agent times across the six configurations.
+
 The one-task paired diagnostic remains available, with the OpenAI API key
 from Pi's login and GPT-6 Luna selected at medium thinking:
 
