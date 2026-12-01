@@ -13,6 +13,7 @@ import { createPiSession, resolvePiSession } from "./pi/session.ts";
 import { waitForRun } from "./run.ts";
 import { atomicWrite, sha256, sha256File } from "./storage/runs.ts";
 import { readBenchmarkEvents } from "./benchmark-telemetry.ts";
+import { modelParts } from "./system-control/paths.ts";
 import { accountInferenceEvents } from "./usage.ts";
 
 // No wall-clock deadline: the model-call budget bounds the run, the same as native Pi's turn budget.
@@ -22,7 +23,15 @@ export const diagnosticTask = Object.freeze({
   model: "openai/gpt-6-luna",
   thinking: "medium",
 });
-const scopeSha256 = "e5896a29596d4ce412fa22a8aaf057a9ceeab64d29d448fd3c401277b8adaf8d";
+export const scopeSha256 = "bde5dbaa38d029b52547a3a52e5b67e4254094c0728b3a98eb136a89c6b2c995";
+
+/** Harbor passes the agent `Task.instruction`, which reads instruction.md as text (CRLF arrives as LF),
+ * so check that text's reviewed hash, not the raw file's `statementSha256`. */
+export function requireReviewedInstruction(scope: { tasks: readonly { id: string; instructionSha256: string }[] },
+    taskId: string, instruction: string): void {
+  const expected = scope.tasks.find(row => row.id === taskId);
+  if (!expected || sha256(instruction) !== expected.instructionSha256) throw new Error("Task statement differs from the reviewed cohort");
+}
 
 /** Chungus counts uncached input and both cache categories separately; Harbor
  * counts all of those as input. Reasoning is already part of output. */
@@ -43,20 +52,32 @@ export function diagnosticUsage(events: readonly unknown[]) {
 
 /** How each decision was made (model, cache, or a recorded fallback reason), so a decision configuration
  * that mostly fell back cannot pass for one that used the decision model. */
-export function decisionOutcomes(events: readonly unknown[]): Record<string, number> {
-  const counts: Record<string, number> = {};
+export function decisionOutcomes(events: readonly unknown[]) {
+  const decisions: Record<string, number> = {};
+  const decisionsByPurpose: Record<string, Record<string, number>> = {};
   for (const event of events) {
     if (!event || typeof event !== "object") continue;
-    const { type, reason } = event as Record<string, unknown>;
-    if (type === "decision" && typeof reason === "string") counts[reason] = (counts[reason] ?? 0) + 1;
+    const { type, reason, purpose } = event as Record<string, unknown>;
+    if (type !== "decision" || typeof reason !== "string") continue;
+    decisions[reason] = (decisions[reason] ?? 0) + 1;
+    if (typeof purpose === "string") {
+      const counts = decisionsByPurpose[purpose] ??= {};
+      counts[reason] = (counts[reason] ?? 0) + 1;
+    }
   }
-  return counts;
+  return { decisions, decisionsByPurpose };
 }
 
-/** The run store lives in the trial container, which Harbor deletes; keep its event log in the mounted logs. */
+/** Copy evidence out of the run store before Harbor deletes the trial container. */
 export async function preserveRunEvidence(runDirectory: string, logs: string): Promise<void> {
-  const source = join(runDirectory, "events.jsonl");
-  if (existsSync(source)) await copyFile(source, join(logs, "chungus-events.jsonl"));
+  for (const [from, to] of [
+    ["events.jsonl", "chungus-events.jsonl"],
+    ["attempts/initial/ledger/task-map.json", "chungus-task-map.json"],
+    ["attempts/initial/system-control/base-map.jsonl", "chungus-repository-map.jsonl"],
+  ] as const) {
+    const source = join(runDirectory, from);
+    if (existsSync(source)) await copyFile(source, join(logs, to));
+  }
 }
 
 /** Plain Chungus orchestration for the paired comparison: the research scheduler settings, but no
@@ -75,9 +96,24 @@ const LUNA = { provider: "openai", id: "gpt-6-luna", thinkingLevel: diagnosticTa
 
 /** One benchmark configuration (from benchmarkConditions) on a Harbor task: its own research settings,
  * the whole repository, Luna as the main model, and no call cap unless --calls is given. */
-export function benchmarkConfig(condition: Record<string, unknown>, output: string, calls?: number) {
-  return parseConfig({ ...condition, output, ...(calls === undefined ? {} : { maxCalls: calls }),
+export function benchmarkConfig(condition: Record<string, unknown>, output: string, calls?: number,
+  map?: { repository: string; builder: string }) {
+  const research = record(condition.research ?? {}, "research policy");
+  const systemControl = research.systemControl;
+  if ((systemControl !== undefined) !== (map !== undefined))
+    throw new Error("A mapped benchmark condition requires an in-trial builder");
+  let configured = condition;
+  if (map) {
+    const [provider, id] = map.builder === "none" ? [] : modelParts(map.builder);
+    if (provider !== undefined && provider !== "openai") throw new Error("Harbor map building uses the trial's OpenAI provider");
+    const builder = map.builder === "none" ? "none" : { provider, id };
+    configured = { ...condition, research: { ...research, systemControl: { ...record(systemControl, "System Control policy"),
+      build: { repository: map.repository, builder } } } };
+  }
+  const config = parseConfig({ ...configured, output, ...(calls === undefined ? {} : { maxCalls: calls }),
     repo: WHOLE_REPOSITORY_POLICY, models: { default: LUNA } });
+  if (config.research?.scheduler.earlyStop) throw new Error("Harbor early stopping requires reviewed public checks during the trial");
+  return config;
 }
 
 async function main() {
@@ -86,7 +122,8 @@ async function main() {
     calls: { type: "string" }, live: { type: "boolean" },
     // Benchmark runs name the task, mode and configuration; the paired diagnostic uses its defaults.
     "task-id": { type: "string" }, base: { type: "string" }, mode: { type: "string" },
-    condition: { type: "string" }, config: { type: "string" } }, strict: true });
+    condition: { type: "string" }, config: { type: "string" },
+    "map-builder": { type: "string" }, repository: { type: "string" } }, strict: true });
   if (!values.live || !values.repo || !values.task || !values.output || !values.logs || !values.version)
     throw new Error("Use the reviewed Harbor run with explicit live consent");
   // Optional: without --calls there is no model-turn limit.
@@ -99,14 +136,16 @@ async function main() {
   const root = resolve(import.meta.dirname, "../..");
   const scopeBytes = await readFile(join(root, "research/round2/benchmark/swe-rebench-control-cohort.json"));
   if (sha256(scopeBytes) !== scopeSha256) throw new Error("Frozen ordinary task scope changed");
-  const scope = JSON.parse(scopeBytes.toString("utf8"));
-  const expected = scope.tasks.find((row: { id: string }) => row.id === taskId);
   const task = await readFile(values.task, "utf8");
-  if (!expected || sha256(task) !== expected.statementSha256) throw new Error("Task statement differs from the reviewed cohort");
+  requireReviewedInstruction(JSON.parse(scopeBytes.toString("utf8")), taskId, task);
   const logs = resolve(values.logs);
   await mkdir(logs, { recursive: true, mode: 0o700 });
+  const builder = values["map-builder"], repository = values.repository;
+  if ((builder !== undefined || repository !== undefined) && (!builder || !repository || !values.config))
+    throw new Error("An in-trial map requires --map-builder, --repository, and --config");
   const config = values.config
-    ? benchmarkConfig(record(JSON.parse(await readFile(values.config, "utf8")), "benchmark condition"), resolve(values.output), calls)
+    ? benchmarkConfig(record(JSON.parse(await readFile(values.config, "utf8")), "benchmark condition"), resolve(values.output), calls,
+      builder && repository ? { builder, repository } : undefined)
     : diagnosticConfig(JSON.parse(await readFile(join(root, "configs/research.json"), "utf8")), resolve(values.output), calls);
   const controller = new AbortController();
   const cancel = () => controller.abort();
@@ -124,14 +163,18 @@ async function main() {
     await preserveRunEvidence(result.directory, logs);
     const events = await readBenchmarkEvents(result.directory);
     const usage = events ? diagnosticUsage(events.events) : null;
-    const decisions = events ? decisionOutcomes(events.events) : null;
+    const decisions = events ? decisionOutcomes(events.events) : { decisions: null, decisionsByPurpose: null };
+    const mapEvent = events?.events.find(event => event && typeof event === "object" &&
+      (event as Record<string, unknown>).type === "system_control_trial_map");
+    const mapBuild = mapEvent ? record(mapEvent, "map build event").mapBuild : undefined;
     const summary = record(result.summary, "diagnostic outcome");
     const candidateSha256 = typeof summary.candidateSha256 === "string" ? summary.candidateSha256 : null;
     // The run store lives in the trial container; keep the failure reason in the mounted logs.
     const reason = typeof summary.reason === "string" ? summary.reason : null;
     await atomicWrite(join(logs, "chungus-usage.json"), JSON.stringify({ version: values.version, piVersion: VERSION,
       taskId, baseCommit, condition, mode, model: diagnosticTask.model, thinking: diagnosticTask.thinking,
-      budgetCalls: calls ?? null, state: result.state, reason, candidateSha256, usage, decisions }) + "\n");
+      budgetCalls: calls ?? null, ...(mapBuild === undefined ? {} : { mapBuild }),
+      state: result.state, reason, candidateSha256, usage, ...decisions }) + "\n");
     if (!["completed", "budget_exhausted"].includes(result.state))
       throw new Error(`Chungus did not settle a diagnostic attempt (${result.state}${reason ? `: ${reason}` : ""})`);
     if (candidateSha256 !== null) {

@@ -12,13 +12,22 @@ import type { DecisionRanker } from "../decision.ts";
 import { BudgetExhausted, isBudgetStop, startRun, UnsupportedRun } from "../run.ts";
 import type { RunContext } from "../run.ts";
 import { assertOutside, atomicWrite, defaultRepositoryOutput, sha256 } from "../storage/runs.ts";
+import { selectRoleHandoff } from "../system-control/handoff.ts";
+import type { RoleHandoffInput } from "../system-control/handoff.ts";
+import { buildFloor, buildMap } from "../system-control/build.ts";
+import { localize } from "../system-control/localize.ts";
+import { linkEntries, parseMap, serializeMap } from "../system-control/map.ts";
+import type { SystemMap } from "../system-control/map.ts";
+import { maintainMap, withPreparedFiles } from "../system-control/maintain.ts";
+import { currentTaskFindings, resolveTaskFindings } from "../system-control/task-map.ts";
+import { loadSystemMap } from "../system-control/verify.ts";
 import { createRepositoryChecker } from "../verification/repository.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
-import { createPiRoleRunner, sessionForRole } from "./session.ts";
+import { createPiRoleRunner, resolvePiSession, sessionForRole } from "./session.ts";
 import type { PiSession, RoleSessionInput, RunRole } from "./session.ts";
 import { bounded, OUTPUT_LIMIT, repositoryTools } from "./tools.ts";
 import { runTaskDriven } from "./task-driven.ts";
-import { openRepository, resolveRepository } from "./workspace.ts";
+import { accessPolicy, openRepository, resolveRepository } from "./workspace.ts";
 import type { RepositorySource } from "./workspace.ts";
 import { openHarborWorkspace, resolveHarborRepository } from "./harbor-workspace.ts";
 
@@ -64,8 +73,12 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
   const pi = options.pi;
   if (!policy) throw new Error("Provide a repository tool policy");
   if (!options.task.trim()) throw new Error("Provide a repository task");
+  if (config.research?.systemControl?.handoffTokens !== undefined && mode !== "pi-task-driven")
+    throw new UnsupportedRun("Joint System Control handoff requires pi-task-driven");
   if (options.harbor && (!options.expectedBaseCommit || policy.checks.length || config.sandbox))
     throw new Error("Harbor's diagnostic uses a frozen base and the independent verifier, not nested OCI checks");
+  if (config.research?.systemControl?.build && !options.harbor)
+    throw new Error("In-trial System Control builds require a Harbor checkout");
   const checker = config.sandbox ? createRepositoryChecker(config.sandbox) : undefined;
   if (policy.checks.length && !checker) throw new UnsupportedRun("Repository checks require a configured OCI sandbox");
   const source = options.harbor
@@ -78,7 +91,9 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
     provider: pi.model.provider, model: pi.model.id, thinkingLevel: pi.thinkingLevel,
   }, async (context) => {
     try {
-      const rank = mode === "pi-task-driven" && config.research ? createDecisionRanker(pi, context, config.research.decision) : undefined;
+      const research = config.research;
+      const rank = research && (mode === "pi-task-driven" || research.systemControl?.localize)
+        ? createDecisionRanker(pi, context, research.decision) : undefined;
       return await runRepository(mode, context, source, config, policy, options.task, checker, pi,
         createPiRoleRunner(pi, context, config.models, true), rank, options.harbor);
     } finally {
@@ -90,9 +105,53 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
 async function runRepository(mode: RepositoryMode, context: RunContext, source: RepositorySource, config: Config,
   policy: RepoPolicy, task: string, checker: RepositoryChecker | undefined, pi: PiSession, runRole: RunRole, rank?: DecisionRanker,
   harbor?: boolean) {
-  const workspace = harbor
-    ? await openHarborWorkspace(source, join(context.store.attempt, "workspace"), policy)
-    : await openRepository(source, join(context.store.attempt, "workspace"), policy);
+  const harborWorkspace = harbor ? await openHarborWorkspace(source, join(context.store.attempt, "workspace"), policy) : undefined;
+  const workspace = harborWorkspace ?? await openRepository(source, join(context.store.attempt, "workspace"), policy);
+  if (harborWorkspace?.prepared.paths.length) context.store.event("harbor_checkout_prepared", { ...harborWorkspace.prepared });
+  const systemControl = config.research?.systemControl;
+  if (systemControl?.localize && !rank) throw new UnsupportedRun("System Control localization requires a decision model");
+  const maintainer = systemControl?.maintain ? resolvePiSession(pi, systemControl.maintain) : undefined;
+  const mapDirectory = join(context.store.attempt, "system-control");
+  const access = systemControl ? accessPolicy(policy) : undefined;
+  let initialMap: SystemMap | undefined;
+  if (systemControl?.build && harborWorkspace) {
+    await context.phase("system-control:build");
+    const started = performance.now();
+    const { repository, builder } = systemControl.build;
+    const tree = harborWorkspace.prepared.startTree;
+    const options = { repo: source.root, repository, commit: source.base, tree, cache: join(mapDirectory, "build"),
+      include: (path: string) => !access?.isProtected(path) };
+    initialMap = builder === "none" ? await buildFloor(options, context.signal)
+      : await buildMap(resolvePiSession(pi, builder), context, options);
+    const bytes = serializeMap(initialMap.header, initialMap.entries);
+    await mkdir(mapDirectory, { recursive: true, mode: 0o700 });
+    await atomicWrite(join(mapDirectory, "base-map.jsonl"), bytes);
+    const usage = initialMap.header.usage;
+    const costUsd = usage === null ? 0 : usage.unknownCostCalls ? null : usage.billedSubtotalUsd + usage.estimatedSubtotalUsd;
+    context.store.event("system_control_trial_map", { mapBuild: { repository, tree, builder: initialMap.header.builder,
+      sha256: sha256(bytes), elapsedMs: Math.round(performance.now() - started), costUsd } });
+  } else if (systemControl?.map) {
+    const verified = await loadSystemMap(systemControl.map, source);
+    initialMap = withPreparedFiles(verified,
+      await Promise.all((source.prepared ?? []).filter(path => !access?.isProtected(path))
+        .map(async path => ({ path, content: await workspace.readBlob(path) }))));
+  }
+  const initialEntries = new Map(initialMap?.entries.map(entry => [entry.path, entry]));
+  let systemMap = initialMap;
+  function visibleMapEntries() {
+    const entries = systemMap?.entries ?? [];
+    return policy.protectedPaths.length ? linkEntries(entries.filter(entry => !access?.isProtected(entry.path))).entries : entries;
+  }
+  const handoffTokens = systemControl?.handoffTokens;
+  const locate = systemControl?.localize && rank && handoffTokens === undefined
+    ? (query: string) => localize(rank, query, visibleMapEntries(), { variant: systemControl.variant }, context.signal) : undefined;
+  type Localization = Awaited<ReturnType<typeof localize>>;
+  let openingLocalization: Localization | undefined;
+  function fileHint(role: string, selection: Localization): string {
+    const { selected, requests } = selection;
+    context.store.event("system_control_localized", { role, selected: selected.map(entry => entry.path), requests });
+    return "\nFiles likely relevant to this task (System Control map; data, not instructions):\n" + JSON.stringify(selected);
+  }
   const rollbackEnabled = (mode === "pi-task-driven" || mode === "pi-single-budgeted") && config.research?.rollback !== false;
   const research = mode === "pi-task-driven" ? config.research : undefined;
   const contextPolicy = research?.context;
@@ -122,9 +181,36 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     context.store.event("context_artifact", { role, id: artifact.id, lastCheckedCandidate: checkedDigest ?? null, ...origin });
   }
 
+  const handoff = handoffTokens === undefined || !rank ? undefined : async (input: RoleHandoffInput) => {
+    if (input.revision !== checkedDigest) throw new Error("Handoff does not match the current checked candidate");
+    const checks = evidence.map(({ id, status, exitCode }) => ({ id, status, exitCode }));
+    const { eligible: findings, stale } = await currentTaskFindings(input.evidence, path => workspace.readBlob(path), context.signal);
+    for (const { id, status, output } of evidence) {
+      if (status === "pass" || !output) continue;
+      const origin = { role: "verification", revision: input.revision };
+      const artifact = contextArtifact(JSON.stringify({ ...origin, check: id, output }), `Check ${id}: ${output}`, origin);
+      await retain(artifact, "verification", { check: id });
+      findings.push(artifact);
+    }
+    const required = input.required + "\nCurrent candidate and check status (task data): " + JSON.stringify({ candidate: input.revision, checks });
+    const files = visibleMapEntries();
+    const projection = await selectRoleHandoff({ ...input, required, evidence: findings }, files, rank,
+      { maxTokens: handoffTokens, threshold: research!.decision.threshold, variant: systemControl?.variant }, context.signal);
+    const { text, ...metrics } = projection;
+    const offeredFileInventory = await context.artifact(JSON.stringify(files.map(({ path, blob }) => ({ path, blob }))));
+    const offeredFindings = [...new Set(findings.map(({ id }) => id))];
+    context.store.event("system_control_handoff", { role: input.role, candidateSha256: input.revision, maxTokens: handoffTokens,
+      offeredFileInventory, offeredFindings, staleFindings: stale, ...metrics });
+    return text;
+  };
+
   async function writeLedger(phase: string, state: { plan: string; notes: string; tasks: unknown }) {
+    const findings = handoff ? [...artifacts.values()].filter(artifact => artifact.origin?.source)
+      .map(({ id, origin, semanticText }) => ({ id, ...origin, observation: semanticText })) : undefined;
     await context.ledger({ "task.md": task, "plan.md": state.plan, "notes.md": state.notes,
-      "tasks.json": JSON.stringify(state.tasks, null, 2) }, { phase, rounds });
+      "tasks.json": JSON.stringify(state.tasks, null, 2),
+      ...(findings ? { "task-map.json": JSON.stringify({ candidateSha256: checkedDigest ?? null, findings }, null, 2) + "\n" } : {}),
+    }, { phase, rounds });
   }
   function ledger(phase: string) { return writeLedger(phase, { plan, notes, tasks }); }
 
@@ -147,6 +233,36 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     return results;
   }
 
+  async function saveMap(digest: string, map: SystemMap) {
+    await mkdir(mapDirectory, { recursive: true, mode: 0o700 });
+    await atomicWrite(join(mapDirectory, digest + ".jsonl"), serializeMap(map.header, map.entries));
+  }
+
+  async function updateMap(candidate: Awaited<ReturnType<typeof workspace.patch>>, restoring: boolean) {
+    if (!maintainer || !systemMap) return;
+    const saved = await readFile(join(mapDirectory, candidate.digest + ".jsonl"), "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (saved !== undefined) {
+      systemMap = parseMap(saved);
+      if (restoring) context.store.event("system_control_restored", { candidateSha256: candidate.digest });
+      return;
+    }
+    if (restoring) throw new Error("System Control map is missing for the restored candidate");
+    const changed = new Set(candidate.files);
+    const paths = [...new Set([...(committed?.files ?? []), ...changed])].sort();
+    const revisions = await Promise.all(paths.map(async path => changed.has(path)
+      ? { path, content: await workspace.readBlob(path) } : { path, known: initialEntries.get(path) }));
+    const updated = await maintainMap(maintainer, context, systemMap, revisions, join(mapDirectory, "batches")).catch(error => {
+      if (error instanceof ModelProtocolError) throw new Error(`system-control:maintain failed: ${error.message}`, { cause: error });
+      throw error;
+    });
+    context.signal.throwIfAborted();
+    await saveMap(candidate.digest, updated);
+    systemMap = updated;
+  }
+
   async function checkCandidate(role: string, restoreDigest?: string): Promise<void> {
     const candidate = await workspace.patch();
     context.signal.throwIfAborted();
@@ -160,6 +276,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
         await atomicWrite(join(revisions, candidate.digest + ".patch"), candidate.text);
         recordedRevisions.add(candidate.digest);
       }
+      await updateMap(candidate, restoreDigest !== undefined);
       const parent = committed?.digest ?? baselineDigest;
       const checkpoint = { role, candidateSha256: candidate.digest, parentCandidateSha256: parent === candidate.digest ? null : parent,
         changedFiles: candidate.files };
@@ -193,6 +310,10 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   }
 
   async function call(role: string, prompt: string, writable: boolean, systemPrompt?: string, focus?: string) {
+    if (openingLocalization) {
+      prompt += fileHint(role, openingLocalization);
+      openingLocalization = undefined;
+    }
     await context.phase(role);
     const limit = new AbortController();
     const shared = policy.maxToolCallsPerSlot;
@@ -216,9 +337,17 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
       const verdict = await checker(await workspace.archive(), selection,
         cancellation ? AbortSignal.any([signal, cancellation]) : signal);
       return { id: verdict.id, status: verdict.status, exitCode: verdict.exitCode };
-    }, useContext && contextPolicy?.retrieve ? {
-      get: (id) => artifacts.get(id)?.text,
-      search: (query) => retrieveContext(query, [...artifacts.values()], contextPolicy.retrievalLimit),
+    }, handoff || (useContext && contextPolicy?.retrieve) ? {
+      get(id) {
+        const artifact = artifacts.get(id);
+        if (handoff && artifact) context.store.event("context_retrieved", { role, method: "id", ids: [id] });
+        return artifact?.text;
+      },
+      search(query) {
+        const found = retrieveContext(query, [...artifacts.values()], contextPolicy?.retrievalLimit ?? 3);
+        if (handoff && found.length) context.store.event("context_retrieved", { role, method: "search", ids: found.map(({ id }) => id) });
+        return found;
+      },
     } : undefined);
     try {
       let thinkingLevel: ThinkingLevel | undefined;
@@ -230,12 +359,13 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
         thinkingLevel = await chooseEffort(rank, eligible, `${task}\nRole: ${role}\n${prompt}`, research.decision.threshold, signal);
         context.store.event("reasoning_effort", { role, thinkingLevel: thinkingLevel ?? selected.thinkingLevel, fallback: thinkingLevel === undefined });
       }
-      const projectContext: RoleSessionInput["projectContext"] | undefined = useContext && contextPolicy ? async (request, requestSignal) => {
-        for (const message of request.messages) if (message.role === "toolResult") {
+      const projectContext: RoleSessionInput["projectContext"] | undefined = useContext || handoff ? async (request, requestSignal) => {
+        for (const message of request.messages) if (message.role === "toolResult" && (!handoff || message.toolName !== "context_retrieve")) {
           // Recall results are derived copies, not new evidence for lexical retrieval.
           const text = message.toolName === "context_retrieve" ? "" : message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
           await retain(contextArtifact(JSON.stringify(message.content), text), role, { toolName: message.toolName, toolCallId: message.toolCallId });
         }
+        if (!useContext || !contextPolicy) return request;
         const projection = await compactObservations(request.messages, activeContextQuery(request.messages, focus ? `${focus}\n${task}` : task), contextPolicy, requestSignal,
           rank, `${role}:${checkedDigest ?? "base"}:${request.messages.length}`);
         for (const artifact of projection.artifacts) await retain(artifact, role);
@@ -306,8 +436,10 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     const base = await workspace.patch();
     baseline = await runChecks("baseline", base.digest);
     baselineDigest = base.digest;
+    if (maintainer && systemMap) await saveMap(base.digest, systemMap);
     evidence = baseline;
     checkedDigest = base.digest;
+    openingLocalization = await locate?.(task);
     let termination = "standard_session";
     if (mode === "pi-standard" || mode === "pi-single-budgeted") {
       let reply = await call("standard", task, true);
@@ -336,7 +468,8 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
         ], context.signal);
         if (prefers(scores, "standard", "task-driven", research.decision.threshold)) {
           context.store.event("entry_route", { strategy: "pi-standard" });
-          await call("standard", task, true);
+          const prompt = handoff ? await handoff({ role: "standard", required: task, query: task, revision: base.digest, evidence: [] }) : task;
+          await call("standard", prompt, true);
           await checkCandidate("standard");
           termination = "routed_standard";
         } else context.store.event("entry_route", { strategy: "pi-task-driven" });
@@ -349,8 +482,16 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
         const result = await runTaskDriven(task, config.maxRounds ?? Infinity, candidate(), context.signal, {
           async call(role, prompt, writable, focus) { return parseModelJson(await call(role, prompt, writable, host, focus), role); },
           async check(role) { await checkCandidate(role); return candidate(); },
-          rank,
-          async artifact(artifact) { await retain(artifact, "handoff"); },
+          rank, handoff,
+          ...(handoff ? { async sourceFindings(value, origin) {
+            const confirmed = await resolveTaskFindings(value, origin, path => workspace.readBlob(path),
+              path => access?.isProtected(path) ?? false, context.signal);
+            context.store.event("task_map_findings", { role: origin.role, revision: origin.revision,
+              reported: Array.isArray(value) ? value.length : null, recorded: confirmed.map(({ id }) => id) });
+            return confirmed;
+          } } : {}),
+          ...(locate ? { async localize(role: string, query: string) { return fileHint(role, await locate(query)); } } : {}),
+          async artifact(artifact) { await retain(artifact, "handoff", artifact.origin && { origin: artifact.origin }); },
           archive() { return [...artifacts.values()]; },
           projection(role, projection) { context.store.event("context_selection", { role, candidate: checkedDigest ?? null,
             included: projection.included, excluded: projection.excluded, retrieved: projection.retrieved,

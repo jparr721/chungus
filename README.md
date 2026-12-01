@@ -23,19 +23,73 @@ thinking, after logging in to OpenAI (`/login`) and TypeSafe (`/login typesafe`)
 /chungus benchmark swe-rebench full
 ```
 
-It runs standalone Pi and every Chungus configuration, including the seven
+It runs standalone Pi and the check-free Chungus configurations, including six
 that use the TypeSafe Jev decision model, on each of the 24 reviewed tasks:
-3 attempts, 4 trials at a time. `--attempts N`, `--parallel N` and
-`--version LABEL` override those defaults.
+3 attempts, 12 trials at a time. `--attempts N`, `--parallel N` and
+`--version LABEL` override those defaults. The queue rotates configurations
+across tasks from the start of each attempt.
 Preparation makes no model calls; it then asks for confirmation with the exact
 trial count (tasks × configurations × attempts). The official no-model controls
 run next, and only tasks that pass them get paid trials. No trial has a turn,
-time or dollar limit, and no trial is re-run. Transient provider errors
+time or dollar limit. Completed trials are kept when resuming. Transient provider errors
 (throttling, overload, 5xx) get the same three backed-off retries standalone Pi
 makes by default, in both arms and for Jev. Pi's own logins supply both keys,
 and only the paid phase receives them. Open the reported `report.html`, or
 `summary.json` beside it, for solve rate, cost and tokens per configuration,
-plus every comparison against standalone Pi.
+plus every comparison against standalone Pi. The summary records how many
+decisions used Jev, a cache, or a fallback for each decision purpose.
+
+The runner pauses the full benchmark if Docker fails two consecutive health
+checks. Each phase also verifies that Docker can allocate a bridge network for
+each concurrent trial. If Docker runs out of subnets during a phase, the runner
+lets active trials finish and pauses the queue. Every control must return a valid
+grade before paid trials begin. A control without a grade is retried on resume.
+The launcher clears the run's Docker trial containers and networks after an
+interrupted phase and retries that cleanup when resuming.
+Use `/chungus benchmark swe-rebench resume [DIR] [--parallel N]` after Docker
+recovers or to continue a cancelled run. Omit `DIR` to use
+the latest prepared run. Resume checks the original implementation fingerprint
+and uses the run's original parallelism unless you override it. It skips saved
+trials and completes any unfinished controls before starting paid trials.
+
+Use `/chungus benchmark swe-rebench retry-errors [ORIGINAL_DIR] [--parallel N]` after a Chungus fix.
+The command selects individual task, configuration and attempt numbers from terminal failure receipts.
+It recognizes the map-description errors and Jev request-size rejection confirmed in the November run.
+Successful patches, ordinary verifier failures, interrupted trials and unrelated errors stay out of the paid queue.
+Pi shows the count before spending. Repeating the command skips settled retries and picks up newly confirmed
+failures in the original run. Retry artifacts live in a sibling `retries/<original directory name>/` directory.
+Its report combines the new outcomes with the original grades and identifies both implementation fingerprints.
+
+System Control maps are built from a specific repository commit. From Pi,
+`/chungus map build --repo DIR --commit SHA --model none` uses the no-model floor.
+Use `--model provider/id` for a model-built map. The development commands are
+`/chungus map build-devset --model provider/id` and
+`/chungus map evaluate --builder provider/id --variant plain`. Both accept
+`--snapshot owner/repo@SHA` to select a development snapshot. Map building also
+accepts `--categories source,test,docs,generated`. Add `--maintain provider/id`
+to evaluation to compare a maintained map with a fresh map of the same patched
+tree. Pi shows the estimate and asks before paid inference.
+
+For a `pi-task-driven` repository run with System Control localization, set
+`research.systemControl.handoffTokens` to jointly rank file entries and prior
+findings under one optional prompt budget. The required assignment and check
+status stay in the prompt. Workers can retrieve omitted findings by keyword
+or artifact ID. See the [handoff decision and alternative](docs/plans/2026-11-29-fresh-role-handoff.md).
+
+Add `--map-builder openai/id` (or `none`) to the full benchmark command to compare
+standard and task-driven Chungus with and without System Control against
+standalone Pi. Each mapped trial builds its map from the checkout Harbor
+prepared after the trial starts and before Jev ranks files. The trial's
+cost and time include the build, which the report also itemizes.
+`--map-variant criticality` changes Jev's scoring input and
+`--map-maintainer openai/id` enables map updates as files change.
+
+The mapped benchmark includes a task-driven arm where Jev ranks files and
+findings together under a 4,096-token optional handoff budget. Set
+`--handoff-tokens N` to change that budget. Add `--all-conditions` with
+`--map-builder` to include the broader decision suite in the same run. Harbor
+grades after the agent finishes, so early stopping and finalizer comparisons
+require the [study with reviewed public checks](research/round2/benchmark/RUN_STUDY.md).
 
 The one-task paired diagnostic remains available, with the OpenAI API key
 from Pi's login and GPT-6 Luna selected at medium thinking:

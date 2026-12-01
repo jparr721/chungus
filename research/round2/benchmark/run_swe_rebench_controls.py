@@ -15,7 +15,7 @@ from pathlib import Path
 
 from inspect_swe_rebench import inspect, read_regular, sha, tree_digest, Task
 
-SCOPE_SHA256 = "e5896a29596d4ce412fa22a8aaf057a9ceeab64d29d448fd3c401277b8adaf8d"
+SCOPE_SHA256 = "bde5dbaa38d029b52547a3a52e5b67e4254094c0728b3a98eb136a89c6b2c995"
 CONTROL_KINDS = (("baseline", "nop"), ("reference", "oracle"))
 PREFIX = "CHUNGUS_CONTROL "
 
@@ -38,7 +38,7 @@ def validate_source(root, scope):
     by_id = {task["id"]: task for task in inventory["tasks"]}
     for task in scope["tasks"]:
         source = by_id[task["id"]]
-        for key in ("taskSha256", "statementSha256", "verifierSha256",
+        for key in ("taskSha256", "statementSha256", "instructionSha256", "verifierSha256",
                     "harborTaskChecksum", "harborTaskName", "image"):
             if source[key] != task[key]:
                 raise ValueError("Control task differs from reviewed package")

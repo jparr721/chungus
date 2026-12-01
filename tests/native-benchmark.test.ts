@@ -5,10 +5,11 @@ import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import chungus from "../extensions/index.ts";
-import { benchmarkAssets, HARBOR_DIAGNOSTIC, LCB_SMOKE, preparationEnvironment, validatePreparedSmoke, runHarborDiagnosticPhases, runHarborBenchmarkPhases, runHelper } from "../extensions/native-benchmark.ts";
+import { benchmarkAssets, HARBOR_DIAGNOSTIC, LCB_SMOKE, preparationEnvironment, validatePreparedSmoke, runHarborDiagnosticPhases, runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
 import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborDiagnosticHandle } from "../extensions/native-benchmark.ts";
 import { prepare } from "../research/round2/benchmark/prepare.ts";
 import { sha256 } from "../src/storage/runs.ts";
+import { benchmarkConfig } from "../src/harbor-diagnostic.ts";
 
 const dataset = "livecodebench/code_generation_lite:v6-smoke-sliced";
 const revision = "0fe84c3912ea0c4d4a78037083943e8f0c4dd505:test6.jsonl:bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5";
@@ -306,10 +307,12 @@ test("the full benchmark command runs with the chosen defaults, flags override t
   const plain = await launch("benchmark swe-rebench full");
   assert.equal(plain.started.length, 1);
   assert.deepEqual([plain.started[0]!.attempts, plain.started[0]!.parallel, plain.started[0]!.apiKey, plain.started[0]!.decisionKey],
-    [3, 4, "saved-login-key", "saved-typesafe-key"]);
+    [3, 12, "saved-login-key", "saved-typesafe-key"]);
   assert.match(String(plain.started[0]!.version), /^chungus-/);
   const custom = await launch("benchmark swe-rebench full --attempts 1 --parallel 8 --version baseline");
   assert.deepEqual([custom.started[0]!.attempts, custom.started[0]!.parallel, custom.started[0]!.version], [1, 8, "baseline"]);
+  const mapped = await launch("benchmark swe-rebench full --map-builder none --all-conditions --handoff-tokens 2048");
+  assert.deepEqual(mapped.started[0]!.systemControl, { builder: "none", handoffTokens: 2048, allConditions: true });
   const invalid = await launch("benchmark swe-rebench full --attempts 0");
   assert.equal(invalid.started.length, 0);
   assert.match(invalid.notifications.at(-1)!, /--attempts/);
@@ -354,4 +357,172 @@ test("a malformed preparation plan stops before confirmation or any spend", asyn
       run: async phase => { phases.push(phase); return reply; } }), /did not report a valid plan/);
     assert.deepEqual([phases, asked], [["prepare"], false]);
   }
+});
+
+test("resume checks the frozen implementation and paid count before running only live", async () => {
+  const phases: { phase: string; args: readonly string[]; env: NodeJS.ProcessEnv }[] = [];
+  const asked: unknown[] = [];
+  const options = { directory: "/fixture/run", resume: true as const, environment: { OPENAI_API_KEY: "ambient" },
+    openaiKey: "openai-key", decisionKey: "typesafe-key", signal: new AbortController().signal, onStage() {},
+    confirm: async (plan: unknown) => { asked.push(plan); return true; },
+    run: async (phase: string, args: readonly string[], env: NodeJS.ProcessEnv) => {
+      phases.push({ phase, args, env });
+      return JSON.stringify({ version: "baseline", parallel: 9, remaining: 14 });
+    } };
+  assert.equal(await runHarborBenchmarkPhases(options), "finished");
+  assert.deepEqual(phases.map(({ phase }) => phase), ["resume", "live"]);
+  assert.deepEqual(asked, [{ version: "baseline", parallel: 9, remaining: 14 }]);
+  assert.equal(phases[0]!.env.OPENAI_API_KEY, undefined);
+  assert.equal(phases[1]!.env.OPENAI_API_KEY, "openai-key");
+  assert.deepEqual(phases[1]!.args, ["--output", "/fixture/run", "--parallel", "9", "--confirm-live"]);
+  phases.length = 0;
+  await runHarborBenchmarkPhases({ ...options, parallel: 2 });
+  assert.equal(phases[1]!.args[3], "2");
+
+  const count = asked.length;
+  await assert.rejects(runHarborBenchmarkPhases({ ...options, run: async phase => {
+    assert.equal(phase, "resume");
+    throw new Error("The implementation changed since preparation");
+  } }), /implementation changed/);
+  assert.equal(asked.length, count);
+  phases.length = 0;
+  assert.equal(await runHarborBenchmarkPhases({ ...options, confirm: async () => false }), "declined");
+  assert.deepEqual(phases.map(({ phase }) => phase), ["resume"]);
+});
+
+test("the Pi resume command accepts a quoted directory and confirms the pending trials", async () => {
+  const fake = fakePi(true, "gpt-6-luna");
+  let started: { directory?: string; parallel?: number } | undefined;
+  chungus(fake.pi, { startBenchmarkResume: async options => {
+    started = options;
+    const ok = await options.confirm({ version: "frozen", parallel: 6, remaining: 7 });
+    assert.equal(ok, true);
+    return { directory: "/fixture/full run", result: new Promise(() => {}), cancel() {} };
+  } });
+  await fake.handlers.get("chungus")!('benchmark swe-rebench resume "/fixture/full run" --parallel 6', fake.ctx);
+  assert.equal(started?.directory, "/fixture/full run");
+  assert.equal(started?.parallel, 6);
+  assert.match(fake.confirmations[0]!, /7 remaining trials, 6 at a time/);
+});
+
+test("retry-errors prepares a separate selection and spends only against its confirmed digest", async () => {
+  const digest = "a".repeat(64), phases: string[] = [];
+  await runHarborBenchmarkPhases({ resume: true, retrySource: "/original", directory: "/retry",
+    environment: {}, openaiKey: "offline-openai", decisionKey: "offline-jev", signal: new AbortController().signal,
+    onStage() {}, confirm: async plan => plan.remaining === 10,
+    async run(phase, args, env) {
+      phases.push(phase);
+      if (phase === "prepare-retry") {
+        assert.deepEqual(args, ["--output", "/retry", "--source", "/original"]);
+        assert.equal(env.OPENAI_API_KEY, undefined);
+        return JSON.stringify({ version: "frozen", parallel: 12, selected: 10, remaining: 10, selectionSha256: digest });
+      }
+      assert.equal(phase, "live");
+      assert.ok(args.includes(digest)); assert.ok(args.includes("--selection-sha256"));
+      return "";
+    } });
+  assert.deepEqual(phases, ["prepare-retry", "live"]);
+  const fake = fakePi(true, "gpt-6-luna");
+  let selected = false;
+  chungus(fake.pi, { startBenchmarkResume: async options => {
+    selected = options.retryErrors === true && options.directory === "/original";
+    await options.confirm({ version: "frozen", parallel: 6, remaining: 10 });
+    return { directory: "/retry", result: new Promise(() => {}), cancel() {} };
+  } });
+  await fake.handlers.get("chungus")!("benchmark swe-rebench retry-errors /original --parallel 6", fake.ctx);
+  assert.equal(selected, true);
+  assert.match(fake.confirmations[0]!, /10.*confirmed/i);
+});
+
+test("the Docker watchdog interrupts a running helper only after consecutive failures", async () => {
+  let markReady!: () => void;
+  const ready = new Promise<void>(resolve => { markReady = resolve; });
+  let probes = 0;
+  await assert.rejects(runWithHarborDockerWatch(AbortSignal.timeout(3000), signal =>
+    runHelper(process.execPath, ["-e", "console.log('ready'); setInterval(() => {}, 1000)"], {
+      cwd: process.cwd(), env: {}, signal, isolatedProcessGroup: true, launchMessage: "fixture helper",
+      onStdout: markReady,
+    }), async () => {
+      await ready;
+      if (++probes !== 2) throw new Error("Docker unreachable");
+    }, 1), /Benchmark paused because Docker stopped responding/);
+  assert.equal(probes, 4, "a successful check clears the previous failure");
+});
+
+test("resuming interrupted controls confirms the live upper bound and runs controls without provider keys", async () => {
+  const phases: string[] = [];
+  const options = {
+    directory: "/fixture/run", resume: true as const, openaiKey: "openai-key", decisionKey: "jev-key",
+    environment: {}, signal: new AbortController().signal, onStage() {},
+    confirm: async (plan: unknown) => {
+      assert.deepEqual(plan, { version: "frozen", parallel: 4, remaining: 12, controlsPending: true });
+      return true;
+    },
+    run: async (phase: string, _args: readonly string[], env: NodeJS.ProcessEnv) => {
+      phases.push(phase);
+      assert.equal(env.OPENAI_API_KEY, phase === "live" ? "openai-key" : undefined);
+      assert.equal(env.TYPESAFE_API_KEY, phase === "live" ? "jev-key" : undefined);
+      return JSON.stringify({ version: "frozen", parallel: 4, remaining: 12, controlsPending: true });
+    },
+  };
+  assert.equal(await runHarborBenchmarkPhases(options), "finished");
+  assert.deepEqual(phases, ["resume", "controls", "live"]);
+  phases.length = 0;
+  assert.equal(await runHarborBenchmarkPhases({ ...options, confirm: async () => false }), "declined");
+  assert.deepEqual(phases, ["resume"]);
+});
+
+test("failed controls stop the paid phase and run cleanup without model credentials", async () => {
+  const phases: string[] = [];
+  await assert.rejects(runHarborBenchmarkPhases({
+    directory: "/fixture/run", release: "/fixture/release", version: "v", attempts: 1, parallel: 12,
+    environment: {}, openaiKey: "openai-key", decisionKey: "jev-key", signal: new AbortController().signal,
+    onStage() {}, confirm: async () => true,
+    run: async (phase, _args, env, signal) => {
+      phases.push(phase);
+      assert.equal(env.OPENAI_API_KEY, undefined);
+      assert.equal(env.TYPESAFE_API_KEY, undefined);
+      assert.equal(signal.aborted, false);
+      if (phase === "controls") throw new Error("Docker subnet pool exhausted");
+      return '{"tasks":24,"conditions":6,"attempts":1,"trials":144}';
+    },
+  }), /Docker subnet pool exhausted/);
+  assert.deepEqual(phases, ["prepare", "controls", "cleanup"]);
+});
+
+test("the map benchmark binds builder, selection, and maintenance during its no-model preparation", async () => {
+  const phases: { phase: string; args: readonly string[]; env: NodeJS.ProcessEnv }[] = [];
+  const outcome = await runHarborBenchmarkPhases({ directory: "/fixture/run", release: "/fixture/release",
+    version: "mapped", attempts: 1, parallel: 2, openaiKey: "openai-key", decisionKey: "jev-key",
+    environment: {}, signal: new AbortController().signal, onStage() {},
+    systemControl: { builder: "openai/gpt-6.2-sol", variant: "criticality",
+      handoffTokens: 2048, allConditions: true, maintain: { provider: "openai", id: "gpt-6-luna", thinkingLevel: "low" } },
+    confirm: async plan => { assert.equal(plan.conditions, 22); assert.equal(plan.mapBuilds, 72); return false; },
+    run: async (phase, args, env) => { phases.push({ phase, args, env }); return '{"tasks":24,"conditions":22,"attempts":1,"trials":528,"mapBuilds":72}'; } });
+  assert.equal(outcome, "declined");
+  assert.deepEqual(phases.map(({ phase }) => phase), ["prepare"]);
+  const { args, env } = phases[0]!;
+  for (const [name, value] of Object.entries({ "map-builder": "openai/gpt-6.2-sol", "map-variant": "criticality",
+    "map-maintainer": "openai/gpt-6-luna", "map-maintainer-thinking": "low", "handoff-tokens": "2048" }))
+    assert.equal(args[args.indexOf("--" + name) + 1], value);
+  assert.ok(args.includes("--all-conditions"));
+  assert.equal(env.OPENAI_API_KEY, undefined);
+  assert.equal(env.TYPESAFE_API_KEY, undefined);
+});
+
+
+test("the Harbor agent configuration requires an in-trial map builder for mapped arms", () => {
+  const directory = "/fixture/run";
+  const build = { repository: "fixture/repo", builder: "openai/gpt-6-luna" };
+  const mapped = { research: { systemControl: { localize: true, variant: "plain", handoffTokens: 768 },
+    decision: { mode: "native-classifier", model: { provider: "typesafe", id: "jev-latest" } } } };
+  const policy = benchmarkConfig(mapped, directory, undefined, build).research?.systemControl;
+  assert.deepEqual(policy?.build, { repository: build.repository, builder: { provider: "openai", id: "gpt-6-luna" } });
+  assert.equal(policy?.handoffTokens, 768);
+  assert.throws(() => benchmarkConfig(mapped, directory), /in-trial builder/);
+  assert.throws(() => benchmarkConfig({}, directory, undefined, build), /in-trial builder/);
+  assert.throws(() => benchmarkConfig(mapped, directory, undefined, { ...build, builder: "other/model" }), /OpenAI provider/);
+  assert.throws(() => benchmarkConfig({ research: {
+    scheduler: { earlyStop: true }, decision: mapped.research.decision,
+  } }, directory), /requires reviewed public checks/);
 });

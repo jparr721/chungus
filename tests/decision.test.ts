@@ -5,6 +5,8 @@ import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
 import type { AssistantMessage, ClassifierContext, ClassifierResult, Context, ModelsClassifierOptions, ModelsSimpleStreamOptions, Usage } from "@earendil-works/pi-ai";
+import { classify as classifyTypeSafe } from "@earendil-works/pi-ai/api/typesafe-system-one";
+import { TYPESAFE_CLASSIFIER_MODELS } from "@earendil-works/pi-ai/providers/typesafe.models";
 import type { DecisionPolicy } from "../src/config.ts";
 import { parseConfig } from "../src/config.ts";
 import { chooseEffort, createDecisionRanker, describePiReply, describeUsage, prefers } from "../src/decision.ts";
@@ -230,8 +232,7 @@ test("cancellation and invalid input IDs stop before dispatch", async (t) => {
   assert.equal(events.filter(({ type }) => type === "inference_start").length, 0);
 });
 
-// Jev's catalog window is 64,000 tokens and TypeSafe documents no per-request question cap, so the only
-// real bound on one decision request is the classifier's own context window.
+// The estimate for initial packing comes from the model catalog.
 function windowedHost(contextWindow: number, seen: string[][]): PiSession {
   const adapter = host((context) => {
     const ids = (context.state.candidates as { id: string }[]).map(({ id }) => id);
@@ -274,15 +275,79 @@ test("decisions have no call cap unless one is configured", async (t) => {
   assert.ok(events.filter(({ type }) => type === "decision").every(({ reason }) => reason === "model"));
 });
 
-test("only a single candidate the classifier cannot read at all falls back, and the reason is recorded", async (t) => {
+test("a native classifier gets to score even a singleton beyond the local token estimate", async (t) => {
   const seen: string[][] = [];
   const { result, events } = await fixture(t, async (run) => {
     const rank = createDecisionRanker(windowedHost(1000, seen), run, { ...nativePolicy, maxCalls: undefined })!;
-    assert.deepEqual(await rank("context_relevance", query, [...candidates, { id: "huge", text: "x".repeat(20_000) }], signal), {});
+    assert.deepEqual(await rank("file_relevance", query, [...candidates, { id: "huge", text: "x".repeat(20_000) }], signal),
+      { a: 0.75, b: 0.75, huge: 0.75 });
   }, 1000);
   assert.equal(result.state, "completed");
-  assert.equal(seen.length, 0, "no request is sent that cannot fit");
-  assert.deepEqual(events.filter(({ type }) => type === "decision").map(({ reason }) => reason), ["context_window"]);
+  assert.deepEqual(seen, [["a", "b"], ["huge"]]);
+  assert.deepEqual(events.filter(({ type }) => type === "decision").map(({ reason }) => reason), ["model"]);
+});
+
+const providerOverflow = { ...nativeResult({}), usage: undefined, stopReason: "error" as const,
+  errorMessage: 'System One API error (400): {"detail":{"error_type":"max_tokens_exceeded"}}' };
+
+test("Pi's TypeSafe adapter retries an indivisible rejected request once with extended context", async t => {
+  const model = TYPESAFE_CLASSIFIER_MODELS["jev-latest"];
+  const headers: (string | null)[] = [];
+  let rejectExtended = false;
+  const adapter = host();
+  const registry = adapter.registry!;
+  t.mock.method(registry, "findOfType", () => model);
+  t.mock.method(registry, "classify", (_model: unknown, context: ClassifierContext, options?: ModelsClassifierOptions) => classifyTypeSafe(model, context, { ...options,
+    apiKey: "offline-test", fetch: async (url, init) => {
+      const request = new Request(url, init);
+      const extended = request.headers.get("TypeSafe-Danger-Zone-Long-Context");
+      headers.push(extended);
+      const body = await request.json() as { state: { candidates: typeof candidates } };
+      assert.deepEqual(body.state.candidates, candidates.slice(0, 1));
+      if (!extended || rejectExtended) return Response.json({ detail: { error_type: "max_tokens_exceeded" } }, { status: 400 });
+      return Response.json({ answers: { item_0: { type: "noul", noul: 0.8 } } });
+    } }));
+  const { result } = await fixture(t, async run => {
+    const rank = createDecisionRanker(adapter, run, { ...nativePolicy, model, maxCalls: undefined })!;
+    assert.deepEqual(await rank("file_relevance", query, candidates.slice(0, 1), signal), { a: 0.8 });
+    rejectExtended = true;
+    await assert.rejects(rank("file_relevance", "another task", candidates.slice(0, 1), signal), /max_tokens_exceeded/);
+  });
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  assert.deepEqual(headers, [null, "true", null, "true"]);
+});
+
+test("a caller's explicit request budget applies to provider-driven splits", async t => {
+  const { result, events } = await fixture(t, async run => {
+    const rank = createDecisionRanker(host(() => providerOverflow), run, { ...nativePolicy, maxCalls: 1 })!;
+    assert.deepEqual(await rank("context_relevance", query, candidates, signal), {});
+  });
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  assert.equal(events.filter(e => e.type === "inference_start").length, 1);
+  assert.equal(events.find(e => e.type === "decision")?.reason, "call_limit");
+});
+
+test("provider token overflow splits only rejected groups and caches the complete scores", async t => {
+  const many = ["a", "b", "c", "d", "e"].map((id, i) => ({ id, text: String(i / 10) }));
+  const seen: string[][] = [];
+  const adapter = host(context => {
+    const group = context.state.candidates as typeof many;
+    seen.push(group.map(c => c.id));
+    if (group.length > 2) return providerOverflow;
+    return nativeResult(Object.fromEntries(group.map((c, i) => [`item_${i}`, { type: "bool", probability: Number(c.text) }])));
+  });
+  let requests = 0;
+  const { result, events } = await fixture(t, async run => {
+    const rank = createDecisionRanker(adapter, run, { ...nativePolicy, maxCalls: undefined })!;
+    for (let i = 0; i < 2; i++)
+      assert.deepEqual(await rank("file_relevance", query, many, signal, undefined, { onRequest() { requests++; } }),
+        { a: 0, b: 0.1, c: 0.2, d: 0.3, e: 0.4 });
+  });
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  assert.deepEqual(seen, [["a", "b", "c", "d", "e"], ["a", "b", "c"], ["a", "b"], ["c"], ["d", "e"]]);
+  assert.equal(requests, seen.length);
+  assert.equal(events.filter(e => e.type === "inference_end").length, seen.length);
+  assert.equal(events.find(e => e.reason === "model")?.requests, seen.length);
 });
 
 test("a failed decision request is an infrastructure error, never a silent heuristic fallback", async (t) => {

@@ -75,6 +75,8 @@ def derived_package(release, destination, reviewed):
             or task.config.verifier.explicit_phase_policy().network_mode.value != "no-network"
             or task.config.environment.network_mode.value != "allowlist"):
         raise ValueError("The derived package changed the reviewed verification contract")
+    if sha(task.instruction.encode()) != reviewed["instructionSha256"]:
+        raise ValueError("Harbor's instruction differs from the reviewed task instruction")
     return task, checksum
 
 

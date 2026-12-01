@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -49,7 +50,8 @@ class ChungusPi(Pi):
     capabilities = AgentCapabilities(reasoning_effort=True, base_url=True)
 
     def __init__(self, *args, package_root, version_label, calls, task_id=TASK_ID, base_commit=BASE,
-                 mode="pi-task-driven", condition=None, config_file=None, decision_key_env=None, **kwargs):
+                 mode="pi-task-driven", condition=None, config_file=None, decision_key_env=None,
+                 map_builder=None, repository=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.package_root = Path(package_root).resolve()
         self.version_label = version_label
@@ -59,6 +61,12 @@ class ChungusPi(Pi):
         self.mode = mode
         self.condition = condition or mode
         self.config_text = None if config_file is None else Path(config_file).read_text()
+        self.map_builder = map_builder
+        self.repository = repository
+        if (map_builder is None) != (repository is None) or (map_builder is not None and config_file is None):
+            raise ValueError("An in-trial map requires the reviewed repository and mapped configuration")
+        if map_builder is not None and not re.fullmatch(r"none|openai/[A-Za-z0-9_.-]+", map_builder):
+            raise ValueError("Select an OpenAI builder or none for the Harbor trial")
         # Only this one extra credential (the decision model's) is forwarded into the trial.
         self.decision_key_env = decision_key_env
         if not mode.startswith("pi-") or (decision_key_env is not None and not decision_key_env.endswith("_API_KEY")):
@@ -69,7 +77,7 @@ class ChungusPi(Pi):
         if calls is not None and (type(calls) is not int or calls < 1):
             raise ValueError("A model-call budget, if given, must be a positive integer")
         scope_bytes = (self.package_root / "research/round2/benchmark/swe-rebench-control-cohort.json").read_bytes()
-        if hashlib.sha256(scope_bytes).hexdigest() != "e5896a29596d4ce412fa22a8aaf057a9ceeab64d29d448fd3c401277b8adaf8d":
+        if hashlib.sha256(scope_bytes).hexdigest() != "bde5dbaa38d029b52547a3a52e5b67e4254094c0728b3a98eb136a89c6b2c995":
             raise ValueError("Reviewed task scope changed")
         scope = json.loads(scope_bytes)
         self.task = next((row for row in scope["tasks"] if row["id"] == task_id), None)
@@ -103,7 +111,7 @@ class ChungusPi(Pi):
                     f" && cd {shlex.quote(REMOTE)} && bun install --frozen-lockfile --ignore-scripts")
 
     async def run(self, instruction, environment, context):
-        if hashlib.sha256(instruction.encode()).hexdigest() != self.task["statementSha256"]:
+        if hashlib.sha256(instruction.encode()).hexdigest() != self.task["instructionSha256"]:
             raise ValueError("Instruction differs from the reviewed task statement")
         repo = (await self.exec_as_agent(environment, command="git rev-parse --show-toplevel")).stdout.strip()
         if not repo.startswith("/") or not repo or "\n" in repo:
@@ -120,6 +128,7 @@ class ChungusPi(Pi):
                 "--output", f"{REMOTE}/runs", "--logs", log_dir, "--version", self.version_label,
                 "--task-id", self.task["id"], "--base", self.base_commit, "--mode", self.mode, "--condition", self.condition,
                 *([] if self.config_text is None else ["--config", f"{REMOTE}/condition.json"]),
+                *([] if self.map_builder is None else ["--map-builder", self.map_builder, "--repository", self.repository]),
                 *([] if self.calls is None else ["--calls", str(self.calls)]), "--live"]
         # Harbor resolves the main provider credential through its agent auth flow; the decision
         # model's key comes from the runner's environment. No credential is written to a file.
@@ -131,9 +140,11 @@ class ChungusPi(Pi):
             env[self.decision_key_env] = key
         await self.exec_as_agent(environment, command=". ~/.nvm/nvm.sh; " + shlex.join(args), cwd=repo, env=env)
         patch = shlex.quote(f"{log_dir}/chungus-candidate.patch")
+        # Working tree only, as standalone Pi's edits are: the verifier's `git ls-files --error-unmatch`
+        # reads the index to decide whether a file at a new test path is deleted before the test patch.
         await self.exec_as_agent(environment, cwd=repo, command=(
             f"test \"$(git rev-parse --verify HEAD)\" = {self.base_commit} && "
-            f"if test -s {patch}; then git apply --check --index -- {patch} && git apply --index -- {patch}; fi"
+            f"if test -s {patch}; then git apply --check -- {patch} && git apply -- {patch}; fi"
         ))
         # Harbor now runs the unchanged official verifier.
 
@@ -146,6 +157,11 @@ class ChungusPi(Pi):
                 receipt.get("thinking"), receipt.get("budgetCalls"), receipt.get("version")) != (
                 self.task["id"], self.base_commit, self.condition, self.mode, MODEL, "medium", self.calls, self.version_label):
             raise ValueError("Chungus usage receipt identity changed")
+        map_build = receipt.get("mapBuild")
+        if map_build is not None and (map_build.get("builder"), map_build.get("repository")) != (self.map_builder, self.repository):
+            raise ValueError("Chungus usage receipt map builder or repository changed")
+        if self.map_builder is not None and receipt.get("state") == "completed" and map_build is None:
+            raise ValueError("Mapped trial finished without its map build receipt")
         context.metadata = {**(context.metadata or {}), "chungus": receipt}
         usage = receipt.get("usage")
         if not isinstance(usage, dict):

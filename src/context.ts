@@ -11,10 +11,24 @@ export interface ContextPolicy {
   readonly minScore: number;
 }
 
+export interface ContextArtifactOrigin {
+  readonly role: string;
+  readonly revision: string;
+  readonly taskId?: string;
+  readonly source?: {
+    readonly path: string;
+    readonly startLine: number;
+    readonly endLine: number;
+    readonly sha256: string;
+    readonly quote: string;
+  };
+}
+
 export interface ContextArtifact {
   readonly id: string;
   readonly text: string;
   readonly semanticText?: string;
+  readonly origin?: ContextArtifactOrigin;
 }
 
 export type ContextRanker = (purpose: "context_relevance" | "context_compaction", query: string,
@@ -29,8 +43,9 @@ export interface ContextProjection {
   readonly projectedChars: number;
 }
 
-export function contextArtifact(text: string, semanticText?: string): ContextArtifact {
-  return { id: createHash("sha256").update(text).digest("hex"), text, ...(semanticText === undefined ? {} : { semanticText }) };
+export function contextArtifact(text: string, semanticText?: string, origin?: ContextArtifactOrigin): ContextArtifact {
+  return { id: createHash("sha256").update(text).digest("hex"), text,
+    ...(semanticText === undefined ? {} : { semanticText }), ...(origin === undefined ? {} : { origin }) };
 }
 
 function distinct(artifacts: readonly ContextArtifact[]): ContextArtifact[] {
@@ -62,7 +77,9 @@ function relevance(query: string, candidates: readonly ContextArtifact[]): { art
   const wanted = terms(query);
   return candidates.map((artifact, index) => {
     const exact = query.includes(artifact.id);
-    return { artifact, exact, score: exact ? 1 : overlap(wanted, artifact.semanticText ?? artifact.text), index };
+    const text = artifact.semanticText ?? artifact.text;
+    const source = artifact.origin?.source;
+    return { artifact, exact, score: exact ? 1 : overlap(wanted, source ? `${source.path} ${text}` : text), index };
   }).sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score || b.index - a.index);
 }
 

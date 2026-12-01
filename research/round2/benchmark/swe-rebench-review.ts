@@ -8,7 +8,7 @@ export const SWEREBENCH_PUBLISHED_TASKS = 111;
 // The pinned July release declares 10 GiB of storage per task. Candidate
 // artifacts may use that allocation rather than the metadata-file size cap.
 export const SWEREBENCH_WORKSPACE_AUDIT_SHA256 = "0005e4597e2730157a2991332c846425f5be1a347c18ab826d1d38dd2cfd23f2";
-export const SWEREBENCH_CONTROL_COHORT_SHA256 = "e5896a29596d4ce412fa22a8aaf057a9ceeab64d29d448fd3c401277b8adaf8d";
+export const SWEREBENCH_CONTROL_COHORT_SHA256 = "bde5dbaa38d029b52547a3a52e5b67e4254094c0728b3a98eb136a89c6b2c995";
 // Model identity and cutoff are research inputs, not a reasoning-level policy.
 // Only identities with independently established cutoffs may be used for
 // confirmatory claims. Additional reviewed model identities can be added here.
@@ -163,7 +163,7 @@ export function bindSweRebenchWorkspaceAudit(rawSnapshot: unknown, auditBytes: B
   const controls = new Map<string, Record<string, unknown>>();
   for (const value of scope.tasks) {
     const row = record(value, "control task"), id = safeId(row.id), source = sourceById.get(id);
-    if (!source || controls.has(id) || !["taskSha256", "statementSha256", "verifierSha256", "harborTaskChecksum", "harborTaskName", "image"]
+    if (!source || controls.has(id) || !["taskSha256", "statementSha256", "instructionSha256", "verifierSha256", "harborTaskChecksum", "harborTaskName", "image"]
         .every(key => row[key] === source[key])) throw new Error("Control cohort differs from the inspected task");
     digest(row.offlineTaskChecksum, "offline task checksum");
     digest(row.offlineTaskSha256, "offline task package");

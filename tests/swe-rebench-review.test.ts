@@ -213,6 +213,9 @@ test("actual pinned source metadata finds every control candidate compatible wit
   assert.deepEqual(result.summary, { controlCandidates: 24, metadataCompatible: 24, incompatible: 0, unknown: 0,
     additionalCompatible: 6, compatibleRepositories: 15, audited: 30 });
   assert.throws(() => bindSweRebenchWorkspaceAudit(source, Buffer.from("{}"), scopeBytes), /changed/);
+  const changed = structuredClone(source);
+  Object.assign(changed.tasks.find(t => byId.has(t.id))!, { instructionSha256: "0".repeat(64) });
+  assert.throws(() => bindSweRebenchWorkspaceAudit(changed, auditBytes, scopeBytes), /Control cohort differs/);
   source.tasks[0]!.baseCommit = "0".repeat(40);
   assert.throws(() => bindSweRebenchWorkspaceAudit(source, auditBytes, scopeBytes), /base commit differs/);
 });

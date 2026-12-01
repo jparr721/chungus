@@ -1,19 +1,22 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { thinkingLevels } from "../src/config.ts";
 import { launch, locateRun } from "../src/application.ts";
 import type { RunHandle } from "../src/run.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import { cancelRun, inspectRun, readStatus } from "../src/storage/runs.ts";
-import { inspectSweRebenchInventory, startNativeSmokeBenchmark, startSweRebenchControls, startNativeHarborDiagnostic, startNativeHarborBenchmark, HARBOR_BENCHMARK, HARBOR_DIAGNOSTIC, isVersionLabel, LCB_SMOKE } from "./native-benchmark.ts";
-import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborDiagnosticHandle } from "./native-benchmark.ts";
+import { inspectSweRebenchInventory, startNativeSmokeBenchmark, startSweRebenchControls, startNativeHarborDiagnostic, startNativeHarborBenchmark, resumeNativeHarborBenchmark, HARBOR_BENCHMARK, HARBOR_DIAGNOSTIC, isVersionLabel, LCB_SMOKE } from "./native-benchmark.ts";
+import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborDiagnosticHandle, HarborSystemControlOptions } from "./native-benchmark.ts";
 import { candidateFilename } from "../src/benchmark.ts";
 import type { BenchmarkProgress } from "../src/benchmark.ts";
 import { readActiveBenchmarkUsage } from "../src/benchmark-telemetry.ts";
 import type { LiveRunUsage } from "../src/benchmark-telemetry.ts";
 import { clearBenchmarkView, renderBenchmarkFinal, renderBenchmarkView, showBenchmarkView } from "./benchmark-view.ts";
+import { builderKey, modelParts } from "../src/system-control/paths.ts";
+import { startMapCommand } from "./system-control.ts";
 import { reviewSweRebenchDirectory } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 function wordsOf(input: string): string[] {
@@ -37,6 +40,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
   startControls?: typeof startSweRebenchControls;
   startDiagnostic?: typeof startNativeHarborDiagnostic;
   startBenchmarkFull?: typeof startNativeHarborBenchmark;
+  startBenchmarkResume?: typeof resumeNativeHarborBenchmark;
   reviewSweRebench?: typeof reviewSweRebenchDirectory } = {}): void {
   const beginBenchmark = dependencies.startBenchmark ?? startNativeSmokeBenchmark;
   let active: RunHandle | undefined;
@@ -64,7 +68,9 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       const message = checkpoint ? `Chungus exhausted its budget. Frozen candidate at ${
         join(result.directory, "attempts", "initial", "candidate", candidateFilename(result.mode))}`
         : `Chungus ${result.state}. Artifacts at ${result.directory}`;
-      ctx.ui.notify(message, result.state === "completed" ? "info" : "warning");
+      const artifact = summary.mapPath ?? summary.reportPath;
+      ctx.ui.notify(result.state === "completed" && typeof artifact === "string" ? `System Control finished. Artifact: ${artifact}` : message,
+        result.state === "completed" ? "info" : "warning");
     }, (error: unknown) => {
       if (!shutdown) ctx.ui.notify(error instanceof Error ? error.message : "Chungus failed", "error");
     }).finally(() => {
@@ -149,18 +155,45 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
   /** Every reviewed task × standalone Pi and every Chungus configuration × attempts. */
   async function startFullBenchmark(args: string, ctx: ExtensionCommandContext) {
     if (!lunaSelected(ctx, "the full benchmark", "The benchmark")) return;
-    const usage = `Use /chungus benchmark swe-rebench full [--attempts N] [--parallel N] [--version LABEL] (defaults: ${HARBOR_BENCHMARK.attempts} attempts, ${HARBOR_BENCHMARK.parallel} at a time)`;
+    const usage = `Use /chungus benchmark swe-rebench full [--attempts N] [--parallel N] [--version LABEL] [--map-builder provider/model|none [--handoff-tokens N] [--all-conditions]] (defaults: ${HARBOR_BENCHMARK.attempts} attempts, ${HARBOR_BENCHMARK.parallel} at a time)`;
     await launching(ctx, "Harbor benchmark failed to start", async () => {
-      let values: { attempts?: string; parallel?: string; version?: string };
+      let values: { attempts?: string; parallel?: string; version?: string; "map-builder"?: string; "map-variant"?: string;
+        "map-maintainer"?: string; "map-maintainer-thinking"?: string;
+        "handoff-tokens"?: string; "all-conditions"?: boolean };
       try {
         ({ values } = parseArgs({ args: wordsOf(args),
-          options: { attempts: { type: "string" }, parallel: { type: "string" }, version: { type: "string" } }, strict: true }));
+          options: { attempts: { type: "string" }, parallel: { type: "string" }, version: { type: "string" },
+            "map-builder": { type: "string" }, "map-variant": { type: "string" }, "map-maintainer": { type: "string" },
+            "map-maintainer-thinking": { type: "string" },
+            "handoff-tokens": { type: "string" }, "all-conditions": { type: "boolean" } }, strict: true }));
       } catch { ctx.ui.notify(usage, "warning"); return; }
       const attempts = values.attempts === undefined ? HARBOR_BENCHMARK.attempts : Number(values.attempts);
       const parallel = values.parallel === undefined ? HARBOR_BENCHMARK.parallel : Number(values.parallel);
       const version = values.version ?? defaultVersion();
       if (!Number.isSafeInteger(attempts) || attempts < 1 || !Number.isSafeInteger(parallel) || parallel < 1 || !isVersionLabel(version)) {
         ctx.ui.notify(usage, "warning"); return;
+      }
+      const builder = values["map-builder"], variant = values["map-variant"], maintainer = values["map-maintainer"];
+      const effort = values["map-maintainer-thinking"];
+      const handoff = values["handoff-tokens"], allConditions = values["all-conditions"];
+      if (!builder && [variant, maintainer, effort, handoff, allConditions].some(value => value !== undefined))
+        throw new Error("Map options require --map-builder");
+      const handoffTokens = handoff === undefined ? undefined : Number(handoff);
+      if (handoff !== undefined && (!/^\d+$/.test(handoff) || !Number.isSafeInteger(handoffTokens)))
+        throw new Error("Use a nonnegative integer for --handoff-tokens");
+      if (variant !== undefined && variant !== "plain" && variant !== "criticality")
+        throw new Error("Use --map-variant plain or criticality");
+      const thinkingLevel = thinkingLevels.find(level => level === effort);
+      if (effort !== undefined && (!maintainer || !thinkingLevel))
+        throw new Error("Use a supported thinking level with --map-maintainer");
+      let systemControl: HarborSystemControlOptions | undefined;
+      if (builder !== undefined) {
+        builderKey(builder);
+        const maintain = maintainer === undefined ? undefined : modelParts(maintainer);
+        if (maintain && maintain[0] !== "openai") throw new Error("Harbor map maintenance uses an OpenAI model");
+        systemControl = { builder, ...(variant === undefined ? {} : { variant }),
+          ...(maintain === undefined ? {} : { maintain: { provider: maintain[0], id: maintain[1], ...(thinkingLevel ? { thinkingLevel } : {}) } }),
+          ...(handoffTokens === undefined ? {} : { handoffTokens }), ...(allConditions ? { allConditions } : {}) };
       }
       // Both keys come from Pi's own logins (/login and /login typesafe); they reach only the paid phase.
       const apiKey = await ctx.modelRegistry.getApiKeyForProvider(HARBOR_DIAGNOSTIC.provider);
@@ -172,12 +205,36 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
         hint: "Every configuration vs standalone Pi · use /chungus-cancel to stop.", kind: "swe-rebench-benchmark",
         finished: report => `Benchmark finished. Report: ${report}`, failed: "Harbor benchmark failed" },
       async onStage => (dependencies.startBenchmarkFull ?? startNativeHarborBenchmark)({ version, attempts, parallel, apiKey, decisionKey, onStage,
+        ...(systemControl ? { systemControl } : {}),
         confirm: async plan => !shutdown && await ctx.ui.confirm("Run the full SWE-rebench benchmark?",
           `Model: openai/gpt-6-luna · medium · decision model typesafe/jev-latest\nVersion: ${version}\n` +
-          `${plan.tasks} reviewed tasks × ${plan.conditions} configurations (standalone Pi and every Chungus configuration) × ` +
+          (systemControl ? `In-trial map builder: ${systemControl.builder} · ${systemControl.variant ?? "plain"} variant. Up to ${plan.mapBuilds} repository maps.\n` : "") +
+          `${plan.tasks} reviewed tasks × ${plan.conditions} configurations × ` +
           `${plan.attempts} attempts = ${plan.trials} trials, ${parallel} at a time.\n` +
           "The official no-model controls run first; tasks that fail them are left out, so the paid count can only be lower. " +
           "There is no turn, time or dollar limit; each trial runs until it finishes. Proceed only with provider spending approval.") }));
+    });
+  }
+
+  async function resumeFullBenchmark(args: string, ctx: ExtensionCommandContext, retryErrors = false) {
+    if (!lunaSelected(ctx, "the benchmark", "The benchmark")) return;
+    await launching(ctx, "Harbor benchmark failed to resume", async () => {
+      const { values, positionals } = parseArgs({ args: wordsOf(args), options: { parallel: { type: "string" } },
+        strict: true, allowPositionals: true });
+      const parallel = values.parallel === undefined ? undefined : Number(values.parallel);
+      if (positionals.length > 1 || (parallel !== undefined && (!Number.isSafeInteger(parallel) || parallel < 1)))
+        throw new Error(`Use /chungus benchmark swe-rebench ${retryErrors ? "retry-errors" : "resume"} [DIR] [--parallel N]`);
+      const directory = positionals[0] === undefined ? undefined : resolve(ctx.cwd, positionals[0]);
+      const apiKey = await ctx.modelRegistry.getApiKeyForProvider(HARBOR_DIAGNOSTIC.provider);
+      const decisionKey = await ctx.modelRegistry.getApiKeyForProvider("typesafe");
+      await trackHarborRun(ctx, { stage: "Checking the benchmark for resumption (no model calls)",
+        status: "Chungus · SWE-rebench benchmark", hint: "Use /chungus-cancel to stop.", kind: "swe-rebench-benchmark",
+        finished: report => `Benchmark finished. Report: ${report}`, failed: "Harbor benchmark failed" },
+      onStage => (dependencies.startBenchmarkResume ?? resumeNativeHarborBenchmark)({ directory, parallel, apiKey, decisionKey, onStage, retryErrors,
+        confirm: async plan => !shutdown && (retryErrors || plan.selectionSha256
+          ? await ctx.ui.confirm("Retry confirmed Chungus errors?", `${plan.remaining} confirmed failed attempts will run with the repaired implementation, up to ${plan.parallel} at a time. Original grades are preserved.`)
+          : await ctx.ui.confirm("Resume the SWE-rebench benchmark?",
+            `Version: ${plan.version}\n${plan.controlsPending ? "Finish the no-model controls, then run up to " : ""}${plan.remaining} remaining trials, ${plan.parallel} at a time. Proceed only with provider spending approval.`)) }));
     });
   }
 
@@ -209,6 +266,8 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
   async function startBenchmark(raw: string, ctx: ExtensionCommandContext) {
     if (active || activeBenchmark || activeControls || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
     if (/^swe-rebench full(?:\s|$)/.test(raw.trim())) return startFullBenchmark(raw.trim().slice("swe-rebench full".length), ctx);
+    if (/^swe-rebench resume(?:\s|$)/.test(raw.trim())) return resumeFullBenchmark(raw.trim().slice("swe-rebench resume".length), ctx);
+    if (/^swe-rebench retry-errors(?:\s|$)/.test(raw.trim())) return resumeFullBenchmark(raw.trim().slice("swe-rebench retry-errors".length), ctx, true);
     if (/^swe-rebench run(?:\s|$)/.test(raw.trim())) return startPairedDiagnostic(raw.trim().slice("swe-rebench run".length), ctx);
     if (raw.trim() === "swe-rebench controls") {
       if (!ctx.hasUI) { ctx.ui.notify("Start Harbor controls from interactive Pi.", "warning"); return; }
@@ -275,7 +334,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       return;
     }
     if (raw.trim() !== "livecodebench smoke") {
-      ctx.ui.notify("Use /chungus benchmark swe-rebench full for the full benchmark, swe-rebench run for the one-task paired diagnostic, swe-rebench controls for no-model controls, or swe-rebench for readiness. LiveCodeBench smoke is diagnostic only.", "info");
+      ctx.ui.notify("Use /chungus benchmark swe-rebench full for the full benchmark, swe-rebench resume to continue a cancelled benchmark, swe-rebench run for the one-task paired diagnostic, swe-rebench controls for no-model controls, or swe-rebench for readiness. LiveCodeBench smoke is diagnostic only.", "info");
       return;
     }
     if (!ctx.hasUI || !ctx.model) { ctx.ui.notify("Select a model in interactive Pi before starting the benchmark.", "warning"); return; }
@@ -358,8 +417,22 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       const text = raw.trim();
       if (/^benchmark(?:\s|$)/.test(text)) return startBenchmark(text.slice("benchmark".length), ctx);
       if (active || activeBenchmark || activeControls || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
+      if (/^map(?:\s|$)/.test(text)) {
+        await launching(ctx, "System Control failed to start", async () => {
+          const handle = await startMapCommand(wordsOf(text.slice("map".length)), ctx);
+          if (!handle) return;
+          if (shutdown) handle.cancel();
+          else {
+            recentBenchmark = undefined; recentControls = undefined; recentDiagnostic = undefined;
+            attach(handle, ctx);
+          }
+        });
+        return;
+      }
       if (!raw.trim()) {
         ctx.ui.notify("For the full SWE-rebench benchmark, run /chungus benchmark swe-rebench full.\n" +
+          "To continue a cancelled benchmark, run /chungus benchmark swe-rebench resume [DIR].\n" +
+          "To retry confirmed Chungus errors, run /chungus benchmark swe-rebench retry-errors [DIR].\n" +
           "For the one-task paired diagnostic, run /chungus benchmark swe-rebench run.\n" +
           "For the readiness review, run /chungus benchmark swe-rebench.\n" +
           "For a repository task, run /chungus --config FILE --live --allow-private-repo -- TASK.\n" +
