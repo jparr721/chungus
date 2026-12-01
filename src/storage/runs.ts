@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { constants, existsSync } from "node:fs";
+import { mkdir, open, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { resolve, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Mode } from "../config.ts";
 
@@ -23,6 +23,26 @@ export function sha256(data: string | Buffer): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
+/** Hash large artifacts without buffering their contents or following a link. */
+export async function sha256File(path: string, maxBytes = Infinity): Promise<string> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.size > maxBytes) throw new Error("Artifact exceeds its storage budget");
+    const hash = createHash("sha256");
+    let bytes = 0;
+    for await (const chunk of file.createReadStream({ autoClose: false })) {
+      bytes += chunk.length;
+      if (bytes > info.size) throw new Error("Artifact changed while hashing");
+      hash.update(chunk);
+    }
+    if (bytes !== info.size) throw new Error("Artifact changed while hashing");
+    return hash.digest("hex");
+  } finally {
+    await file.close();
+  }
+}
+
 export function defaultRepositoryOutput(): string {
   return join(homedir(), ".cache", "chungus", "runs");
 }
@@ -33,7 +53,23 @@ export async function atomicWrite(path: string, contents: string | Buffer): Prom
   await rename(part, path);
 }
 
-function json(value: unknown): string {
+/** Throws `message` unless `path`, which need not exist yet, resolves outside `root` (a real path): the
+ * nearest existing ancestor's links are followed, so a link into the repository is still inside it. */
+export async function assertOutside(path: string, root: string, message: string): Promise<void> {
+  const target = resolve(path);
+  for (let existing = target; ; existing = dirname(existing)) {
+    const actual = await realpath(existing).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (actual === undefined) continue;
+    const distance = relative(root, resolve(actual, relative(existing, target)));
+    if (!isAbsolute(distance) && distance !== ".." && !distance.startsWith("../") && !distance.startsWith("..\\")) throw new Error(message);
+    return;
+  }
+}
+
+export function json(value: unknown): string {
   return JSON.stringify(value, null, 2) + "\n";
 }
 

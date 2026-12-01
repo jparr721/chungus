@@ -1,10 +1,13 @@
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentInitialState, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, getSupportedThinkingLevels, retryDelayMs } from "@earendil-works/pi-ai";
 import type { Api, AssistantMessageEventStream, Context, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import type { ModelPolicy, ModelSpec } from "../config.ts";
-import { describePiReply } from "../decision.ts";
+import { estimateRequestTokens, fitContextWindow } from "../context.ts";
+import { describePiReply, redactCredentials } from "../decision.ts";
+import { abortableDelay, isTransientFailure, PI_RECOVERY } from "../provider-recovery.ts";
+import type { ProviderRecovery } from "../provider-recovery.ts";
 import type { RunContext } from "../run.ts";
 
 export { describePiReply } from "../decision.ts";
@@ -77,7 +80,8 @@ function validateProjection(original: Context, projected: Context): boolean {
   return changed;
 }
 
-export function createPiRoleRunner(host: PiSession, run: RunContext, models?: ModelPolicy, disableRetries = false): RunRole {
+export function createPiRoleRunner(host: PiSession, run: RunContext, models?: ModelPolicy, disableRetries = false,
+  recovery: ProviderRecovery = PI_RECOVERY): RunRole {
   return async (input) => {
     const roleSignal = AbortSignal.any([run.signal, input.signal]);
     roleSignal.throwIfAborted();
@@ -113,6 +117,15 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
             projected = await input.projectContext(structuredClone(context), signal);
             changed = validateProjection(context, projected);
           }
+          // Like Pi's auto-compaction trigger: only a request that would overflow the window is changed.
+          const fitted = await fitContextWindow(projected.messages, model.contextWindow, signal,
+            estimateRequestTokens([projected.systemPrompt ?? "", projected.tools ?? []]));
+          if (fitted.changed) {
+            projected = { ...projected, messages: [...fitted.messages] };
+            changed = true;
+            run.store.event("context_window_guard", { role: input.role, contextWindow: model.contextWindow,
+              beforeTokens: fitted.beforeTokens, afterTokens: fitted.afterTokens });
+          }
           signal.throwIfAborted();
         } catch (error) {
           // Agent can turn a StreamFn failure into an error message. Retain the original gate/cancellation error.
@@ -129,11 +142,15 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
                 ...(changed ? { disableContinuation: true } : {}) });
               resolve(stream);
               return await stream.result();
-            } catch {
+            } catch (error) {
               signal.throwIfAborted();
-              throw new Error("Pi model request failed");
+              const detail = error instanceof Error && error.message ? `: ${redactCredentials(error.message)}` : "";
+              throw new Error(`Pi model request failed${detail}`);
             }
-          }, (message) => ({ ...describePiReply(message, model.cost), requestedThinkingLevel: selected.thinkingLevel })).then(() => {}, (error: unknown) => {
+          }, (message) => ({ ...describePiReply(message, model.cost), requestedThinkingLevel: selected.thinkingLevel,
+            // A failed provider stream with no usage receipt is infrastructure,
+            // not a successfully graded model budget cutoff.
+            transportFailure: message.stopReason === "error" || message.stopReason === "aborted" })).then(() => {}, (error: unknown) => {
             dispatchFailure = { error };
             reject(error);
           });
@@ -146,11 +163,31 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
       roleSignal.throwIfAborted();
       await agent.prompt(portable(input.prompt));
       await settlement;
+      // Consecutive transient failures, reset by any successful reply in between, as in Pi's AgentSession.
+      for (let failures = 0, from = 0; ;) {
+        roleSignal.throwIfAborted();
+        if (dispatchFailure) throw dispatchFailure.error;
+        const messages = agent.state.messages;
+        const failed = messages.at(-1);
+        if (failed?.role !== "assistant" || !isTransientFailure(failed, selected.model.contextWindow)) break;
+        if (messages.slice(from, -1).some((message) => message.role === "assistant" && message.stopReason !== "error")) failures = 0;
+        if (++failures > recovery.maxRetries) break;
+        const delayMs = retryDelayMs(recovery, failures);
+        run.store.event("provider_retry", { role: input.role, attempt: failures, maxRetries: recovery.maxRetries, delayMs,
+          errorMessage: failed.errorMessage ? redactCredentials(failed.errorMessage) : null });
+        await abortableDelay(delayMs, roleSignal);
+        // Keep the failed request's receipt, but never send the failed reply back to the model.
+        agent.state.messages = messages.slice(0, -1);
+        from = agent.state.messages.length;
+        await agent.continue();
+        await settlement;
+      }
       roleSignal.throwIfAborted();
-      if (dispatchFailure) throw dispatchFailure.error;
       const reply = agent.state.messages.findLast((message) => message.role === "assistant");
       if (!reply || reply.role !== "assistant" || reply.stopReason === "error" || reply.stopReason === "aborted") {
-        throw new Error("Pi role did not settle with a usable response");
+        // Keep the provider's own explanation (e.g. a 401 or a blocked connection) for diagnosis.
+        const detail = reply?.role === "assistant" && reply.errorMessage ? `: ${redactCredentials(reply.errorMessage)}` : "";
+        throw new Error(`Pi role did not settle with a usable response${detail}`);
       }
       return reply.content.flatMap((content) => content.type === "text" ? [content.text] : []).join("").trim();
     } finally {

@@ -5,9 +5,11 @@ import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
 import type { AssistantMessage, ClassifierContext, ClassifierResult, Context, ModelsClassifierOptions, ModelsSimpleStreamOptions, Usage } from "@earendil-works/pi-ai";
+import { classify as classifyTypeSafe } from "@earendil-works/pi-ai/api/typesafe-system-one";
+import { TYPESAFE_CLASSIFIER_MODELS } from "@earendil-works/pi-ai/providers/typesafe.models";
 import type { DecisionPolicy } from "../src/config.ts";
 import { parseConfig } from "../src/config.ts";
-import { createDecisionRanker, describePiReply, describeUsage } from "../src/decision.ts";
+import { chooseEffort, createDecisionRanker, describePiReply, describeUsage, prefers } from "../src/decision.ts";
 import { contextArtifact, lexicalScores, selectContext } from "../src/context.ts";
 import type { PiSession } from "../src/pi/session.ts";
 import type { RunContext } from "../src/run.ts";
@@ -228,4 +230,193 @@ test("cancellation and invalid input IDs stop before dispatch", async (t) => {
   });
   assert.equal(result.state, "completed");
   assert.equal(events.filter(({ type }) => type === "inference_start").length, 0);
+});
+
+// The estimate for initial packing comes from the model catalog.
+function windowedHost(contextWindow: number, seen: string[][]): PiSession {
+  const adapter = host((context) => {
+    const ids = (context.state.candidates as { id: string }[]).map(({ id }) => id);
+    seen.push(ids);
+    return nativeResult(Object.fromEntries(ids.map((_, i) => [`item_${i}`, { type: "bool" as const, probability: 0.75 }])));
+  });
+  const registry = adapter.registry!;
+  const findOfType = registry.findOfType.bind(registry);
+  return { ...adapter, registry: { ...registry,
+    findOfType: (type: string, provider: string, id: string) => {
+      const model = findOfType(type as "classifier", provider, id);
+      return model && { ...model, contextWindow };
+    } } } as unknown as PiSession;
+}
+
+test("a decision larger than one request is split across requests that each fit the classifier window", async (t) => {
+  const many = Array.from({ length: 80 }, (_, i) => ({ id: `c${i}`, text: `observation ${i} `.repeat(40) }));
+  const seen: string[][] = [];
+  const { result, events } = await fixture(t, async (run) => {
+    const rank = createDecisionRanker(windowedHost(8000, seen), run, { ...nativePolicy, maxCalls: undefined })!;
+    const scores = await rank("context_relevance", query, many, signal);
+    assert.deepEqual(Object.keys(scores), many.map(({ id }) => id), "every candidate is scored by the model");
+    assert.ok(Object.values(scores).every((value) => value === 0.75));
+  }, 1000);
+  assert.equal(result.state, "completed");
+  assert.ok(seen.length > 1, "the decision needed more than one request");
+  assert.deepEqual(seen.flat(), many.map(({ id }) => id), "each candidate is asked about exactly once, in order");
+  assert.deepEqual(events.filter(({ type }) => type === "decision").map(({ reason }) => reason), ["model"]);
+});
+
+test("decisions have no call cap unless one is configured", async (t) => {
+  const seen: string[][] = [];
+  const { result, events } = await fixture(t, async (run) => {
+    const rank = createDecisionRanker(windowedHost(64_000, seen), run, parseConfig({ research: {
+      decision: { mode: "native-classifier", model: { provider: "fixture", id: "native" } } } }).research!.decision)!;
+    for (let i = 0; i < 40; i++) await rank("next_action", `query ${i}`, candidates, signal);
+  }, 1000);
+  assert.equal(result.state, "completed");
+  assert.equal(seen.length, 40);
+  assert.ok(events.filter(({ type }) => type === "decision").every(({ reason }) => reason === "model"));
+});
+
+test("a native classifier gets to score even a singleton beyond the local token estimate", async (t) => {
+  const seen: string[][] = [];
+  const { result, events } = await fixture(t, async (run) => {
+    const rank = createDecisionRanker(windowedHost(1000, seen), run, { ...nativePolicy, maxCalls: undefined })!;
+    assert.deepEqual(await rank("file_relevance", query, [...candidates, { id: "huge", text: "x".repeat(20_000) }], signal),
+      { a: 0.75, b: 0.75, huge: 0.75 });
+  }, 1000);
+  assert.equal(result.state, "completed");
+  assert.deepEqual(seen, [["a", "b"], ["huge"]]);
+  assert.deepEqual(events.filter(({ type }) => type === "decision").map(({ reason }) => reason), ["model"]);
+});
+
+const providerOverflow = { ...nativeResult({}), usage: undefined, stopReason: "error" as const,
+  errorMessage: 'System One API error (400): {"detail":{"error_type":"max_tokens_exceeded"}}' };
+
+test("Pi's TypeSafe adapter retries an indivisible rejected request once with extended context", async t => {
+  const model = TYPESAFE_CLASSIFIER_MODELS["jev-latest"];
+  const headers: (string | null)[] = [];
+  let rejectExtended = false;
+  const adapter = host();
+  const registry = adapter.registry!;
+  t.mock.method(registry, "findOfType", () => model);
+  t.mock.method(registry, "classify", (_model: unknown, context: ClassifierContext, options?: ModelsClassifierOptions) => classifyTypeSafe(model, context, { ...options,
+    apiKey: "offline-test", fetch: async (url, init) => {
+      const request = new Request(url, init);
+      const extended = request.headers.get("TypeSafe-Danger-Zone-Long-Context");
+      headers.push(extended);
+      const body = await request.json() as { state: { candidates: typeof candidates } };
+      assert.deepEqual(body.state.candidates, candidates.slice(0, 1));
+      if (!extended || rejectExtended) return Response.json({ detail: { error_type: "max_tokens_exceeded" } }, { status: 400 });
+      return Response.json({ answers: { item_0: { type: "noul", noul: 0.8 } } });
+    } }));
+  const { result } = await fixture(t, async run => {
+    const rank = createDecisionRanker(adapter, run, { ...nativePolicy, model, maxCalls: undefined })!;
+    assert.deepEqual(await rank("file_relevance", query, candidates.slice(0, 1), signal), { a: 0.8 });
+    rejectExtended = true;
+    await assert.rejects(rank("file_relevance", "another task", candidates.slice(0, 1), signal), /max_tokens_exceeded/);
+  });
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  assert.deepEqual(headers, [null, "true", null, "true"]);
+});
+
+test("a caller's explicit request budget applies to provider-driven splits", async t => {
+  const { result, events } = await fixture(t, async run => {
+    const rank = createDecisionRanker(host(() => providerOverflow), run, { ...nativePolicy, maxCalls: 1 })!;
+    assert.deepEqual(await rank("context_relevance", query, candidates, signal), {});
+  });
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  assert.equal(events.filter(e => e.type === "inference_start").length, 1);
+  assert.equal(events.find(e => e.type === "decision")?.reason, "call_limit");
+});
+
+test("provider token overflow splits only rejected groups and caches the complete scores", async t => {
+  const many = ["a", "b", "c", "d", "e"].map((id, i) => ({ id, text: String(i / 10) }));
+  const seen: string[][] = [];
+  const adapter = host(context => {
+    const group = context.state.candidates as typeof many;
+    seen.push(group.map(c => c.id));
+    if (group.length > 2) return providerOverflow;
+    return nativeResult(Object.fromEntries(group.map((c, i) => [`item_${i}`, { type: "bool", probability: Number(c.text) }])));
+  });
+  let requests = 0;
+  const { result, events } = await fixture(t, async run => {
+    const rank = createDecisionRanker(adapter, run, { ...nativePolicy, maxCalls: undefined })!;
+    for (let i = 0; i < 2; i++)
+      assert.deepEqual(await rank("file_relevance", query, many, signal, undefined, { onRequest() { requests++; } }),
+        { a: 0, b: 0.1, c: 0.2, d: 0.3, e: 0.4 });
+  });
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  assert.deepEqual(seen, [["a", "b", "c", "d", "e"], ["a", "b", "c"], ["a", "b"], ["c"], ["d", "e"]]);
+  assert.equal(requests, seen.length);
+  assert.equal(events.filter(e => e.type === "inference_end").length, seen.length);
+  assert.equal(events.find(e => e.reason === "model")?.requests, seen.length);
+});
+
+test("a failed decision request is an infrastructure error, never a silent heuristic fallback", async (t) => {
+  // Pi's classifier returns provider failures (401, exhausted credit, 429, network) as stopReason "error".
+  const failing = host(() => ({ ...nativeResult({}), usage: undefined, stopReason: "error" as const,
+    errorMessage: "System One API error (401): invalid API key" }));
+  const { result, events } = await fixture(t, async (run) => {
+    const rank = createDecisionRanker(failing, run, nativePolicy)!;
+    await rank("context_relevance", query, candidates, signal);
+  });
+  assert.equal(result.state, "infra_error");
+  assert.match(String((result.summary as { reason?: unknown }).reason ?? ""), /Decision model request failed: System One API error \(401\)/);
+  assert.equal(events.filter(({ type }) => type === "decision").length, 0);
+});
+
+test("an answered but malformed classifier reply is a recorded fallback", async (t) => {
+  // The provider answered and billed (usage present) but Pi rejected the answers.
+  const malformed = host(() => ({ ...nativeResult({}), stopReason: "error" as const,
+    errorMessage: "System One API did not return an answer for item_1" }));
+  const { result, events } = await fixture(t, async (run) => {
+    const rank = createDecisionRanker(malformed, run, nativePolicy)!;
+    assert.deepEqual(await rank("context_relevance", query, candidates, signal), {});
+  });
+  assert.equal(result.state, "completed");
+  assert.deepEqual(events.filter(({ type }) => type === "decision").map(({ reason }) => reason), ["invalid_response"]);
+});
+
+test("a transient decision failure is retried like standalone Pi, and a persistent one stops the trial", async (t) => {
+  const quick = { maxRetries: 3, baseDelayMs: 1, maxAgentDelayMs: 5 };
+  const throttled = { ...nativeResult({}), usage: undefined, stopReason: "error" as const, errorMessage: "System One API error (429): rate limit exceeded" };
+  let calls = 0;
+  const flaky = host(() => ++calls === 1 ? throttled : nativeResult());
+  const { result, events } = await fixture(t, async (run) => {
+    const rank = createDecisionRanker(flaky, run, nativePolicy, quick)!;
+    assert.deepEqual(await rank("context_relevance", query, candidates, signal), { a: 0.2, b: 0.9 });
+  });
+  assert.equal(result.state, "completed");
+  assert.equal(calls, 2);
+  assert.deepEqual(events.filter(({ type }) => type === "provider_retry").map(({ attempt }) => attempt), [1]);
+  assert.deepEqual(events.filter(({ type }) => type === "decision").map(({ reason }) => reason), ["model"]);
+
+  let persistent = 0;
+  const down = host(() => { persistent++; return throttled; });
+  const stopped = await fixture(t, async (run) => {
+    await createDecisionRanker(down, run, nativePolicy, quick)!("context_relevance", query, candidates, signal);
+  });
+  assert.equal(stopped.result.state, "infra_error");
+  assert.equal(persistent, 4, "one request and three retries");
+});
+
+test("a decision prefers one option only at or above the threshold and strictly above the other", () => {
+  assert.equal(prefers({ stop: 0.7, continue: 0.2 }, "stop", "continue", 0.6), true);
+  assert.equal(prefers({ stop: 0.6, continue: 0.2 }, "stop", "continue", 0.6), true, "the threshold itself is enough");
+  assert.equal(prefers({ stop: 0.5, continue: 0.2 }, "stop", "continue", 0.6), false);
+  assert.equal(prefers({ stop: 0.7, continue: 0.7 }, "stop", "continue", 0.6), false, "a tie is not a preference");
+  assert.equal(prefers({ continue: 0.2 }, "stop", "continue", 0.6), false, "a missing score is never preferred");
+  assert.equal(prefers({ stop: 0.7 }, "stop", "continue", 0.6), true, "a missing alternative never wins");
+});
+
+test("adaptive effort picks a level only when the decision model is clearly confident", async () => {
+  const levels = ["low", "medium", "high"] as const;
+  const asked: unknown[] = [];
+  const ranker = (scores: Record<string, number>) => (async (purpose: string, query: string, candidates: readonly { id: string; text: string }[]) => {
+    asked.push({ purpose, query, candidates }); return scores; }) as never;
+  assert.equal(await chooseEffort(ranker({ low: 0.1, medium: 0.8, high: 0.3 }), levels, "task", 0.6, signal), "medium");
+  assert.deepEqual(asked[0], { purpose: "reasoning_effort", query: "task", candidates: levels.map(id => ({ id, text: `${id} reasoning effort` })) });
+  assert.equal(await chooseEffort(ranker({ low: 0.1, medium: 0.5, high: 0.3 }), levels, "task", 0.6, signal), undefined, "below the threshold");
+  assert.equal(await chooseEffort(ranker({ low: 0.8, medium: 0.8, high: 0.3 }), levels, "task", 0.6, signal), undefined, "a tie at the top");
+  assert.equal(await chooseEffort(ranker({ low: 0, medium: 0, high: 0 }), levels, "task", 0, signal), undefined, "a zero score is never confident");
+  assert.equal(await chooseEffort(ranker({ high: 0.9 }), ["high"], "task", 0.6, signal), "high", "a single eligible level");
+  assert.equal(await chooseEffort(ranker({}), levels, "task", 0.6, signal), undefined, "no scores");
 });

@@ -1,0 +1,1040 @@
+{
+  "scope": "One batch per model stage; logical per-case calls and visible JSON-file characters only. No actual token/cost telemetry.",
+  "cases": [
+    "t01",
+    "t02",
+    "t03",
+    "t04",
+    "t05",
+    "t06",
+    "t07",
+    "t08",
+    "t09",
+    "t10",
+    "t11",
+    "t12"
+  ],
+  "expected": {
+    "t01": {
+      "a": [
+        1,
+        3,
+        4,
+        8,
+        11,
+        13
+      ],
+      "seen": [
+        2,
+        5,
+        4,
+        8,
+        11,
+        13
+      ]
+    },
+    "t02": [
+      "acbde",
+      [
+        1,
+        0,
+        2,
+        1,
+        -1
+      ],
+      [
+        "abd",
+        "abd",
+        "ad",
+        "ad",
+        "ad"
+      ]
+    ],
+    "t03": [
+      [
+        2,
+        7,
+        4
+      ],
+      [
+        0,
+        5,
+        5
+      ],
+      [
+        2,
+        12,
+        6
+      ],
+      [
+        1,
+        8,
+        7
+      ],
+      [
+        3,
+        12,
+        8
+      ]
+    ],
+    "t04": [
+      [
+        3,
+        "ac"
+      ],
+      [
+        8,
+        "db"
+      ],
+      [
+        9,
+        "e"
+      ],
+      [
+        18,
+        "f"
+      ]
+    ],
+    "t05": [
+      [
+        9,
+        2,
+        -8
+      ],
+      [
+        -8,
+        11,
+        9
+      ],
+      [
+        11,
+        9,
+        -8
+      ]
+    ],
+    "t06": [
+      [
+        0,
+        5
+      ],
+      [
+        5,
+        6
+      ],
+      [
+        6,
+        12
+      ],
+      [
+        12,
+        15
+      ]
+    ],
+    "t07": {
+      "events": [
+        [
+          0,
+          "a",
+          0,
+          false
+        ],
+        [
+          1,
+          "c",
+          0,
+          false
+        ],
+        [
+          2,
+          "a",
+          1,
+          false
+        ],
+        [
+          3,
+          "b",
+          0,
+          true
+        ],
+        [
+          4,
+          "c",
+          1,
+          true
+        ],
+        [
+          5,
+          "a",
+          2,
+          true
+        ]
+      ],
+      "remaining": []
+    },
+    "t08": [
+      [
+        "a1",
+        "c3",
+        "b4",
+        "e6"
+      ],
+      [
+        [
+          "a",
+          9
+        ],
+        [
+          "c",
+          3
+        ],
+        [
+          "b",
+          4
+        ],
+        [
+          "e",
+          6
+        ]
+      ]
+    ],
+    "t09": [
+      "a",
+      "c",
+      "d",
+      "x",
+      "b3",
+      "y",
+      "z"
+    ],
+    "t10": [
+      "cycle:a",
+      "f",
+      "e",
+      "skip:f",
+      "c",
+      "d",
+      "skip:e",
+      "b",
+      "skip:c",
+      "a",
+      "skip:c"
+    ],
+    "t11": [
+      "a1",
+      "a1,b2",
+      "b2,a1",
+      "b",
+      "a1,c3",
+      "a1,c3",
+      "a",
+      "c3,d4",
+      "c3,d4",
+      "d4,c5",
+      "d4,c5"
+    ],
+    "t12": [
+      [
+        0,
+        8,
+        4,
+        [
+          3,
+          3,
+          2,
+          2,
+          4,
+          7,
+          5,
+          8,
+          6
+        ]
+      ],
+      [
+        0,
+        3,
+        0,
+        [
+          2,
+          3,
+          2,
+          3,
+          4,
+          7,
+          5,
+          8,
+          6
+        ]
+      ],
+      [
+        1,
+        3,
+        2,
+        [
+          2,
+          2,
+          3,
+          3,
+          4,
+          7,
+          5,
+          8,
+          6
+        ]
+      ],
+      [
+        5,
+        8,
+        6,
+        [
+          2,
+          2,
+          3,
+          3,
+          4,
+          5,
+          6,
+          8,
+          7
+        ]
+      ],
+      [
+        7,
+        8,
+        7,
+        [
+          2,
+          2,
+          3,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8
+        ]
+      ]
+    ]
+  },
+  "arms": {
+    "one-shot": {
+      "correct": {
+        "t01": true,
+        "t02": false,
+        "t03": false,
+        "t04": true,
+        "t05": false,
+        "t06": false,
+        "t07": false,
+        "t08": true,
+        "t09": true,
+        "t10": true,
+        "t11": false,
+        "t12": false
+      },
+      "success": 5,
+      "total": 12,
+      "outputChars": 1059,
+      "logicalCalls": 12,
+      "actualBatchInvocations": 1,
+      "promptChars": 5882
+    },
+    "review": {
+      "correct": {
+        "t01": true,
+        "t02": false,
+        "t03": false,
+        "t04": true,
+        "t05": false,
+        "t06": true,
+        "t07": true,
+        "t08": true,
+        "t09": true,
+        "t10": true,
+        "t11": false,
+        "t12": false
+      },
+      "success": 7,
+      "total": 12,
+      "outputChars": 2134,
+      "logicalCalls": 24,
+      "actualBatchInvocations": 2,
+      "promptChars": 15400
+    },
+    "worker": {
+      "correct": {
+        "t01": true,
+        "t02": true,
+        "t03": true,
+        "t04": true,
+        "t05": true,
+        "t06": false,
+        "t07": false,
+        "t08": true,
+        "t09": true,
+        "t10": false,
+        "t11": true,
+        "t12": false
+      },
+      "success": 8,
+      "total": 12,
+      "outputChars": 3752,
+      "logicalCalls": 24,
+      "actualBatchInvocations": 2,
+      "promptChars": 14810
+    }
+  },
+  "routing": {
+    "entry": {
+      "improves": [
+        "t02",
+        "t03",
+        "t05",
+        "t11"
+      ],
+      "worsens": [
+        "t10"
+      ],
+      "gates": {
+        "decision": {
+          "selected": [
+            "t03",
+            "t04",
+            "t07",
+            "t08",
+            "t09",
+            "t10",
+            "t11",
+            "t12"
+          ],
+          "success": 6,
+          "roleCalls": 20,
+          "gateCalls": 12,
+          "logicalTotalCalls": 32,
+          "rolePromptChars": 11664,
+          "roleOutputChars": 2743,
+          "decisionPromptChars": 5651,
+          "decisionOutputChars": 144,
+          "labels": {
+            "tp": 2,
+            "fp": 6,
+            "fn": 2,
+            "tn": 2
+          },
+          "maxGateCostRelativeToAvoidedRoleCall": 0.3333333333333333
+        },
+        "length-heuristic": {
+          "selected": [
+            "t04",
+            "t07"
+          ],
+          "success": 5,
+          "roleCalls": 14,
+          "gateCalls": 0,
+          "logicalTotalCalls": 14,
+          "rolePromptChars": 7389,
+          "roleOutputChars": 1321,
+          "decisionPromptChars": 0,
+          "decisionOutputChars": 0,
+          "labels": {
+            "tp": 0,
+            "fp": 2,
+            "fn": 4,
+            "tn": 6
+          }
+        },
+        "all": {
+          "selected": [
+            "t01",
+            "t02",
+            "t03",
+            "t04",
+            "t05",
+            "t06",
+            "t07",
+            "t08",
+            "t09",
+            "t10",
+            "t11",
+            "t12"
+          ],
+          "success": 8,
+          "roleCalls": 24,
+          "gateCalls": 0,
+          "logicalTotalCalls": 24,
+          "rolePromptChars": 14276,
+          "roleOutputChars": 3674,
+          "decisionPromptChars": 0,
+          "decisionOutputChars": 0,
+          "labels": {
+            "tp": 4,
+            "fp": 8,
+            "fn": 0,
+            "tn": 0
+          }
+        },
+        "none": {
+          "selected": [],
+          "success": 5,
+          "roleCalls": 12,
+          "gateCalls": 0,
+          "logicalTotalCalls": 12,
+          "rolePromptChars": 5651,
+          "roleOutputChars": 830,
+          "decisionPromptChars": 0,
+          "decisionOutputChars": 0,
+          "labels": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 4,
+            "tn": 8
+          }
+        },
+        "oracle": {
+          "selected": [
+            "t02",
+            "t03",
+            "t05",
+            "t11"
+          ],
+          "success": 9,
+          "roleCalls": 16,
+          "gateCalls": 0,
+          "logicalTotalCalls": 16,
+          "rolePromptChars": 8326,
+          "roleOutputChars": 1795,
+          "decisionPromptChars": 0,
+          "decisionOutputChars": 0,
+          "labels": {
+            "tp": 4,
+            "fp": 0,
+            "fn": 0,
+            "tn": 8
+          }
+        }
+      }
+    },
+    "continue": {
+      "improves": [
+        "t06",
+        "t07"
+      ],
+      "worsens": [],
+      "gates": {
+        "decision": {
+          "selected": [
+            "t02",
+            "t03",
+            "t05",
+            "t06",
+            "t07",
+            "t12"
+          ],
+          "success": 7,
+          "roleCalls": 18,
+          "gateCalls": 12,
+          "logicalTotalCalls": 30,
+          "rolePromptChars": 8894,
+          "roleOutputChars": 1323,
+          "decisionPromptChars": 6565,
+          "decisionOutputChars": 144,
+          "labels": {
+            "tp": 2,
+            "fp": 4,
+            "fn": 0,
+            "tn": 6
+          },
+          "maxGateCostRelativeToAvoidedRoleCall": 0.5
+        },
+        "length-heuristic": {
+          "selected": [
+            "t04",
+            "t07"
+          ],
+          "success": 6,
+          "roleCalls": 14,
+          "gateCalls": 0,
+          "logicalTotalCalls": 14,
+          "rolePromptChars": 7062,
+          "roleOutputChars": 1002,
+          "decisionPromptChars": 0,
+          "decisionOutputChars": 0,
+          "labels": {
+            "tp": 1,
+            "fp": 1,
+            "fn": 1,
+            "tn": 9
+          }
+        },
+        "all": {
+          "selected": [
+            "t01",
+            "t02",
+            "t03",
+            "t04",
+            "t05",
+            "t06",
+            "t07",
+            "t08",
+            "t09",
+            "t10",
+            "t11",
+            "t12"
+          ],
+          "success": 7,
+          "roleCalls": 24,
+          "gateCalls": 0,
+          "logicalTotalCalls": 24,
+          "rolePromptChars": 12216,
+          "roleOutputChars": 1675,
+          "decisionPromptChars": 0,
+          "decisionOutputChars": 0,
+          "labels": {
+            "tp": 2,
+            "fp": 10,
+            "fn": 0,
+            "tn": 0
+          }
+        },
+        "none": {
+          "selected": [],
+          "success": 5,
+          "roleCalls": 12,
+          "gateCalls": 0,
+          "logicalTotalCalls": 12,
+          "rolePromptChars": 5651,
+          "roleOutputChars": 830,
+          "decisionPromptChars": 0,
+          "decisionOutputChars": 0,
+          "labels": {
+            "tp": 0,
+            "fp": 0,
+            "fn": 2,
+            "tn": 10
+          }
+        },
+        "oracle": {
+          "selected": [
+            "t06",
+            "t07"
+          ],
+          "success": 7,
+          "roleCalls": 14,
+          "gateCalls": 0,
+          "logicalTotalCalls": 14,
+          "rolePromptChars": 6894,
+          "roleOutputChars": 994,
+          "decisionPromptChars": 0,
+          "decisionOutputChars": 0,
+          "labels": {
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "tn": 10
+          }
+        }
+      }
+    }
+  },
+  "management": {
+    "deterministic": {
+      "legal": 20,
+      "optimal": 13,
+      "total": 20,
+      "numeric": {
+        "legal": 12,
+        "optimal": 12,
+        "total": 12
+      },
+      "semantic": {
+        "legal": 8,
+        "optimal": 1,
+        "total": 8
+      },
+      "actions": {
+        "s01": "b",
+        "s02": "c",
+        "s03": "c",
+        "s04": "STOP",
+        "s05": "c",
+        "s06": "STOP",
+        "s07": "m",
+        "s08": "c",
+        "s09": "a",
+        "s10": "q",
+        "s11": "c",
+        "s12": "STOP",
+        "m01": "a",
+        "m02": "a",
+        "m03": "c",
+        "m04": "a",
+        "m05": "c",
+        "m06": "c",
+        "m07": "b",
+        "m08": "STOP"
+      }
+    },
+    "manager-terra": {
+      "legal": 20,
+      "optimal": 20,
+      "total": 20,
+      "numeric": {
+        "legal": 12,
+        "optimal": 12,
+        "total": 12
+      },
+      "semantic": {
+        "legal": 8,
+        "optimal": 8,
+        "total": 8
+      },
+      "actions": {
+        "s01": "b",
+        "s02": "c",
+        "s03": "c",
+        "s04": "STOP",
+        "s05": "c",
+        "s06": "STOP",
+        "s07": "m",
+        "s08": "c",
+        "s09": "a",
+        "s10": "q",
+        "s11": "c",
+        "s12": "STOP",
+        "m01": "b",
+        "m02": "c",
+        "m03": "b",
+        "m04": "b",
+        "m05": "b",
+        "m06": "b",
+        "m07": "a",
+        "m08": "STOP"
+      },
+      "actualBatchInvocations": 1,
+      "logicalCalls": 20,
+      "inputChars": 8893,
+      "outputChars": 295
+    },
+    "manager-luna": {
+      "legal": 20,
+      "optimal": 20,
+      "total": 20,
+      "numeric": {
+        "legal": 12,
+        "optimal": 12,
+        "total": 12
+      },
+      "semantic": {
+        "legal": 8,
+        "optimal": 8,
+        "total": 8
+      },
+      "actions": {
+        "s01": "b",
+        "s02": "c",
+        "s03": "c",
+        "s04": "STOP",
+        "s05": "c",
+        "s06": "STOP",
+        "s07": "m",
+        "s08": "c",
+        "s09": "a",
+        "s10": "q",
+        "s11": "c",
+        "s12": "STOP",
+        "m01": "b",
+        "m02": "c",
+        "m03": "b",
+        "m04": "b",
+        "m05": "b",
+        "m06": "b",
+        "m07": "a",
+        "m08": "STOP"
+      },
+      "actualBatchInvocations": 1,
+      "logicalCalls": 20,
+      "inputChars": 8893,
+      "outputChars": 295
+    },
+    "rank-luna": {
+      "legal": 20,
+      "optimal": 20,
+      "total": 20,
+      "numeric": {
+        "legal": 12,
+        "optimal": 12,
+        "total": 12
+      },
+      "semantic": {
+        "legal": 8,
+        "optimal": 8,
+        "total": 8
+      },
+      "actions": {
+        "s01": "b",
+        "s02": "c",
+        "s03": "c",
+        "s04": "STOP",
+        "s05": "c",
+        "s06": "STOP",
+        "s07": "m",
+        "s08": "c",
+        "s09": "a",
+        "s10": "q",
+        "s11": "c",
+        "s12": "STOP",
+        "m01": "b",
+        "m02": "c",
+        "m03": "b",
+        "m04": "b",
+        "m05": "b",
+        "m06": "b",
+        "m07": "a",
+        "m08": "STOP"
+      },
+      "actualBatchInvocations": 1,
+      "logicalCalls": 20,
+      "inputChars": 8893,
+      "outputChars": 861
+    }
+  },
+  "effort": {
+    "assignments": {
+      "t01": {
+        "planner": "low",
+        "worker": "medium",
+        "reviewer": "medium"
+      },
+      "t02": {
+        "planner": "medium",
+        "worker": "high",
+        "reviewer": "high"
+      },
+      "t03": {
+        "planner": "high",
+        "worker": "high",
+        "reviewer": "high"
+      },
+      "t04": {
+        "planner": "high",
+        "worker": "high",
+        "reviewer": "high"
+      },
+      "t05": {
+        "planner": "high",
+        "worker": "high",
+        "reviewer": "high"
+      },
+      "t06": {
+        "planner": "medium",
+        "worker": "medium",
+        "reviewer": "medium"
+      },
+      "t07": {
+        "planner": "high",
+        "worker": "high",
+        "reviewer": "high"
+      },
+      "t08": {
+        "planner": "high",
+        "worker": "high",
+        "reviewer": "high"
+      },
+      "t09": {
+        "planner": "high",
+        "worker": "high",
+        "reviewer": "high"
+      },
+      "t10": {
+        "planner": "high",
+        "worker": "high",
+        "reviewer": "high"
+      },
+      "t11": {
+        "planner": "high",
+        "worker": "high",
+        "reviewer": "high"
+      },
+      "t12": {
+        "planner": "high",
+        "worker": "high",
+        "reviewer": "high"
+      }
+    },
+    "counts": {
+      "planner": {
+        "low": 1,
+        "medium": 2,
+        "high": 9
+      },
+      "worker": {
+        "low": 0,
+        "medium": 2,
+        "high": 10
+      },
+      "reviewer": {
+        "low": 0,
+        "medium": 2,
+        "high": 10
+      }
+    },
+    "workerObserved": {
+      "low": {
+        "cases": 0,
+        "oneShotCorrect": 0
+      },
+      "medium": {
+        "cases": 2,
+        "oneShotCorrect": 1
+      },
+      "high": {
+        "cases": 10,
+        "oneShotCorrect": 4
+      }
+    },
+    "actualBatchInvocations": 1,
+    "logicalClassificationCallsIfPerRole": 36,
+    "inputChars": 5882,
+    "outputChars": 2343
+  },
+  "scheduler": {
+    "fixtures": [
+      {
+        "id": "all-ready-pass",
+        "result": {
+          "termination": "tasks_done",
+          "rounds": 3
+        },
+        "events": [
+          {
+            "role": "planner",
+            "promptChars": 206
+          },
+          {
+            "role": "worker:1",
+            "promptChars": 616
+          },
+          {
+            "role": "worker:2",
+            "promptChars": 693
+          },
+          {
+            "role": "worker:3",
+            "promptChars": 752
+          }
+        ],
+        "taskDrivenCalls": 4,
+        "fixedIllustrativeCalls": 9,
+        "avoidedCalls": 5
+      },
+      {
+        "id": "one-blocker-recovered",
+        "result": {
+          "termination": "tasks_done",
+          "rounds": 4
+        },
+        "events": [
+          {
+            "role": "planner",
+            "promptChars": 206
+          },
+          {
+            "role": "worker:1",
+            "promptChars": 616
+          },
+          {
+            "role": "manager",
+            "promptChars": 794
+          },
+          {
+            "role": "worker:2",
+            "promptChars": 789
+          },
+          {
+            "role": "worker:3",
+            "promptChars": 693
+          },
+          {
+            "role": "worker:4",
+            "promptChars": 752
+          }
+        ],
+        "taskDrivenCalls": 6,
+        "fixedIllustrativeCalls": 11,
+        "avoidedCalls": 5
+      },
+      {
+        "id": "one-final-check-failure",
+        "result": {
+          "termination": "tasks_done",
+          "rounds": 4
+        },
+        "events": [
+          {
+            "role": "planner",
+            "promptChars": 206
+          },
+          {
+            "role": "worker:1",
+            "promptChars": 616
+          },
+          {
+            "role": "worker:2",
+            "promptChars": 693
+          },
+          {
+            "role": "worker:3",
+            "promptChars": 752
+          },
+          {
+            "role": "finalizer",
+            "promptChars": 780
+          }
+        ],
+        "taskDrivenCalls": 5,
+        "fixedIllustrativeCalls": 9,
+        "avoidedCalls": 4
+      },
+      {
+        "id": "round-limit",
+        "result": {
+          "termination": "round_limit",
+          "rounds": 2
+        },
+        "events": [
+          {
+            "role": "planner",
+            "promptChars": 206
+          },
+          {
+            "role": "worker:1",
+            "promptChars": 712
+          },
+          {
+            "role": "worker:2",
+            "promptChars": 789
+          }
+        ],
+        "taskDrivenCalls": 3,
+        "fixedIllustrativeCalls": 7,
+        "avoidedCalls": 4
+      }
+    ],
+    "guardExample": {
+      "offered": [
+        {
+          "kind": "next_action",
+          "ids": [
+            "a",
+            "c"
+          ]
+        }
+      ],
+      "chosen": [
+        "C",
+        "A",
+        "B"
+      ]
+    }
+  },
+  "actualUniqueBatchInvocations": 10
+}

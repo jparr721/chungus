@@ -4,10 +4,11 @@ import type { TSchema } from "typebox";
 import type { RoleTools } from "./session.ts";
 import type { RepositoryWorkspace } from "./workspace.ts";
 
-const OUTPUT_LIMIT = 14_000;
+/** One tool result, matching native Pi's own 50 KB tool-output truncation. Longer content is paged. */
+export const OUTPUT_LIMIT = 51_200;
 const PAGE_BODY_LIMIT = OUTPUT_LIMIT - 256;
-const SEARCH_FILE_LIMIT = 150;
-const SEARCH_MATCH_LIMIT = 60;
+// Display width of one matching line; the full line is always available through repo_read.
+const MATCH_LINE_CHARS = 400;
 const fileOffsetParameter = Type.Optional(Type.Integer({
   minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Zero-based index in the sorted files for this path",
 }));
@@ -70,32 +71,39 @@ export function repositoryTools(workspace: RepositoryWorkspace, writable: boolea
         return result(`${header}\n${characters.slice(start, end).join("")}`);
       } }),
     defineTool({ name: "repo_search", label: "Search files",
-      description: "Find the first line containing literal text in each permitted file. Supply the next fileOffset to continue searching.",
+      description: "Find every line matching literal text (or a JavaScript regular expression when regex is true) in all permitted files. Results are path:line: text. Supply the next offset to continue a long result.",
       parameters: Type.Object({
-        text: Type.String({ minLength: 1 }), path: Type.Optional(Type.String()), fileOffset: fileOffsetParameter,
+        text: Type.String({ minLength: 1 }), path: Type.Optional(Type.String()),
+        regex: Type.Optional(Type.Boolean({ description: "Treat text as a JavaScript regular expression" })),
+        offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Zero-based index of the first match to return" })),
       }),
       executionMode: "sequential", async execute(_id, input) {
         admit();
+        const pattern = input.regex ? new RegExp(input.text, "u") : undefined;
+        const matches = pattern ? (line: string) => pattern.test(line) : (line: string) => line.includes(input.text);
         const files = await workspace.list(input.path);
-        const start = Math.min(input.fileOffset ?? 0, files.length);
+        const start = input.offset ?? 0;
         const found: string[] = [];
-        let end = start;
+        let total = 0;
         let characters = 0;
         let unreadable = 0;
-        for (const path of files.slice(start, start + SEARCH_FILE_LIMIT)) {
+        let full = false;
+        for (const path of files) {
           const text = await workspace.read(path).catch(() => null);
-          if (text === null) unreadable += 1;
-          const line = text?.split("\n").findIndex((line) => line.includes(input.text)) ?? -1;
-          if (line >= 0) {
-            const match = `${path}:${line + 1}`;
-            if (characters + match.length > PAGE_BODY_LIMIT) break;
+          if (text === null) { unreadable += 1; continue; }
+          for (const [index, line] of text.split("\n").entries()) {
+            if (!matches(line)) continue;
+            total += 1;
+            if (total <= start || full) continue;
+            const shown = Array.from(line).length > MATCH_LINE_CHARS ? bounded(line, MATCH_LINE_CHARS) + "…" : line;
+            const match = `${path}:${index + 1}: ${shown}`;
+            if (characters + match.length > PAGE_BODY_LIMIT) { full = true; continue; }
             found.push(match);
             characters += match.length + 1;
           }
-          end += 1;
-          if (found.length === SEARCH_MATCH_LIMIT) break;
         }
-        const header = `Scanned ${end - start} of ${files.length} files [${start}, ${end}). Next fileOffset ${nextOffset(end, files.length)}. ${unreadable} unreadable. First matching line per file. Limits ${SEARCH_FILE_LIMIT} files, ${SEARCH_MATCH_LIMIT} matches, and ${OUTPUT_LIMIT} output characters.`;
+        const end = Math.min(start, total) + found.length;
+        const header = `Matches [${Math.min(start, total)}, ${end}) of ${total} in ${files.length} files. Next offset ${nextOffset(end, total)}. ${unreadable} unreadable.`;
         return result(`${header}\n${found.join("\n")}`);
       } }),
   ];

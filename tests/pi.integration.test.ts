@@ -30,7 +30,8 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     allowModelNetwork: false, refreshOnCreate: false });
   const provider = "chungus-fixture-faux";
   const cost = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 };
-  const faux = fauxProvider({ provider, models: [{ id: "base", cost }, { id: "worker", reasoning: true, cost }] });
+  const faux = fauxProvider({ provider, models: [{ id: "base", cost }, { id: "worker", reasoning: true, cost },
+    { id: "small-window", contextWindow: 40_000, cost }] });
   runtime.registerNativeProvider(faux.provider);
   const registry = new ModelRegistry(runtime);
   const host = createPiSession(registry, registry.find(provider, "base")!, "off");
@@ -95,6 +96,42 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal((await overBudget.result).state, "budget_exhausted");
   assert.equal(executed, 0);
 
+  // Provider failures without valid usage must not masquerade as a budget
+  // exhaustion (which would permit a model failure grade from a partial run).
+  faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "offline fixture provider failure" })]);
+  const providerFailure = await startRun("pi-standard", parseConfig({ output, maxTokens: 10, maxCostUsd: 0.01 }), {}, async (context) =>
+    createPiRoleRunner(host, context, undefined, true)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+      signal: context.signal }));
+  assert.equal((await providerFailure.result).state, "infra_error");
+
+  // Transient provider failures are recovered exactly as standalone Pi's AgentSession does by default:
+  // drop the failed reply, back off, continue; at most three consecutive retries (pi-coding-agent retry defaults).
+  const quick = { maxRetries: 3, baseDelayMs: 1, maxAgentDelayMs: 5 };
+  const throttled = () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 rate limit exceeded, retry later" });
+  const retrySeen: Message[][] = [];
+  const recordRetry = (reply: ReturnType<typeof fauxAssistantMessage>): FauxResponseFactory => (context) => {
+    retrySeen.push(structuredClone(context.messages)); return reply; };
+  faux.setResponses([recordRetry(throttled()), recordRetry(fauxAssistantMessage("recovered"))]);
+  const recovered = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
+    createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+      signal: context.signal }));
+  const recoveredResult = await recovered.result;
+  assert.equal(recoveredResult.state, "completed", JSON.stringify(recoveredResult.summary));
+  assert.equal(recoveredResult.summary, "recovered");
+  assert.equal(retrySeen.length, 2);
+  assert.ok(!retrySeen[1]!.some((message) => message.role === "assistant"), "the failed reply is not sent back to the model");
+  const recoveredEvents = (await readFile(join(recovered.directory, "events.jsonl"), "utf8")).trim().split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.deepEqual(recoveredEvents.filter(({ type }) => type === "provider_retry").map(({ attempt }) => attempt), [1]);
+
+  faux.setResponses([throttled(), throttled(), throttled(), throttled(), fauxAssistantMessage("never reached")]);
+  const callsBefore = faux.state.callCount;
+  const exhausted = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
+    createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+      signal: context.signal }));
+  assert.equal((await exhausted.result).state, "infra_error");
+  assert.equal(faux.state.callCount - callsBefore, 4, "one request and three retries, like standalone Pi");
+
   // Real native classifier registry path using a locally scripted provider, not the chat faux transport.
   const classifierProvider = "chungus-fixture-classifier";
   runtime.registerNativeProvider(createProvider({ id: classifierProvider, auth: { apiKey: { name: "Fixture", resolve: async () => ({ auth: {} }) } },
@@ -119,6 +156,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   await mkdir(join(source, "src"), { recursive: true });
   const original = join(source, "src", "value.txt");
   await writeFile(original, "before\n");
+  await writeFile(join(source, "src", "setup.txt"), "committed\n");
   const git = (...args: string[]) => execFileSync("git", ["-C", source, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args],
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
   git("init", "--template="); git("add", "src"); git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture");
@@ -136,6 +174,62 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal(await readFile(original, "utf8"), "before\n");
   assert.equal(git("status", "--porcelain"), "");
 
+  // Exercise the Harbor workspace through the actual native Pi role runner,
+  // without a provider request or an actual Harbor/Docker trial, on a checkout the image changed.
+  await writeFile(join(source, "src", "setup.txt"), "prepared\n");
+  faux.setResponses([
+    fauxAssistantMessage(JSON.stringify({ plan: "Update the file", tasks: [{ id: "update", description: "Update value", dependsOn: [] }] })),
+    fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "harbor candidate\n" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(JSON.stringify({ status: "done", notes: "Updated", summary: "Changed the text" })),
+  ]);
+  const harborRun = await startRepository("pi-task-driven", parseConfig({ output, maxCalls: 5, repo: { allowedPaths: ["src"] } }),
+    { repo: source, task: "Update the value", pi: host, expectedBaseCommit: git("rev-parse", "HEAD").trim(), harbor: true });
+  const harborResult = await harborRun.result;
+  assert.equal(harborResult.state, "completed", JSON.stringify(harborResult.summary));
+  const harborPatch = join(harborResult.directory, "attempts", "initial", "candidate", "change.patch");
+  assert.match(await readFile(harborPatch, "utf8"), /\+harbor candidate/);
+  git("apply", "--check", "--", harborPatch);
+  assert.equal(await readFile(original, "utf8"), "before\n");
+  const harborEvents = (await readFile(join(harborResult.directory, "events.jsonl"), "utf8")).trim().split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  const prepared = harborEvents.filter(({ type }) => type === "harbor_checkout_prepared");
+  const setup = { mode: "100644", oid: git("hash-object", "--", "src/setup.txt").trim() };
+  assert.deepEqual(prepared.map(({ paths, entries }) => ({ paths, entries })), [{ paths: ["src/setup.txt"], entries: { "src/setup.txt": setup } }]);
+  assert.equal(git("ls-tree", String(prepared[0]!.startTree), "--", "src/setup.txt"), `100644 blob ${setup.oid}\tsrc/setup.txt\n`);
+  git("checkout", "--", "src/setup.txt");
+
+  // Invalid model metadata is a measured failed attempt, not an evaluator outage.
+  // A malformed second worker may not replace the last previously accepted patch.
+  const protocolConfig = parseConfig({ output, maxCalls: 12, repo: { allowedPaths: ["src"] } });
+  faux.setResponses([fauxAssistantMessage("not json")]);
+  const invalidPlanner = await startRepository("pi-task-driven", protocolConfig,
+    { repo: source, task: "Update the value", pi: host });
+  const invalidPlannerResult = await invalidPlanner.result;
+  assert.equal(invalidPlannerResult.state, "completed");
+  assert.equal((invalidPlannerResult.summary as { termination: string }).termination, "protocol_error");
+  assert.equal((invalidPlannerResult.summary as { candidateSha256: string | null }).candidateSha256, null);
+  assert.equal((invalidPlannerResult.summary as { protocolError: { role: string } }).protocolError.role, "planner");
+
+  faux.setResponses([
+    fauxAssistantMessage(JSON.stringify({ plan: "Update value", tasks: [{ id: "first", description: "Update value", dependsOn: [] },
+      { id: "second", description: "Review value", dependsOn: ["first"] }] })),
+    fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "accepted\n" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(JSON.stringify({ status: "done", notes: "Updated", summary: "First edit" })),
+    fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "unaccepted\n" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(JSON.stringify({ status: "unknown" })),
+  ]);
+  const badWorker = await startRepository("pi-task-driven", protocolConfig,
+    { repo: source, task: "Update the value", pi: host });
+  const badWorkerResult = await badWorker.result;
+  assert.equal(badWorkerResult.state, "completed", JSON.stringify(badWorkerResult.summary));
+  assert.equal((badWorkerResult.summary as { termination: string }).termination, "protocol_error");
+  assert.equal((badWorkerResult.summary as { protocolError: { role: string } }).protocolError.role, "worker:2");
+  const protocolCandidate = await readFile(join(badWorkerResult.directory, "attempts", "initial", "candidate", "change.patch"), "utf8");
+  assert.match(protocolCandidate, /\+accepted/);
+  assert.doesNotMatch(protocolCandidate, /\+unaccepted/);
+  assert.equal((badWorkerResult.summary as { candidateSha256: string }).candidateSha256, sha256(protocolCandidate));
+  assert.equal(await readFile(original, "utf8"), "before\n");
+
   // A plain Pi agent interrupted after a settled tool batch must submit its candidate too.
   faux.setResponses([fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "budgeted\n" }), { stopReason: "toolUse" })]);
   const cappedRepo = await startRepository("pi-standard", parseConfig({ output, maxCalls: 1, repo: { allowedPaths: ["src"] } }),
@@ -146,6 +240,57 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.match(patch, /\+budgeted/);
   assert.equal((cappedResult.summary as { candidateSha256: string }).candidateSha256, sha256(patch));
   assert.equal(await readFile(original, "utf8"), "before\n");
+
+  // A per-role tool budget still applies when a larger per-slot budget is configured alongside it.
+  const readValue = () => fauxAssistantMessage(fauxToolCall("repo_read", { path: "src/value.txt" }), { stopReason: "toolUse" });
+  faux.setResponses([readValue(), readValue(), fauxAssistantMessage("finished")]);
+  const roleBudget = await startRepository("pi-standard", parseConfig({ output,
+    repo: { allowedPaths: ["src"], maxToolCallsPerRole: 1, maxToolCallsPerSlot: 100 } }), { repo: source, task: "Read the value", pi: host });
+  const roleBudgetResult = await roleBudget.result;
+  assert.equal(roleBudgetResult.state, "budget_exhausted", JSON.stringify(roleBudgetResult.summary));
+  assert.match(String((roleBudgetResult.summary as { reason?: string }).reason), /Tool call ceiling reached for standard/);
+
+  // A long role keeps working past its context window: the oldest tool outputs are masked, like Pi's compaction trigger.
+  const bigTools: RoleTools = [{ name: "big_read", label: "Read a large file", description: "Return a large offline observation",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+    execute: async (id) => ({ content: [{ type: "text", text: `${id} ` + "y".repeat(40_000) }], details: {} }) }];
+  const windowRequests: Message[][] = [];
+  const windowReply = (reply: ReturnType<typeof fauxAssistantMessage>): FauxResponseFactory =>
+    (context) => { windowRequests.push(structuredClone(context.messages)); return reply; };
+  faux.setResponses(["w1", "w2", "w3"].map((id) => windowReply(fauxAssistantMessage(fauxToolCall("big_read", {}, { id }), { stopReason: "toolUse" })))
+    .concat(windowReply(fauxAssistantMessage("read everything"))));
+  const windowRun = await startRun("pi-task-driven", parseConfig({ output }), {}, async (context) => {
+    const runner = createPiRoleRunner(host, context, { roles: { worker: { provider, id: "small-window" } } }, true);
+    return runner({ role: "worker:1", cwd: output, prompt: "Read the files", instructions: [], tools: bigTools, signal: context.signal });
+  });
+  const windowResult = await windowRun.result;
+  assert.equal(windowResult.state, "completed", JSON.stringify(windowResult.summary));
+  const last = JSON.stringify(windowRequests.at(-1));
+  assert.match(last, /Observation masked/);
+  assert.match(last, /w3 y{100}/, "the newest tool output reaches the model intact");
+
+  // A provider failure explains itself in the run outcome without leaking credentials.
+  faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "401 Incorrect API key provided: sk-proj-abc123SECRET" })]);
+  const failingRun = await startRepository("pi-standard", parseConfig({ output, maxCalls: 3, repo: { allowedPaths: ["src"] } }),
+    { repo: source, task: "Update the value", pi: host });
+  const failedResult = await failingRun.result;
+  assert.equal(failedResult.state, "infra_error");
+  const failureReason = (failedResult.summary as { reason: string }).reason;
+  assert.match(failureReason, /401 Incorrect API key provided/);
+  assert.doesNotMatch(failureReason, /abc123SECRET/);
+
+  // A standard role is bounded by its model-call budget, not by a hidden default tool-call ceiling.
+  faux.setResponses([
+    ...Array.from({ length: 25 }, (_, i) =>
+      fauxAssistantMessage(fauxToolCall("repo_list", {}, { id: `list-${i}` }), { stopReason: "toolUse" })),
+    fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "standard candidate\n" }, { id: "write" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("Changed the value"),
+  ]);
+  const standardRun = await startRepository("pi-standard", parseConfig({ output, maxCalls: 30, repo: { allowedPaths: ["src"] } }),
+    { repo: source, task: "Update the value", pi: host });
+  const standardResult = await standardRun.result;
+  assert.equal(standardResult.state, "completed", JSON.stringify(standardResult.summary));
+  assert.match(await readFile(join(standardResult.directory, "attempts", "initial", "candidate", "change.patch"), "utf8"), /\+standard candidate/);
 
   // The original GVS5H sequence must retain its completed code checkpoint after an equal call cutoff.
   const { startReference } = await import("../src/run-reference.ts");

@@ -1,0 +1,22 @@
+{
+  "c20a": "Track s and t as separate mutable state. XOR/shift precedence and the mask update order matter; the conditional t adjustment uses the newly computed s.",
+  "c14a": "Map order is LRU order: updating an existing key deletes and reinserts it. Zero weight falls back to its old weight only on a hit; evict oldest entries until within capacity.",
+  "c10a": "Compute each cell from already updated neighbors, then add that cost to the original grid cell. Parity controls distinct bonuses for up and left; ties choose the left branch marker.",
+  "c01a": "Array.map skips holes and fixes its iteration length at start, but checks each index as visited. Earlier callback mutations can fill/delete later slots; pushed elements are beyond the map range.",
+  "c17a": "A generator yields before consuming the corresponding next() argument; the first argument is ignored. Track t after each resumed yield, and the final return is not exposed by the supplied number of steps unless another next occurs.",
+  "c02a": "forEach captures the original length but reads live indexed values and skips holes. Splice/unshift shift later positions while the callback index still advances; appends beyond initial length are not visited.",
+  "c08a": "Set iteration is live and follows insertion order. Deleting/readding moves an item to the end, and newly added items may still be visited; avoid assuming a snapshot traversal.",
+  "c15a": "Sort after each append, then remove the item exactly k positions back. Record only when window size equals k; the chosen median is the lower middle, and q remains the final sorted window.",
+  "c06a": "A return in finally overrides try/catch returns. Catch adjusts n before finally doubles it; even x returns n−x while odd x returns the earlier pending result, with logging after doubling.",
+  "c04a": "Each closure has its own n and captured loop index, but all share mutable q. Construction updates q between closures; calls must be processed in the given order because each changes later calls.",
+  "c03a": "Spread copies are shallow: row arrays and meta objects remain aliased until a row slot is replaced. Track shared element objects, independent row arrays, and the shared meta mutation separately.",
+  "c19a": "Recursion alternates traversal direction by depth for arrays, while scalar visits update shared s in traversal order. Each array adds its depth after summing child return values; trace is postorder.",
+  "c13a": "Events sort by time, then end before start, then index. Add span area using the active count before applying each event; peak log changes only on a strict new maximum.",
+  "c18a": "Global replace visits numeric matches left-to-right with original string offsets. Update shared n per captured number, then emit repeated letter plus n; split afterward and filter empty pieces.",
+  "c09a": "Dijkstra selects the unvisited node by distance, breaking ties toward larger index. Relax directed edges with <= so equal-cost paths replace parents; unreachable-node behavior is not needed here.",
+  "c07a": "Map iteration is live: deleting/readding moves a key to the end, and appended keys can be visited. Setting an existing key changes its value without changing order; conditions use iteration step.",
+  "c12a": "Zero operations pop the min-heap; nonzero values push. During sift-down equal children favor the right child, while parent-child equality stops movement; record heap snapshots after each pop.",
+  "c05a": "Resolve promise callbacks by microtask queue order, including nested queueMicrotask calls and async continuation after await p. Drain all scheduled work before returning; the repeated awaits provide that time.",
+  "c16a": "Evaluate postfix operators by popping right operand then left. After each token, if the current top is divisible by t, add the current stack length before saving the snapshot.",
+  "c11a": "Find performs path halving/compression. Union attaches the smaller tree under the larger; ties attach the first root under the second. Log the surviving root and distinguish p from fully compressed roots."
+}

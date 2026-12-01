@@ -4,14 +4,30 @@
   "description": "Chungus repository workflows and GVS5H for Pi",
   "keywords": ["pi-package"],
   "type": "module",
+  "packageManager": "bun@1.3.14",
   "engines": {
     "node": ">=22.19.0"
   },
   "files": [
     "dist/src",
     "dist/extensions",
+    "dist/research/round2/benchmark",
+    "dist/research/system-control",
+    "research/round2/benchmark/prepare_lcb_smoke.py",
+    "research/round2/benchmark/inspect_swe_rebench.py",
+    "research/round2/benchmark/run_swe_rebench_controls.py",
+    "research/round2/benchmark/harbor_agent.py",
+    "research/round2/benchmark/harbor_pair.py",
+    "research/round2/benchmark/harbor_benchmark.py",
+    "research/round2/benchmark/harbor-conditions.mjs",
+    "research/round2/benchmark/study.mjs",
+    "research/round2/benchmark/harbor-report.mjs",
+    "research/round2/benchmark/swe-rebench-control-cohort.json",
+    "research/round2/benchmark/swe-rebench-workspace-audit.json",
+    "research/round2/benchmark/swe-rebench-2026-07-r4-provenance.json",
     "configs",
     "README.md",
+    "docs/usage.md",
     "THIRD_PARTY_NOTICES.md"
   ],
   "pi": {
@@ -21,11 +37,11 @@
   },
   "scripts": {
     "prebuild": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\"",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node --input-type=module -e \"import { copyFileSync } from 'node:fs'; copyFileSync('bun.lock', 'dist/src/harbor-bun.lock');\"",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test": "node --experimental-strip-types --test tests/*.test.ts research/round2/benchmark/*.test.ts research/round2/benchmark/*.test.mjs",
     "chungus": "node dist/src/cli.js",
-    "prepack": "npm run build"
+    "prepack": "bun run build"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",

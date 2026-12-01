@@ -1,24 +1,27 @@
 import { readFile } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import type { ContextPolicy } from "./context.ts";
 
-export const modes = ["single", "gvs5h-v2", "single-budgeted", "task-driven-raw", "pi-standard", "pi-gvs5h", "pi-task-driven", "pi-single-budgeted"] as const;
+export const modes = ["single", "gvs5h-v2", "single-budgeted", "single-best-of-n", "task-driven-raw", "pi-standard", "pi-gvs5h", "pi-task-driven", "pi-single-budgeted"] as const;
 export type Mode = typeof modes[number];
-const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type ThinkingLevel = typeof thinkingLevels[number];
 
 export interface CheckSpec {
   readonly id: string;
   readonly argv: readonly string[];
-  readonly timeoutMs: number;
+  /** Optional; a check runs until it finishes unless a deadline is configured. */
+  readonly timeoutMs?: number;
 }
 
 export interface RepoPolicy {
   readonly allowedPaths: readonly string[];
   readonly protectedPaths: readonly string[];
   readonly checks: readonly CheckSpec[];
-  readonly maxToolCallsPerRole: number;
+  /** Optional tool-call budgets. Without them only the model-call budget bounds a run. */
+  readonly maxToolCallsPerRole?: number;
   readonly maxToolCallsPerSlot?: number;
-  readonly roleTimeoutMs: number;
+  readonly roleTimeoutMs?: number;
   readonly instructions: readonly string[];
 }
 
@@ -36,7 +39,8 @@ export interface ModelPolicy {
 export interface DecisionPolicy {
   readonly mode: "disabled" | "heuristic" | "native-classifier" | "chat-json";
   readonly model?: ModelSpec;
-  readonly maxCalls: number;
+  /** Opt-in cap on decision-model requests; when absent every decision goes to the model. */
+  readonly maxCalls?: number;
   readonly threshold: number;
 }
 
@@ -51,13 +55,30 @@ export interface SchedulerPolicy {
   readonly effortLevels: readonly ThinkingLevel[];
 }
 
+export type SystemControlPolicy = ({
+  readonly map: string;
+  readonly build?: never;
+} | {
+  readonly map?: never;
+  readonly build: { readonly repository: string; readonly builder: "none" | ModelSpec };
+}) & {
+  readonly localize: boolean;
+  readonly handoffTokens?: number;
+  readonly variant?: "plain" | "criticality";
+  readonly maintain?: ModelSpec;
+};
+
 export interface ResearchPolicy {
   readonly rollback: boolean;
   readonly scheduler: SchedulerPolicy;
   readonly context?: ContextPolicy;
+  readonly systemControl?: SystemControlPolicy;
   readonly decision: DecisionPolicy;
   readonly roleGuidance?: Readonly<Partial<Record<"planner" | "worker" | "manager" | "finalizer", string>>>;
 }
+
+/** GVS5H's manager-to-worker round cap (SPEC 4.3), also the bounded repair budget of the single-role controls. */
+export const DESIGN_ROUNDS = 10;
 
 export const defaultScheduler: SchedulerPolicy = {
   order: "ordered", manager: "blocked", managerRetries: 1, finalizer: true, earlyStop: false, entryRouting: false,
@@ -67,16 +88,22 @@ export const defaultScheduler: SchedulerPolicy = {
 export interface Config {
   readonly sandbox: { readonly image: string; readonly runtime?: string } | undefined;
   readonly repo: RepoPolicy | undefined;
-  readonly maxRounds: number;
-  readonly maxCalls: number;
-  readonly timeoutMs: number;
+  /** Optional round cap. Unset: task-driven modes run until every task is settled; GVS5H and the
+   * budgeted single-role controls use their design default (DESIGN_ROUNDS). */
+  readonly maxRounds?: number;
+  /** Optional model-call budget. Unset means the run continues until the agents finish. */
+  readonly maxCalls?: number;
+  /** Optional wall-clock deadline for a whole run. */
+  readonly timeoutMs?: number;
   readonly output: string;
   readonly models?: ModelPolicy;
   readonly research?: ResearchPolicy;
-  // Settled-usage limits stop subsequent dispatches; maxCalls is the hard dispatch cap.
+  // Settled-usage limits stop subsequent dispatches; maxCalls, when set, is the hard dispatch cap.
   readonly maxCostUsd?: number;
   readonly maxTokens?: number;
   readonly singleReview?: boolean;
+  /** Number of independent samples in the preregistered raw-code best-of-N control. */
+  readonly bestOfN?: number;
   readonly publicSamplePolicy?: "reference" | "strict";
 }
 
@@ -85,7 +112,7 @@ export function record(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function keys(value: unknown, label: string, names: readonly string[]): Record<string, unknown> {
+export function keys(value: unknown, label: string, names: readonly string[]): Record<string, unknown> {
   const row = record(value, label);
   for (const key of Object.keys(row)) if (!names.includes(key)) throw new Error(`Unknown ${label} field ${key}`);
   return row;
@@ -101,6 +128,15 @@ function integer(value: unknown, label: string, min: number, max: number): numbe
     throw new Error(`${label} must be an integer from ${min} through ${max}`);
   }
   return value;
+}
+
+// Node timers fire almost immediately for longer delays, so this is the only deadline ceiling.
+const MAX_TIMER_MS = 2_147_483_647;
+function optionalDeadline(value: unknown, label: string): number | undefined {
+  return value === undefined ? undefined : integer(value, label, 1, MAX_TIMER_MS);
+}
+function optionalCount(value: unknown, label: string): number | undefined {
+  return value === undefined ? undefined : integer(value, label, 1, Number.MAX_SAFE_INTEGER);
 }
 
 function strings(value: unknown, label: string): string[] {
@@ -143,8 +179,35 @@ function parseModels(input: unknown): ModelPolicy {
     ...(roles === undefined ? {} : { roles }) };
 }
 
+function parseSystemControl(input: unknown, decision: DecisionPolicy): SystemControlPolicy {
+  const label = "research.systemControl";
+  const row = keys(input, label, ["map", "build", "localize", "variant", "maintain", "handoffTokens"]);
+  if ((row.map === undefined) === (row.build === undefined)) throw new Error(`Specify exactly one of ${label}.map or ${label}.build`);
+  let source: { map: string } | { build: NonNullable<SystemControlPolicy["build"]> };
+  if (row.build === undefined) {
+    const map = requiredText(row.map, `${label}.map`);
+    if (!isAbsolute(map) || map.includes("\0")) throw new Error(`${label}.map must be an absolute path`);
+    source = { map };
+  } else {
+    const build = keys(row.build, `${label}.build`, ["repository", "builder"]);
+    const repository = requiredText(build.repository, `${label}.build.repository`);
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) throw new Error("Use an owner/repository name");
+    const builder = build.builder === "none" ? "none" : parseModel(build.builder, `${label}.build.builder`);
+    source = { build: { repository, builder } };
+  }
+  const localize = boolean(row.localize, `${label}.localize`);
+  const handoffTokens = row.handoffTokens === undefined ? undefined
+    : integer(row.handoffTokens, `${label}.handoffTokens`, 0, Number.MAX_SAFE_INTEGER);
+  if (handoffTokens !== undefined && !localize) throw new Error("A joint handoff requires System Control localization");
+  if (localize && decision.mode !== "native-classifier" && decision.mode !== "chat-json")
+    throw new Error("System Control localization requires a model-backed research.decision");
+  return { ...source, localize, ...(handoffTokens === undefined ? {} : { handoffTokens }),
+    ...(row.variant === undefined ? {} : { variant: choice(row.variant, `${label}.variant`, ["plain", "criticality"] as const) }),
+    ...(row.maintain === undefined ? {} : { maintain: parseModel(row.maintain, `${label}.maintain`) }) };
+}
+
 function parseResearch(input: unknown): ResearchPolicy {
-  const row = keys(input, "research", ["rollback", "scheduler", "context", "decision", "roleGuidance"]);
+  const row = keys(input, "research", ["rollback", "scheduler", "context", "decision", "roleGuidance", "systemControl"]);
   const s = keys(row.scheduler ?? {}, "research.scheduler", ["order", "manager", "managerRetries", "finalizer", "earlyStop", "entryRouting", "effort", "effortLevels"]);
   const effortLevels = s.effortLevels === undefined ? defaultScheduler.effortLevels :
     strings(s.effortLevels, "scheduler.effortLevels").map((level) => choice(level, "scheduler.effortLevels", thinkingLevels));
@@ -160,7 +223,8 @@ function parseResearch(input: unknown): ResearchPolicy {
   };
   const d = keys(row.decision ?? {}, "research.decision", ["mode", "model", "maxCalls", "threshold"]);
   const mode = choice(d.mode ?? "disabled", "decision.mode", ["disabled", "heuristic", "native-classifier", "chat-json"]);
-  const decision: DecisionPolicy = { mode, maxCalls: integer(d.maxCalls ?? 12, "decision.maxCalls", 0, 1000),
+  const decision: DecisionPolicy = { mode,
+    ...(d.maxCalls === undefined ? {} : { maxCalls: integer(d.maxCalls, "decision.maxCalls", 0, Number.MAX_SAFE_INTEGER) }),
     threshold: number(d.threshold ?? 0.5, "decision.threshold", 0, 1),
     ...(d.model === undefined ? {} : { model: parseModel(d.model, "decision.model") }) };
   if ((mode === "native-classifier" || mode === "chat-json") && !decision.model) throw new Error("Model-backed decisions require decision.model");
@@ -169,7 +233,7 @@ function parseResearch(input: unknown): ResearchPolicy {
     "observationChars", "recentObservations", "retrieve", "retrievalLimit", "minScore"]);
   const context: ContextPolicy | undefined = c === undefined ? undefined : {
     selection: choice(c.selection ?? "full", "context.selection", ["full", "heuristic", "decision"]),
-    maxChars: integer(c.maxChars ?? 32000, "context.maxChars", 1, 1_000_000),
+    maxChars: integer(c.maxChars ?? 32000, "context.maxChars", 1, Number.MAX_SAFE_INTEGER),
     compaction: choice(c.compaction ?? "off", "context.compaction", ["off", "mask", "decision"]),
     observationChars: integer(c.observationChars ?? 1000, "context.observationChars", 160, 100_000),
     recentObservations: integer(c.recentObservations ?? 2, "context.recentObservations", 0, 100),
@@ -188,7 +252,8 @@ function parseResearch(input: unknown): ResearchPolicy {
     return [role, text];
   }));
   return { rollback: boolean(row.rollback ?? true, "research.rollback"), scheduler, decision, ...(context === undefined ? {} : { context }),
-    ...(roleGuidance === undefined ? {} : { roleGuidance }) };
+    ...(roleGuidance === undefined ? {} : { roleGuidance }),
+    ...(row.systemControl === undefined ? {} : { systemControl: parseSystemControl(row.systemControl, decision) }) };
 }
 
 function repositoryPaths(value: unknown, label: string): string[] {
@@ -215,36 +280,42 @@ function parseRepository(input: unknown): RepoPolicy {
     const check = keys(value, "check", ["id", "argv", "timeoutMs"]);
     const argv = strings(check.argv, "check.argv");
     if (!argv.length || argv.some((part) => part.includes("\0"))) throw new Error("check.argv must contain a command and usable arguments");
-    return { id: requiredText(check.id, "check.id"), argv,
-      timeoutMs: integer(check.timeoutMs ?? 30_000, "check.timeoutMs", 1, 600_000) };
+    const timeoutMs = optionalDeadline(check.timeoutMs, "check.timeoutMs");
+    return { id: requiredText(check.id, "check.id"), argv, ...(timeoutMs === undefined ? {} : { timeoutMs }) };
   });
   if (new Set(checks.map(({ id }) => id)).size !== checks.length) throw new Error("Repository check IDs must be unique");
+  const maxToolCallsPerRole = optionalCount(row.maxToolCallsPerRole, "repo.maxToolCallsPerRole");
+  const maxToolCallsPerSlot = optionalCount(row.maxToolCallsPerSlot, "repo.maxToolCallsPerSlot");
+  const roleTimeoutMs = optionalDeadline(row.roleTimeoutMs, "repo.roleTimeoutMs");
   return {
     allowedPaths: repositoryPaths(row.allowedPaths, "repo.allowedPaths"),
     protectedPaths: repositoryPaths(row.protectedPaths ?? [], "repo.protectedPaths"),
     instructions: repositoryPaths(row.instructions ?? [], "repo.instructions"),
-    checks, maxToolCallsPerRole: integer(row.maxToolCallsPerRole ?? 20, "repo.maxToolCallsPerRole", 1, 100),
-    ...(row.maxToolCallsPerSlot === undefined ? {} : {
-      maxToolCallsPerSlot: integer(row.maxToolCallsPerSlot, "repo.maxToolCallsPerSlot", 1, 1000),
-    }),
-    roleTimeoutMs: integer(row.roleTimeoutMs ?? 120_000, "repo.roleTimeoutMs", 1, 3_600_000),
+    checks,
+    ...(maxToolCallsPerRole === undefined ? {} : { maxToolCallsPerRole }),
+    ...(maxToolCallsPerSlot === undefined ? {} : { maxToolCallsPerSlot }),
+    ...(roleTimeoutMs === undefined ? {} : { roleTimeoutMs }),
   };
 }
 
 export function parseConfig(input: unknown): Config {
-  const row = keys(input, "config", ["sandbox", "repo", "maxRounds", "maxCalls", "timeoutMs", "output", "models", "research", "maxCostUsd", "maxTokens", "singleReview", "publicSamplePolicy"]);
+  const row = keys(input, "config", ["sandbox", "repo", "maxRounds", "maxCalls", "timeoutMs", "output", "models", "research", "maxCostUsd", "maxTokens", "singleReview", "bestOfN", "publicSamplePolicy"]);
+  const timeoutMs = optionalDeadline(row.timeoutMs, "timeoutMs");
+  const maxCalls = optionalCount(row.maxCalls, "maxCalls");
+  const maxRounds = optionalCount(row.maxRounds, "maxRounds");
   return {
     sandbox: row.sandbox === undefined ? undefined : parseSandbox(row.sandbox),
     repo: row.repo === undefined ? undefined : parseRepository(row.repo),
-    maxRounds: integer(row.maxRounds ?? 10, "maxRounds", 1, 100),
-    maxCalls: integer(row.maxCalls ?? 34, "maxCalls", 1, 1000),
-    timeoutMs: integer(row.timeoutMs ?? 600_000, "timeoutMs", 1, 3_600_000),
+    ...(maxRounds === undefined ? {} : { maxRounds }),
+    ...(maxCalls === undefined ? {} : { maxCalls }),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
     output: requiredText(row.output ?? "runs", "output"),
     ...(row.models === undefined ? {} : { models: parseModels(row.models) }),
     ...(row.research === undefined ? {} : { research: parseResearch(row.research) }),
     ...(row.maxCostUsd === undefined ? {} : { maxCostUsd: number(row.maxCostUsd, "maxCostUsd", 0, 1_000_000) }),
     ...(row.maxTokens === undefined ? {} : { maxTokens: integer(row.maxTokens, "maxTokens", 0, 1_000_000_000) }),
     ...(row.singleReview === undefined ? {} : { singleReview: boolean(row.singleReview, "singleReview") }),
+    ...(row.bestOfN === undefined ? {} : { bestOfN: integer(row.bestOfN, "bestOfN", 1, 20) }),
     ...(row.publicSamplePolicy === undefined ? {} : { publicSamplePolicy: choice(row.publicSamplePolicy, "publicSamplePolicy", ["reference", "strict"] as const) }),
   };
 }
