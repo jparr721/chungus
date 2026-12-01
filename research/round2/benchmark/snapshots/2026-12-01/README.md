@@ -23,9 +23,45 @@ The 143 graded attempts account for at least **$118.28** in model inference. Inc
 - In the head-to-head tie, Standard + map solved `marimo-9766` and `typescript-go-4062`, which standalone Pi missed. Standalone Pi solved `fallow-913` and `gleam-5797`, which Standard + map missed.
 - Against Standard, Standard + map retained all seven solves and added `arcadedb-4411`, `fallow-821` and `oxc-22623`.
 
+<details>
+<summary>Show all 24 bugs and their official outcomes</summary>
+
+✓ solved · × unsolved · pending means the verifier has yet to return a grade. Each row is the same bug across all six configurations.
+
+| Bug | Standalone Pi | Standard | Standard + map | Task-driven | Task-driven + map | Task-driven + map + handoff |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| `arcadedb-4411` | ✓ | × | ✓ | ✓ | ✓ | ✓ |
+| `ruff-25414` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `vinext-1371` | × | × | × | × | × | × |
+| `fallow-762` | × | × | × | × | × | × |
+| `fallow-821` | ✓ | × | ✓ | ✓ | × | ✓ |
+| `fallow-824` | × | × | × | ✓ | × | × |
+| `fallow-913` | ✓ | × | × | × | × | × |
+| `gleam-5797` | ✓ | × | × | ✓ | × | × |
+| `lisette-491` | × | × | × | × | ✓ | ✓ |
+| `lisette-627` | × | × | × | × | ✓ | ✓ |
+| `lisette-657` | × | × | × | × | × | × |
+| `pyscn-500` | ✓ | ✓ | ✓ | ✓ | ✓ | × |
+| `marimo-9626` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `marimo-9754` | × | × | × | × | × | × |
+| `marimo-9766` | × | ✓ | ✓ | × | × | × |
+| `typescript-go-4062` | × | ✓ | ✓ | ✓ | pending | ✓ |
+| `mikro-orm-7799` | × | × | × | × | × | × |
+| `base-ui-4903` | × | × | × | × | × | × |
+| `rewrite-7784` | × | × | × | × | × | × |
+| `oxc-22623` | ✓ | × | ✓ | × | × | × |
+| `vize-1265` | ✓ | ✓ | ✓ | × | ✓ | ✓ |
+| `vize-1281` | × | × | × | × | × | × |
+| `vize-769` | × | × | × | × | × | × |
+| `core-14877` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+
+</details>
+
 ## What ran
 
 The benchmark used SWE-rebench July 2026 revision `2026-07-r4`, Pi 1.7.0 and GPT-6 Luna at medium reasoning effort. All 24 tasks passed Harbor's controls. The untouched checkout scored 0 and the reference fix scored 1. Each configuration received one attempt per task. The retries replaced selected Chungus errors with attempts using a corrected implementation. Each settled grade comes from the official verifier.
+
+Of the ten trials selected for a retry, eight originally failed while producing map descriptions and two exceeded Jev’s request size. At this snapshot, four retries had solved the bug, five had received an official unsolved grade, and one was pending. The recorded-spend total includes the original attempts.
 
 **Standalone Pi** uses Harbor's native Pi agent. **Standard** runs one Pi session with Chungus's repository tools. **Task-driven** schedules work across Pi roles from a task dependency graph. Each **+ map** configuration builds a fresh System Control map with Luna inside the timed trial and uses Jev to rank files. **+ handoff** also lets Jev rank prior task findings alongside files under a 4,096-token optional context budget.
 

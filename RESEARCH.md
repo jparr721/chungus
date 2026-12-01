@@ -2,7 +2,7 @@
 
 Chungus investigates whether a new inference-time orchestration architecture inspired by GVS5H can improve DeepSeek's coding capabilities, and whether decision-model-assisted execution and context management can make those improvements substantially more cost-efficient.
 
-These questions define the research direction independently of implementation choices. Whether Chungus becomes a Pi extension, a fork, or a separate harness remains open.
+These questions guide the research. The current implementation is a Pi extension. The repository benchmark compares it with Harbor's standalone Pi agent on the same bugs.
 
 Track answers, confidence and remaining experiments in [research/STATUS.md](research/STATUS.md). The initial key-free Luna/Terra experiments are recorded in [research/KEYFREE_RESEARCH.md](research/KEYFREE_RESEARCH.md).
 

@@ -1,19 +1,35 @@
 # Research tracker
 
-**18 questions · 13 initial results · 3 partially tested · 2 not tested**
+Updated December 1, 2026. The tracker covers 18 research questions. The earlier coding and context pilots used Luna and Terra. The repository benchmark used GPT-6 Luna at medium effort and Jev for file ranking. The DeepSeek questions remain open.
 
-Last updated: 28 November 2026. None of the results have been independently
-repeated yet. The first tests used Luna and Terra, not DeepSeek.
+## Repository benchmark
 
-- [Original research questions](../RESEARCH.md)
-- [Detailed experiments and results](KEYFREE_RESEARCH.md)
+**Does building a repository map help fix more bugs, and what does it cost?** We compared six configurations on 24 SWE-rebench bugs. Each used the same task checkout and official verifier. The December 1 snapshot has 143 of 144 grades, with one retry pending. Each configuration has at most one effective grade per bug.
+
+| What changed | Matched bugs | Solves before → after | Gained / lost | Graded inference USD before → after | Mean agent minutes before → after |
+|---|---:|---:|---:|---:|---:|
+| Standalone Pi → Chungus Standard | 24 | 10 → 7 | 2 / 5 | $0.33 → $0.47 | 5.3 → 14.3 |
+| Standard → Standard + map | 24 | 7 → 10 | 3 / 0 | $0.47 → ≥$41.22 | 14.3 → 100.1 |
+| Standard → Task-driven | 24 | 7 → 9 | 4 / 2 | $0.47 → $0.87 | 14.3 → 23.0 |
+| Task-driven → Task-driven + map | 23 | 8 → 8 | 3 / 3 | $0.76 → ≥$31.13 | 12.7 → 83.0 |
+| Task-driven + map → add ranked handoff | 23 | 8 → 8 | 1 / 1 | ≥$31.13 → $30.49 | 83.0 → 91.7 |
+
+Each row counts only bugs graded for both configurations. A gain is a bug solved only after the change. A loss is a bug solved only before it. The two 23-bug comparisons exclude `typescript-go-4062`, which was awaiting its Task-driven + map grade. Agent time includes map building. The ≥ symbol marks missing call charges.
+
+Standard + map and standalone Pi both solved ten. They shared eight solves. The mapped configuration gained `marimo-9766` and `typescript-go-4062` relative to Pi and lost `fallow-913` and `gleam-5797`. Building the maps alone accounted for $39.84 of Standard + map's recorded spend. [Cost plot, configuration definitions and per-task grades](round2/benchmark/snapshots/2026-12-01/README.md)
+
+**Proposed next iteration.** Change which files Luna maps by selecting candidates from the issue text and repository search. Keep Standard, the builder model, Jev and the verifier fixed. Start with `arcadedb-4411` and `oxc-22623` (gains from the full map), `marimo-9766` (both Standard variants solved it) and `fallow-913` (only standalone Pi solved it). Compare the new run with saved grades, costs and times for those four bugs. They were selected using the known outcomes, so a promising result still needs a broader comparison.
+
+For future iterations, append one row for each change, name its comparator and link the dated task results. Use the same graded bugs on both sides. Keep prior snapshots available when a pending grade arrives.
+
+The original questions and the earlier pilot measurements are available in the [research questions](../RESEARCH.md) and [key-free pilot results](KEYFREE_RESEARCH.md).
 
 ## 1. Capability improvement
 
 | Question | What we found | Verdict | Next test |
 |---|---|---|---|
 | **1.1** Can orchestration make DeepSeek better at coding? | Planner and worker solved 8/12; single agent solved 5/12. | Initial — promising | Repeat with DeepSeek and more tasks. |
-| **1.2** Can we outperform standard Pi on real repositories? | No experiment yet. | Not tested | Compare both harnesses on real repositories. |
+| **1.2** Can we outperform standalone Pi on real repositories? | With Luna, Standard + map tied Pi at 10/24 with eight shared solves. | Initial result on Luna | Try task-selected maps on matched bugs. |
 | **1.3** Does orchestration help with the same inference budget? | 8/12 vs 7/12 with the same number of calls. | Initial — inconclusive | Match the actual token budgets. |
 | **1.4** Which orchestration changes improve on GVS5H? | Separating planning and execution helped slightly. | Partial | Test each change against original GVS5H. |
 
@@ -44,7 +60,7 @@ repeated yet. The first tests used Luna and Terra, not DeepSeek.
 | Question | What we found | Verdict | Next test |
 |---|---|---|---|
 | **4.1** Can we preserve improved capability while significantly reducing total cost? | Individual optimizations tested; not the full combination. | Partial | Combine the best approaches and measure cost and quality. |
-| **4.2** Can Chungus achieve better performance for the same or lower cost than Pi? | No experiment yet. | Not tested | Compare both systems across several budgets. |
+| **4.2** Can Chungus achieve better performance for the same or lower cost than Pi? | The best observed solve count tied Pi. Standard + map spent at least $41.22 against Pi's $0.33 on the same 24 bugs. | Initial result on Luna | Measure whether a smaller map retains solves at lower cost. |
 
 ## How we track confidence
 
@@ -55,5 +71,4 @@ experiments across more tasks and independent runs, then measure actual
 input and output tokens, model costs and task success. Update each question
 with its result and remaining uncertainty. Negative results count too.
 
-The context measurements above are character counts, not billed tokens or
-measured cost savings.
+The early context pilots measured characters. The SWE-rebench dollar figures use per-call inference receipts and price estimates as described in the dated report.

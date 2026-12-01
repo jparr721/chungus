@@ -2,6 +2,14 @@
 
 Chungus is a native Pi extension for research on coding-agent orchestration and context management. It preserves the GVS5H v2 reference and standard Pi controls, and adds configurable task-driven scheduling, context policies and advisory decision models. It uses Pi's model catalog and authentication.
 
+## What did the repository map change?
+
+On 24 SWE-rebench bugs, Chungus Standard solved seven with GPT-6 Luna. When Luna first built a repository map and Jev ranked files for the task, Standard kept those seven solves and added three. Standalone Pi also solved ten, with eight solves in common.
+
+The map came at a cost. Standard + map spent at least **$41.22** in model inference on the 24 graded attempts, including **$39.84** building maps. Standalone Pi spent **$0.33**. A separate Task-driven + map trial was still pending in the December 1 snapshot.
+
+Read the [research tracker](research/STATUS.md) for what each change gained or lost and what to try next. The [December 1 benchmark report](research/round2/benchmark/snapshots/2026-12-01/README.md) includes the cost plot, six configurations and individual bug outcomes.
+
 ## Load the plugin
 
 Use Pi `1.7.0`, Node `>=22.19.0`, and Bun `1.3.14`.
@@ -91,8 +99,6 @@ findings together under a 4,096-token optional handoff budget. Set
 grades after the agent finishes, so early stopping and finalizer comparisons
 require the [study with reviewed public checks](research/round2/benchmark/RUN_STUDY.md).
 
-See the [December 1 benchmark results](research/round2/benchmark/snapshots/2026-12-01/README.md) for per-task outcomes, inference costs and agent times across the six configurations.
-
 The one-task paired diagnostic remains available, with the OpenAI API key
 from Pi's login and GPT-6 Luna selected at medium thinking:
 
@@ -111,7 +117,7 @@ finishes. Optional `--calls N` sets a turn budget and `--version LABEL` a label.
 This is a one-task diagnostic, not a full SWE-rebench score. It requires
 Docker accessible from Pi and Harbor 0.27.0 on Pi's PATH.
 
-`/chungus benchmark swe-rebench` currently performs a read-only readiness review of a locally reviewed July 2026 inventory and its official control receipts. It cannot start inference. The real dataset archive, compatible base snapshots, and independent Harbor evaluator still need verification against the actual release; a fixture or a self-reported reward is not a substitute.
+`/chungus benchmark swe-rebench` on its own reviews the July 2026 inventory and its official control receipts. The published run used the `full` command and Harbor's official verifier. All 24 included tasks scored zero on the untouched checkout and one with the reference fix.
 
 The review binds the selected Luna model and medium effort to the documented cutoff, requires an explicit disposition for all 111 published problems, checks dates of the original issue and solution PR, and checks pinned task, verifier, image and control receipt identities. Only reviewed ordinary non-security engineering tasks are eligible. The cost-tier plan reports the number of paired attempts and nominal settled cost against the declared approval; identical ceilings are not evidence of identical realized compute.
 
