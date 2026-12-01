@@ -4,15 +4,77 @@ Chungus is a native Pi extension for research on coding-agent orchestration and 
 
 ## Load the plugin
 
-Use Pi `1.7.0` and Node `>=22.19.0`.
+Use Pi `1.7.0`, Node `>=22.19.0`, and Bun `1.3.14`.
 
 ```sh
-npm ci
-npm run build
+bun install --frozen-lockfile --ignore-scripts
+bun run build
 pi -e "$PWD/dist/extensions/index.js"
 ```
 
 To make Chungus available in later Pi sessions, run `pi install "$PWD"` from the built checkout.
+
+## SWE-rebench July 2026
+
+Run the full benchmark from interactive Pi with GPT-6 Luna selected at medium
+thinking, after logging in to OpenAI (`/login`) and TypeSafe (`/login typesafe`):
+
+```text
+/chungus benchmark swe-rebench full
+```
+
+It runs standalone Pi and every Chungus configuration, including the seven
+that use the TypeSafe Jev decision model, on each of the 24 reviewed tasks:
+3 attempts, 4 trials at a time. `--attempts N`, `--parallel N` and
+`--version LABEL` override those defaults.
+Preparation makes no model calls; it then asks for confirmation with the exact
+trial count (tasks × configurations × attempts). The official no-model controls
+run next, and only tasks that pass them get paid trials. No trial has a turn,
+time or dollar limit, and no trial is re-run. Transient provider errors
+(throttling, overload, 5xx) get the same three backed-off retries standalone Pi
+makes by default, in both arms and for Jev. Pi's own logins supply both keys,
+and only the paid phase receives them. Open the reported `report.html`, or
+`summary.json` beside it, for solve rate, cost and tokens per configuration,
+plus every comparison against standalone Pi.
+
+The one-task paired diagnostic remains available, with the OpenAI API key
+from Pi's login and GPT-6 Luna selected at medium thinking:
+
+```text
+/chungus benchmark swe-rebench run
+/chungus-status
+/chungus-cancel
+/chungus-inspect
+```
+
+The command prepares the reviewed task, runs the official no-model controls,
+then runs standalone Pi and Chungus in independent Harbor trials after
+confirmation. Open the reported `report.html` to see the version's results.
+The diagnostic has no model-turn, time or dollar limit: each arm runs until it
+finishes. Optional `--calls N` sets a turn budget and `--version LABEL` a label.
+This is a one-task diagnostic, not a full SWE-rebench score. It requires
+Docker accessible from Pi and Harbor 0.27.0 on Pi's PATH.
+
+`/chungus benchmark swe-rebench` currently performs a read-only readiness review of a locally reviewed July 2026 inventory and its official control receipts. It cannot start inference. The real dataset archive, compatible base snapshots, and independent Harbor evaluator still need verification against the actual release; a fixture or a self-reported reward is not a substitute.
+
+The review binds the selected Luna model and medium effort to the documented cutoff, requires an explicit disposition for all 111 published problems, checks dates of the original issue and solution PR, and checks pinned task, verifier, image and control receipt identities. Only reviewed ordinary non-security engineering tasks are eligible. The cost-tier plan reports the number of paired attempts and nominal settled cost against the declared approval; identical ceilings are not evidence of identical realized compute.
+
+## LiveCodeBench in Pi
+
+The primary study is blocked until a reviewed, full-test, post-cutoff cohort is ready. The public LiveCodeBench v6 release predates the published Luna training cutoffs. The default `/chungus benchmark livecodebench` command refuses to spend credits on the old diagnostic cohort. Select a model and reasoning effort inside Pi; the explicit diagnostic command remains available for infrastructure checks only:
+
+```text
+/chungus benchmark livecodebench smoke
+/chungus-status
+/chungus-cancel
+/chungus-inspect
+```
+
+The benchmark command presents the selected model, reasoning level and nominal $10 inference ceiling (20 attempts, $0.50 per attempt). Accepting it prepares the pinned five-problem LiveCodeBench v6 smoke cohort, pulls a Python Docker image if required, independently checks known-good and known-bad solutions, then runs the four native Chungus capability controls. No model inference starts if preparation or grading validation fails. Python 3, Node and a working Docker daemon are required; no separate model login or benchmark script is needed. The first preparation downloads approximately 134 MB.
+
+The progress widget shows per-condition grades, in-flight and settled model calls, observed input/output/reasoning/cache tokens, billed and catalog-estimated costs, and elapsed time. Unknown or in-flight receipts are not treated as zero. `/chungus-inspect` displays the final comparison and report path. Frozen inputs, outputs and usage artifacts are stored under `~/.cache/chungus/benchmarks/livecodebench-smoke/`. Cancelling retains settled results. The nominal spend is a settled-usage ceiling, not a hard pre-dispatch maximum.
+
+This fixed cohort uses genuine competition problems and a small, independent slice of their hidden tests. It is for end-to-end validation, **not** a full LiveCodeBench score or a GVS5H paper replication. No general benchmark source or repository target is accepted by this native command.
 
 ## Run a repository task
 
@@ -54,7 +116,11 @@ Start with [configs/research.json](configs/research.json), which uses the host's
 | `research.rollback` | Whether task-driven and budgeted single-role recovery can select earlier public-valid checkpoints |
 | `singleReview` | Default `true`: allow one same-role review if no repair was needed; `false` for the repair-only comparison |
 | `publicSamplePolicy` | `strict` requires successful exit and matching output; `reference` preserves pinned GVS5H semantics (default for `gvs5h-v2`) |
-| `maxCalls`, `maxRounds`, `maxTokens`, `maxCostUsd` | Shared dispatch and round limits; optional settled usage limits |
+| `maxCalls`, `maxRounds`, `maxTokens`, `maxCostUsd` | Optional limits; unset means none. Without `maxRounds`, task-driven modes run until every task is settled, while GVS5H and the budgeted single-role controls use their design default of 10 rounds |
+| `timeoutMs`, `repo.roleTimeoutMs`, `repo.checks[].timeoutMs` | Optional wall-clock deadlines. Unset means none: a run, role or check continues until it finishes |
+| `repo.maxToolCallsPerRole`, `repo.maxToolCallsPerSlot` | Optional tool-call budgets. Unset means none |
+
+Repository workspaces have no file-count, file-size or tree-size limits, and keep symlinks and submodules as read-only entries. The check sandbox isolates programs (no network, read-only image, unprivileged user, no capabilities) but sets no process, file, memory, storage or CPU limits.
 
 The `research` policies apply to task-driven modes, except rollback also applies to budgeted single-role controls. Tool-observation compaction and the explicit recall tool apply to repository agents; raw-code roles use handoff selection and automatic retrieval. The implementation logic lives in `src/pi/task-driven.ts`, `src/context.ts`, and `src/decision.ts`; configure those policies independently before changing code. For model-guided context selection, for example, set these fields within the research config (replace the provider and ID with an available Pi **classifier** model):
 
@@ -73,7 +139,7 @@ The `research` policies apply to task-driven modes, except rollback also applies
 
 The decision service scores supplied eligible IDs; deterministic code retains authority over scheduling, constraints and execution. Invalid scores or decision-call caps use an explicit deterministic fallback. No classifier training is needed. Compaction currently means non-destructive, source-linked masking of old tool observations, not LLM summary generation or Pi's persisted session compaction. Recent tool groups, errors, instructions and original messages are retained.
 
-`maxCalls` gates Chungus dispatches; optional `maxTokens` and `maxCostUsd` stop on settled provider usage and reject unknown usage. A single already-dispatched request can exceed these thresholds; they are not guaranteed hard spending caps. `usage.json` and events retain billed/estimated costs and unknowns separately.
+`maxCalls`, when set, gates Chungus dispatches; optional `maxTokens` and `maxCostUsd` stop on settled provider usage and reject unknown usage. A single already-dispatched request can exceed these thresholds; they are not guaranteed hard spending caps. `usage.json` and events retain billed/estimated costs and unknowns separately.
 
 ## Run the paper scaffold
 
@@ -89,13 +155,13 @@ See the [upstream source and license](THIRD_PARTY_NOTICES.md).
 
 ## Headless runs and evaluation
 
-After building, run `npm run chungus -- --help`. The CLI's provider/model arguments name an available Pi chat model; configuration can override it per condition or role. Live inference always requires `--live` (and repository work requires `--allow-private-repo`).
+After building, run `bun run chungus -- --help`. The CLI's provider/model arguments name an available Pi chat model; configuration can override it per condition or role. Live inference always requires `--live` (and repository work requires `--allow-private-repo`).
 
 ```sh
-npm run chungus -- run --provider PROVIDER --model MODEL --mode pi-task-driven --repo /path/to/repo --task-file /path/to/task.txt --config /path/to/research.json --live --allow-private-repo
-npm run chungus -- benchmark --provider PROVIDER --model MODEL --manifest /path/to/manifest.json --output /path/to/runs --live
+bun run chungus -- run --provider PROVIDER --model MODEL --mode pi-task-driven --repo /path/to/repo --task-file /path/to/task.txt --config /path/to/research.json --live --allow-private-repo
+bun run chungus -- benchmark --provider PROVIDER --model MODEL --manifest /path/to/manifest.json --output /path/to/runs --live
 ```
 
 The benchmark runner freezes task/config bytes, model/runner identity, repository commits and grading identity, pairs independent attempts across conditions, persists frozen candidates and resumes without re-dispatching claimed attempts. The CLI's built-in `candidate-sha256-v1` grader is for exact expected-artifact fixtures; real external coding benchmarks must supply an independent grader through `runBenchmark`. Hidden labels are never passed to agent calls. A manifest has `schemaVersion: 1`, `repetitions`, `graderId`, `tasks` (`id`, `taskFile`, `expectedCandidateSha256`; also `repo` and `baseCommit` for repository tasks) and `conditions` (`id`, `mode`, `configFile`). Use actual SHA-256 hashes and paths relative to the manifest; keep raw and repository tasks separate.
 
-Run `npm test` for offline fixtures and `npm run typecheck && npm run build` with the pinned dependencies installed. Tests never make live model requests. The real Pi faux integration test explicitly skips only when the required packages are absent.
+Run `bun run test` for offline fixtures (core and research tests) and `bun run typecheck && bun run build` with the pinned dependencies installed. The Harbor runner's Python tests use Harbor 0.27.0's interpreter: `cd research/round2/benchmark && <harbor python> -B -m unittest discover -p 'test_*.py'`. Tests never make live model requests. The real Pi faux integration test explicitly skips only when the required packages are absent.

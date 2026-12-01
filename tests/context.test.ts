@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeContextQuery, compactObservations, contextArtifact, retrieveContext, selectContext } from "../src/context.ts";
+import { activeContextQuery, compactObservations, contextArtifact, fitContextWindow, retrieveContext, selectContext } from "../src/context.ts";
 import type { ContextPolicy, ContextRanker } from "../src/context.ts";
 
 const policy: ContextPolicy = { selection: "full", maxChars: 4000, compaction: "off", observationChars: 200,
@@ -8,7 +8,7 @@ const policy: ContextPolicy = { selection: "full", maxChars: 4000, compaction: "
 const signal = new AbortController().signal;
 const required = "Task: fix the comparator. Protected task and verification rules.";
 
-test("full context keeps original order without model calls and enforces its budget", async () => {
+test("full context keeps original order without model calls and is never cut by the handoff budget", async () => {
   const a = contextArtifact("the first observation");
   const b = contextArtifact("the second observation");
   const rank: ContextRanker = async () => assert.fail("Unexpected rank request");
@@ -18,7 +18,9 @@ test("full context keeps original order without model calls and enforces its bud
   assert.equal(projection.originalChars, projection.projectedChars);
   assert.ok(projection.text.startsWith(required));
   assert.ok(projection.text.indexOf(a.text) < projection.text.indexOf(b.text));
-  await assert.rejects(selectContext(required, "comparator", [a, b], [], { ...policy, maxChars: required.length }, signal), /Full context/);
+  const over = await selectContext(required, "comparator", [a, b], [], { ...policy, maxChars: required.length }, signal);
+  assert.deepEqual(over.included, [a.id, b.id]);
+  assert.equal(over.text, projection.text);
 });
 
 test("heuristic selection preserves required context and includes useful artifacts within exact character limit", async () => {
@@ -32,7 +34,11 @@ test("heuristic selection preserves required context and includes useful artifac
   assert.ok(projection.text.startsWith(required));
   assert.equal(projection.text.length, projection.projectedChars);
   assert.ok(projection.projectedChars <= 250);
-  await assert.rejects(selectContext(required, "comparator", [], [], { ...policy, selection: "heuristic", maxChars: 2 }, signal), /Required context/);
+  // Required context always survives; the budget only limits optional artifacts.
+  const tight = await selectContext(required, "comparator", [short], [], { ...policy, selection: "heuristic", maxChars: 2 }, signal);
+  assert.equal(tight.text, required);
+  assert.deepEqual(tight.included, []);
+  assert.deepEqual(tight.excluded, [short.id]);
 });
 
 test("decision selection uses configurable threshold over supplied IDs and falls back on invalid responses", async () => {
@@ -166,4 +172,23 @@ test("request-local active tool action survives a long opening task when scoring
     assert.match(boundedQuery, /src\/parser\.ts/);
     return { [artifact.id]: 1 };
   });
+});
+
+test("near the context window, the oldest tool outputs are masked until the request fits", async () => {
+  const big = (id: string) => [
+    { role: "assistant", content: [{ type: "toolCall", id, name: "repo_read", arguments: { path: id } }] },
+    { role: "toolResult", toolCallId: id, toolName: "repo_read", isError: false, content: [{ type: "text", text: `${id} ` + "x".repeat(40_000) }] },
+  ];
+  const messages = [{ role: "user", content: "Fix the task" }, ...big("first"), ...big("second"), ...big("third")];
+  const under = await fitContextWindow(messages, 1_000_000, signal);
+  assert.equal(under.changed, false);
+  assert.equal(under.messages, messages);
+  // About 30k estimated tokens; a 40k window leaves 23,616 after the 16,384-token reserve.
+  const fitted = await fitContextWindow(messages, 40_000, signal);
+  assert.equal(fitted.changed, true);
+  const text = (index: number) => JSON.stringify(fitted.messages[index]);
+  assert.match(text(2), /Observation masked/);
+  assert.doesNotMatch(text(6), /Observation masked/, "the newest tool output stays intact");
+  assert.ok(JSON.stringify(fitted.messages).length / 4 <= 40_000 - 16_384);
+  assert.equal(fitted.messages.length, messages.length);
 });

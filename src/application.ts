@@ -29,6 +29,11 @@ export async function launch(args: readonly string[], environment: {
   const config = { ...loaded, output: output ?? (mode.startsWith("pi-") ? "runs" : resolve(environment.cwd, "runs")) };
   const pi = environment.pi ? resolvePiSession(environment.pi, loaded.models?.default) : undefined;
   if (pi) for (const spec of Object.values(loaded.models?.roles ?? {})) resolvePiSession(pi, spec);
+  if (mode === "single-best-of-n") {
+    if (values.repo || values["allow-private-repo"] || environment.task) throw new Error("Best-of-N control uses a public programming benchmark task file");
+    const { startBestOfN } = await import("./run-best-of-n.ts");
+    return startBestOfN(config, { taskFile: fromCwd(values["task-file"]), live: values.live, pi });
+  }
   if (mode === "single" || mode === "gvs5h-v2" || mode === "single-budgeted" || mode === "task-driven-raw") {
     if (values.repo || values["allow-private-repo"] || environment.task) throw new Error("Reference modes use --task-file");
     if (mode === "single-budgeted" || mode === "task-driven-raw") {

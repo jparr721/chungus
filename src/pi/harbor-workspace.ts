@@ -1,0 +1,116 @@
+import { createHash } from "node:crypto";
+import { mkdir, realpath, rm } from "node:fs/promises";
+import { join, relative, resolve } from "node:path";
+import type { RepoPolicy } from "../config.ts";
+import { containsPath, git, gitPathRows, repositoryPath, accessPolicy } from "./workspace.ts";
+import type { RepositorySource, RepositoryWorkspace } from "./workspace.ts";
+
+// Harbor already supplies the pinned Git object database and storage. A Git
+// overlay reads immutable base objects and records only ordinary file edits;
+// symlinks and submodules are preserved without following them on the host.
+type Entry = { mode: string; oid: string };
+const empty = Buffer.alloc(0);
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const text = (data: Buffer) => decoder.decode(data);
+const regular = (entry: Entry) => entry.mode === "100644" || entry.mode === "100755";
+const same = (a?: Entry, b?: Entry) => a?.mode === b?.mode && a?.oid === b?.oid;
+
+export async function resolveHarborRepository(repo: string, expectedBase: string): Promise<RepositorySource> {
+  const root = await realpath(repo);
+  const top = await realpath(text(await git(root, ["rev-parse", "--show-toplevel"])).trim());
+  const base = text(await git(root, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+  if (root !== top || base !== expectedBase) throw new Error("Harbor checkout does not match the frozen task base");
+  // Prebuilt dependencies may be untracked and gitlinks may be uninitialized;
+  // regular tracked source must nevertheless match the same task base.
+  await git(root, ["diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "HEAD", "--"]);
+  return { root, base };
+}
+
+export async function openHarborWorkspace(source: RepositorySource, destination: string,
+  policy: Pick<RepoPolicy, "allowedPaths" | "protectedPaths">): Promise<RepositoryWorkspace> {
+  const directory = resolve(destination);
+  const distance = relative(source.root, directory);
+  if (!distance || (!distance.startsWith("../") && distance !== "..")) throw new Error("Harbor artifacts must be outside the checkout");
+  await resolveHarborRepository(source.root, source.base);
+  await mkdir(directory, { recursive: false, mode: 0o700 });
+  const run = (args: readonly string[], input: Buffer = empty, index?: string) => git(source.root, args, input, index);
+  const original = new Map<string, Entry>();
+  for (const row of gitPathRows(await run(["ls-tree", "-rz", "--full-tree", source.base]))) {
+    const split = row.indexOf("\t");
+    const [mode, , oid] = row.slice(0, split).split(" ");
+    const path = repositoryPath(row.slice(split + 1));
+    if (!mode || !oid || !["100644", "100755", "120000", "160000"].includes(mode) || !/^[a-f0-9]{40}$/.test(oid))
+      throw new Error("Invalid Harbor base tree entry");
+    original.set(path, { mode, oid });
+  }
+  // A separate index never stages or changes the actual checkout.
+  let files = new Map(original);
+  let checkpoint: Map<string, Entry> | undefined;
+  const access = accessPolicy(policy);
+  const protectedPath = access.isProtected;
+  function writable(path: string): string {
+    const name = repositoryPath(path);
+    if (access.touchesProtected(name) || !access.isAllowed(name)) throw new Error("File is outside the reviewed write policy");
+    const prior = files.get(name) ?? original.get(name);
+    if (prior && !regular(prior)) throw new Error("Base link and submodule entries are immutable");
+    return name;
+  }
+  return {
+    directory,
+    base: source.base,
+    async read(path) {
+      const name = repositoryPath(path);
+      if (protectedPath(name)) throw new Error("The repository path is protected");
+      const entry = files.get(name);
+      if (!entry) throw new Error("Repository file does not exist");
+      if (entry.mode === "160000") return "Pinned submodule commit: " + entry.oid;
+      return text(await run(["cat-file", "blob", entry.oid]));
+    },
+    async list(path) {
+      const name = path === undefined || path === "." ? undefined : repositoryPath(path);
+      if (name && protectedPath(name)) throw new Error("The repository path is protected");
+      return [...files.keys()].filter(p => !protectedPath(p) && (!name || containsPath(name, p))).sort();
+    },
+    async write(path, contents) {
+      const name = writable(path);
+      if (/[\ud800-\udfff]/u.test(contents)) throw new Error("Expected UTF-8 text");
+      // Native Git paths are not materialized on the host. Only real
+      // file/directory conflicts matter, not host case-folding behavior.
+      if ([...files.keys()].some(p => p !== name && (containsPath(p, name) || containsPath(name, p))))
+        throw new Error("Repository file and directory paths conflict");
+      const oid = text(await run(["hash-object", "-w", "--stdin"], Buffer.from(contents))).trim();
+      files.set(name, { mode: files.get(name)?.mode ?? "100644", oid });
+    },
+    async remove(path) {
+      const name = writable(path);
+      if (!files.delete(name)) throw new Error("Repository file does not exist");
+    },
+    async checkpoint() { checkpoint = new Map(files); },
+    async restoreCheckpoint() {
+      if (!checkpoint) throw new Error("No repository checkpoint to restore");
+      files = new Map(checkpoint);
+    },
+    async patch() {
+      const changed = [...new Set([...original.keys(), ...files.keys()])].sort().filter(p => !same(original.get(p), files.get(p)));
+      if (!changed.length) return { text: "", digest: createHash("sha256").update("").digest("hex"), files: changed };
+      const index = join(directory, "candidate-index"), proof = join(directory, "proof-index");
+      try {
+        await run(["read-tree", source.base], empty, index);
+        const updates = changed.map(p => {
+          const entry = files.get(p);
+          return entry ? `${entry.mode} ${entry.oid}\t${p}\0` : `0 ${"0".repeat(40)}\t${p}\0`;
+        }).join("");
+        await run(["update-index", "-z", "--index-info"], Buffer.from(updates), index);
+        const patch = await run(["diff", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", source.base], empty, index);
+        await run(["read-tree", source.base], empty, proof);
+        await run(["apply", "--cached", "--binary", "--whitespace=nowarn", "-"], patch, proof);
+        if (text(await run(["write-tree"], empty, proof)) !== text(await run(["write-tree"], empty, index)))
+          throw new Error("Harbor patch did not reproduce its candidate tree");
+        return { text: text(patch), digest: createHash("sha256").update(patch).digest("hex"), files: changed };
+      } finally {
+        await Promise.all([rm(index, { force: true }), rm(proof, { force: true })]);
+      }
+    },
+    async archive() { throw new Error("Harbor runs the independent verifier in its own task lifecycle"); },
+  };
+}

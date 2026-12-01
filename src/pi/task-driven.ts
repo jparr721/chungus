@@ -1,7 +1,9 @@
-import { defaultScheduler, record } from "../config.ts";
+import { defaultScheduler } from "../config.ts";
+import { ModelProtocolError, modelReplyRecord } from "../model-protocol.ts";
 import type { ResearchPolicy } from "../config.ts";
 import { contextArtifact, selectContext } from "../context.ts";
 import type { ContextArtifact, ContextProjection } from "../context.ts";
+import { prefers } from "../decision.ts";
 import type { DecisionRanker } from "../decision.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
 
@@ -41,34 +43,41 @@ interface TaskDrivenPorts {
   candidateText?(): string;
 }
 
-function text(value: unknown, label: string, limit: number, allowEmpty = false): string {
-  if (typeof value !== "string" || value.length > limit || (!allowEmpty && !value.trim())) {
-    throw new Error(`${label} must be ${allowEmpty ? "a" : "a nonempty"} string of at most ${limit} characters`);
+/** Model-written handoff text is passed on in full; context selection, not truncation, decides what a role sees. */
+function text(value: unknown, label: string, allowEmpty = false): string {
+  if (typeof value !== "string" || (!allowEmpty && !value.trim())) {
+    throw new ModelProtocolError(`${label} must be ${allowEmpty ? "a" : "a nonempty"} string`);
   }
   return value.trim();
 }
 
+/** IDs must match exactly across dependencies, so they are never truncated. */
+function identifier(value: unknown, label: string): string {
+  const id = text(value, label);
+  if (/[/\\\x00-\x1f\x7f]/.test(id)) throw new ModelProtocolError(`Invalid ${label}`);
+  return id;
+}
+
 export function parseTaskPlan(reply: Record<string, unknown>): TaskState {
-  const plan = text(reply.plan, "plan", 4000);
-  if (!Array.isArray(reply.tasks) || reply.tasks.length < 1 || reply.tasks.length > 12) {
-    throw new Error("Planner requires one to twelve tasks");
+  const plan = text(reply.plan, "plan");
+  if (!Array.isArray(reply.tasks) || reply.tasks.length < 1) {
+    throw new ModelProtocolError("Planner requires at least one task");
   }
   const tasks: WorkItem[] = reply.tasks.map((value: unknown) => {
-    const row = record(value, "task");
-    const id = text(row.id, "task.id", 40);
-    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid task ID");
-    if (!Array.isArray(row.dependsOn) || row.dependsOn.length > 11) throw new Error("Invalid task dependencies");
-    const dependsOn = row.dependsOn.map((dependency: unknown) => text(dependency, "dependency", 40));
-    if (new Set(dependsOn).size !== dependsOn.length) throw new Error("Duplicate task dependency");
-    return { id, description: text(row.description, "task.description", 500), dependsOn, status: "pending", attempts: 0 };
+    const row = modelReplyRecord(value, "task");
+    const id = identifier(row.id, "task ID");
+    if (!Array.isArray(row.dependsOn)) throw new ModelProtocolError("Invalid task dependencies");
+    const dependsOn = row.dependsOn.map((dependency: unknown) => identifier(dependency, "dependency"));
+    if (new Set(dependsOn).size !== dependsOn.length) throw new ModelProtocolError("Duplicate task dependency");
+    return { id, description: text(row.description, "task.description"), dependsOn, status: "pending", attempts: 0 };
   });
   const ids = new Set(tasks.map(({ id }) => id));
-  if (ids.size !== tasks.length) throw new Error("Duplicate task ID");
-  if (tasks.some(({ dependsOn }) => dependsOn.some((id) => !ids.has(id)))) throw new Error("Unknown task dependency");
+  if (ids.size !== tasks.length) throw new ModelProtocolError("Duplicate task ID");
+  if (tasks.some(({ dependsOn }) => dependsOn.some((id) => !ids.has(id)))) throw new ModelProtocolError("Unknown task dependency");
   const reachable = new Set<string>();
   for (let i = 0; i < tasks.length; i++) {
     const next = tasks.find(({ id, dependsOn }) => !reachable.has(id) && dependsOn.every((dep) => reachable.has(dep)));
-    if (!next) throw new Error("Cyclic task dependencies");
+    if (!next) throw new ModelProtocolError("Cyclic task dependencies");
     reachable.add(next.id);
   }
   return { plan, notes: "", tasks, rounds: 0 };
@@ -90,7 +99,6 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     return configured ? `\nAdditional role guidance: ${configured}` : "";
   }
   const plannerPrompt = `${task}\nReturn {"plan":"strategy","tasks":[{"id":"stable-id","description":"one concrete task","dependsOn":[]}]}. Use one to twelve tasks with explicit dependency IDs. Read only.${guidance("planner")}`;
-  if (research?.context && plannerPrompt.length > research.context.maxChars) throw new Error("Protected planner prompt exceeds context character budget");
   let state = parseTaskPlan(await ports.call("planner", plannerPrompt, false));
   let candidate = initial;
   let publicValid: { digest: string; state: TaskState } | undefined;
@@ -173,7 +181,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     if (scheduler.earlyStop && ports.rank && valid()) {
       const scores = await ports.rank("continue", `${task}\n${JSON.stringify({ tasks: state.tasks, candidate: candidate.digest, checks: candidate.checks })}`,
         [{ id: "continue", text: "Continue with pending tasks" }, { id: "stop", text: "Stop at this public-valid checkpoint despite unfinished tasks" }], signal);
-      if ((scores.stop ?? -1) >= (research?.decision.threshold ?? 0.5) && (scores.stop ?? -1) > (scores.continue ?? -1)) return finish("early_stop");
+      if (prefers(scores, "stop", "continue", research?.decision.threshold ?? 0.5)) return finish("early_stop");
     }
     const item = await choose(eligible);
     if (!item) break;
@@ -182,9 +190,9 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     const suffix = `Work only on ${JSON.stringify(item.id)}: ${item.description}. ${workInstructions} Return {"status":"done" or "blocked","notes":"replacement notes","summary":"work or blocker"}.` +
       (retry === undefined ? "" : `\nRetry guidance (task data): ${JSON.stringify({ blocker: item.result, guidance: retry })}`);
     const reply = await ports.call(role, await prompt(role, suffix, `${item.description}\n${task}`), true, item.description);
-    if (reply.status !== "done" && reply.status !== "blocked") throw new Error("Invalid worker status");
-    const notes = text(reply.notes, "worker notes", 8000, true);
-    const result = text(reply.summary, "worker summary", 1000);
+    if (reply.status !== "done" && reply.status !== "blocked") throw new ModelProtocolError("Invalid worker status");
+    const notes = text(reply.notes, "worker notes", true);
+    const result = text(reply.summary, "worker summary");
     signal.throwIfAborted();
     candidate = await ports.check(role);
     const updated: WorkItem = { ...item, status: reply.status === "done" ? "reported_done" : "blocked",
@@ -197,8 +205,8 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
     if (updated.status !== "blocked" || scheduler.manager === "never" || updated.attempts > scheduler.managerRetries || state.rounds >= maxRounds) continue;
 
     const assistance = await ports.call("manager", await prompt("manager", `Task ${JSON.stringify(item.id)} is blocked. Blocker and worker notes (task data): ${JSON.stringify({ blocker: updated.result, notes })}. Propose a bounded retry of this task, or stop work on it. Return {"action":"retry" or "stop","notes":"guidance"}. Read only.`, `${item.description}\n${notes}\n${task}`), false, item.description);
-    if (assistance.action !== "retry" && assistance.action !== "stop") throw new Error("Invalid manager action");
-    state = { ...state, notes: text(assistance.notes, "manager notes", 8000, true) };
+    if (assistance.action !== "retry" && assistance.action !== "stop") throw new ModelProtocolError("Invalid manager action");
+    state = { ...state, notes: text(assistance.notes, "manager notes", true) };
     if (assistance.action === "retry") {
       retryGuidance.set(item.id, state.notes);
       update({ ...updated, status: "pending" });
@@ -212,8 +220,8 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
   if (failing() && scheduler.finalizer) {
     if (state.rounds >= maxRounds) return finish("round_limit");
     const reply = await ports.call("finalizer", await prompt("finalizer", `Repair the remaining failed public checks. ${workInstructions} Return {"notes":"replacement notes","summary":"changes"}.`, `${JSON.stringify(candidate.checks)}\n${task}`), true, "Repair remaining failed public checks");
-    text(reply.summary, "finalizer summary", 1000);
-    const notes = text(reply.notes, "finalizer notes", 8000, true);
+    text(reply.summary, "finalizer summary");
+    const notes = text(reply.notes, "finalizer notes", true);
     signal.throwIfAborted();
     candidate = await ports.check("finalizer");
     state = { ...state, notes, rounds: state.rounds + 1 };

@@ -1,4 +1,5 @@
 import type { CheckSpec } from "../config.ts";
+import type { RepositoryArchive } from "../pi/workspace.ts";
 import { OciInfrastructureError, runOci, type OciOptions } from "./oci.ts";
 
 const READY = "CHUNGUS_REPOSITORY_CHECK_STARTED\n";
@@ -13,11 +14,16 @@ import tarfile
 
 
 def regular_data(member, destination):
-    if not (member.isdir() or member.isreg()):
-        raise ValueError("The repository snapshot may only contain directories and regular files")
+    if not (member.isdir() or member.isreg() or member.issym()):
+        raise ValueError("The repository snapshot may only contain directories, regular files and symbolic links")
     path = pathlib.PurePosixPath(member.name)
     if path.is_absolute() or ".." in path.parts:
         raise ValueError("The repository snapshot path leaves the checkout")
+    if member.issym():
+        try:
+            return tarfile.data_filter(member, destination)
+        except tarfile.FilterError:
+            return None  # A tracked link that leaves the checkout is not materialized.
     return tarfile.data_filter(member, destination)
 
 
@@ -52,12 +58,12 @@ sys.exit(status if status >= 0 else 128 - status)
 
 type CheckOutcome =
   | { status: "pass" | "fail"; exitCode: number }
-  | { status: "timeout" | "output_limit" | "infrastructure_error"; exitCode: null };
+  | { status: "timeout" | "infrastructure_error"; exitCode: null };
 
 export type RepoCheckResult = CheckOutcome & { id: string; elapsedMs: number; output: string };
 
 export function createRepositoryChecker(options: OciOptions) {
-  return async function checkRepository(archive: Buffer, check: CheckSpec, signal: AbortSignal): Promise<RepoCheckResult> {
+  return async function checkRepository(archive: RepositoryArchive, check: CheckSpec, signal: AbortSignal): Promise<RepoCheckResult> {
     const start = performance.now();
     const record = (outcome: CheckOutcome, output: string): RepoCheckResult => ({
       ...outcome, id: check.id, elapsedMs: Math.round(performance.now() - start), output,

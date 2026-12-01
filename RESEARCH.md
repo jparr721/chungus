@@ -4,6 +4,8 @@ Chungus investigates whether a new inference-time orchestration architecture ins
 
 These questions define the research direction independently of implementation choices. Whether Chungus becomes a Pi extension, a fork, or a separate harness remains open.
 
+Track answers, confidence and remaining experiments in [research/STATUS.md](research/STATUS.md). The initial key-free Luna/Terra experiments are recorded in [research/KEYFREE_RESEARCH.md](research/KEYFREE_RESEARCH.md).
+
 ## RQ1 — Capability improvement
 
 - **RQ1.1:** Can a GVS5H-inspired orchestration architecture make DeepSeek demonstrably better at coding than a single-agent baseline?

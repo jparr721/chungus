@@ -1,3 +1,13 @@
 /node_modules/
 /dist/
 /runs/
+
+# Python bytecode and test caches from the Harbor runner tests
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local machine files and credentials
+.DS_Store
+.env
+.env.*

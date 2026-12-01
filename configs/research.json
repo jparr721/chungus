@@ -2,13 +2,8 @@
   "repo": {
     "allowedPaths": ["src"],
     "protectedPaths": ["tests"],
-    "checks": [],
-    "maxToolCallsPerSlot": 80,
-    "roleTimeoutMs": 120000
+    "checks": []
   },
-  "maxRounds": 10,
-  "maxCalls": 50,
-  "timeoutMs": 1200000,
   "research": {
     "rollback": true,
     "scheduler": {
@@ -32,7 +27,6 @@
     },
     "decision": {
       "mode": "disabled",
-      "maxCalls": 12,
       "threshold": 0.5
     }
   }

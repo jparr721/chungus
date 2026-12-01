@@ -9,6 +9,36 @@ test("existing policy configurations do not enable research interventions or ove
   assert.equal(config.maxCostUsd, undefined);
 });
 
+test("no wall-clock, role, check or tool-call ceiling applies unless explicitly configured", () => {
+  const config = parseConfig({ repo: { allowedPaths: ["src"], checks: [{ id: "unit", argv: ["make", "test"] }] } });
+  assert.equal(config.maxCalls, undefined);
+  assert.equal(config.maxRounds, undefined);
+  assert.equal(config.timeoutMs, undefined);
+  assert.equal(config.repo?.roleTimeoutMs, undefined);
+  assert.equal(config.repo?.checks[0]?.timeoutMs, undefined);
+  assert.equal(config.repo?.maxToolCallsPerRole, undefined);
+  assert.equal(config.repo?.maxToolCallsPerSlot, undefined);
+  // A run deadline does not silently become a per-role deadline.
+  assert.equal(parseConfig({ timeoutMs: 3_000_000, repo: { allowedPaths: ["src"] } }).repo?.roleTimeoutMs, undefined);
+});
+
+test("explicit deadlines, tool budgets and handoff budgets have no arbitrary ceilings", () => {
+  const day = 24 * 60 * 60 * 1000;
+  assert.equal(parseConfig({ maxCalls: 5000 }).maxCalls, 5000);
+  assert.equal(parseConfig({ maxRounds: 500 }).maxRounds, 500);
+  const config = parseConfig({ timeoutMs: day, research: { context: { maxChars: 5_000_000 } },
+    repo: { allowedPaths: ["src"], roleTimeoutMs: day, maxToolCallsPerRole: 5000, maxToolCallsPerSlot: 100_000,
+      checks: [{ id: "unit", argv: ["make", "test"], timeoutMs: day }] } });
+  assert.equal(config.timeoutMs, day);
+  assert.equal(config.repo?.roleTimeoutMs, day);
+  assert.equal(config.repo?.checks[0]?.timeoutMs, day);
+  assert.equal(config.repo?.maxToolCallsPerRole, 5000);
+  assert.equal(config.repo?.maxToolCallsPerSlot, 100_000);
+  assert.equal(config.research?.context?.maxChars, 5_000_000);
+  // Node timers cannot represent longer delays; reject rather than firing almost immediately.
+  assert.throws(() => parseConfig({ timeoutMs: 2 ** 31 }));
+});
+
 test("experiment policies independently configure models, scheduler, context and limits", () => {
   const config = parseConfig({
     models: { default: { provider: "host", id: "main", thinkingLevel: "medium" }, roles: { worker: { provider: "other", id: "cheap" } } },
