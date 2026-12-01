@@ -27,8 +27,11 @@
 <h2>Measurements by version</h2>
 <div class="controls"><label>Configuration<select id="arm"></select></label><label>Metric<select id="metric"></select></label><label>Task<select id="task"></select></label><label>Match versions<select id="matching"><option value="pairwise">Each against selected version</option><option value="all">Same pairs across all versions</option></select></label></div>
 <p id="historyNote"></p><div id="history"></div>
-<h2>Task outcomes</h2><p>✓ solved · × unsolved · ! error · … pending. Repeated attempts show solves / grades. Select a cell for the attempt costs.</p>
+<h2>Task outcomes</h2>
+<p>✓ solved · × unsolved · ! error · … pending. Repeated attempts show solves / grades. Select a cell for the attempt costs.</p>
 <div class="scroll"><table id="matrix"></table></div><p id="detail" aria-live="polite"></p>
+<label>Solved and missed bugs for<select id="outcomeSetup"></select></label>
+<div id="outcomeLists" aria-live="polite"></div>
 <details><summary>Measurement definitions and provenance</summary><p id="provenance"></p>
 <p>Luna uses the billed or estimated price in each inference receipt, in that order. When Jev has no price field, the fixed reference tariff is $0.042 per million input tokens, including cache tokens, with free output. Recorded map and Jev costs are components of graded spend. These are inference estimates in USD. Infrastructure, energy, missing traces and in-flight calls are outside the recorded amounts. <a href="https://docs.typesafe.ai/models">TypeSafe pricing</a>.</p>
 <p>History uses identical task checksums and attempt numbers under the same dataset revision, main model, effort, Pi version and configured call/time budgets. Versions with no grades for the selected condition are excluded. The common sample can be small for interrupted runs. A missing metric never counts as zero. Agent time excludes Harbor setup and grading. Input includes cache reads and writes. Cache reads are also displayed separately. The CSV includes per-attempt provenance and coverage.</p></details>
@@ -84,8 +87,38 @@ function matchedHistory(){
   by("historyNote").textContent+=" Values show row version / selected version.";
   by("history").innerHTML=svg(750,versions.length*32+4,b,metricNames[metric]+" across matched versions");
 }
+function showOutcomeLists(){
+ const run=runs[idx], setup=by("outcomeSetup").value;
+ const content=document.createDocumentFragment();
+ for(let attempt=1;attempt<=run.attempts;attempt++){
+   const lists={Solved:[],Missed:[],"Run error":[],"No grade yet":[]};
+   for(const slot of run.slots){
+     if(slot.condition!==setup || slot.attempt!==attempt)continue;
+     const grade=slot.effective?.grade;
+     const outcome=grade===1?"Solved":grade===0?"Missed":slot.effective?"Run error":"No grade yet";
+     lists[outcome].push(slot.task);
+   }
+   if(run.attempts>1){
+     const heading=document.createElement("h3");
+     heading.textContent="Attempt "+attempt;
+     content.append(heading);
+   }
+   for(const [outcome,bugs] of Object.entries(lists)){
+     if(!bugs.length && (outcome==="Run error" || outcome==="No grade yet"))continue;
+     const line=document.createElement("p"), title=document.createElement("strong");
+     title.textContent=outcome+" ("+bugs.length+")";
+     line.append(title," · "+(bugs.sort().join(", ")||"None"));
+     content.append(line);
+   }
+ }
+ by("outcomeLists").replaceChildren(content);
+}
 function show(){
  const r=runs[idx];const cs=r.conditions,base=r.slots.filter(s=>s.condition==="native-pi");
+ const setup=by("outcomeSetup"), previous=setup.value;
+ opts(setup,cs.map(c=>[c.id,label(c.id)]));
+ if(cs.some(c=>c.id===previous))setup.value=previous;
+ showOutcomeLists();
  const pairs=new Map(base.map(s=>[JSON.stringify([s.task,s.attempt]),s.effective]));
  by("status").textContent=r.model+" · "+r.thinking+" · "+r.controls+" control-qualified tasks · "+r.attempts+" attempt(s) per task · "+cs.reduce((n,c)=>n+c.graded,0)+" of "+r.slots.length+" graded";
  by("provenance").textContent=r.dataset+" · "+r.revision+" · implementation "+r.sha+(r.retrySha?" · retry implementation "+r.retrySha:"");
@@ -125,5 +158,6 @@ by("stamp").textContent="Receipts through "+new Date(data.generatedAt).toLocaleS
 opts(by("version"),runs.map((r,i)=>[i,tag(r)]));by("version").value=String(idx);
 opts(by("metric"),Object.entries(metricNames));by("version").onchange=()=>{idx=Number(by("version").value);show();};
 for(const id of ["arm","metric","task","matching"])by(id).onchange=matchedHistory;
+by("outcomeSetup").onchange=showOutcomeLists;
 by("export").onclick=exportCsv;show();
 </script></body></html>

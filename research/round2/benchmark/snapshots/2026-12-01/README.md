@@ -2,6 +2,8 @@
 
 We gave a coding AI the same 24 real bug reports six different ways. Each time it started with the buggy code and tried to fix it. **Luna** wrote the code. **Pi** gave it tools to work in the project. **Chungus** changed how it worked in five of the six setups. **Harbor** ran the official check and recorded whether the fix passed.
 
+[Jump to the 24-bug result grid](#which-setups-solved-each-bug)
+
 ## What each setup tests
 
 | Name in the report | What the coding AI does | What we learn by comparing it |
@@ -44,45 +46,82 @@ Standalone Pi and Standard + map each solved **10 of 24**. They solved eight of 
 
 The 143 graded attempts account for at least **$118.28** in model inference. Including recorded spend from original errors and interrupted attempts brings this run's total to at least **$125.96**. The ≥ symbol marks incomplete price receipts. Costs exclude infrastructure and the in-flight retry. The cost ratio compares each configuration with Pi on exactly the tasks graded for both. Agent time excludes Harbor setup and grading.
 
-## Which tasks changed the result
+## Which setups solved each bug?
 
-- At least one configuration solved 15 of 24 tasks. All six solved `ruff-25414`, `marimo-9626` and `core-14877`. Nine tasks had six graded misses.
-- In the head-to-head tie, Standard + map solved `marimo-9766` and `typescript-go-4062`, which standalone Pi missed. Standalone Pi solved `fallow-913` and `gleam-5797`, which Standard + map missed.
-- Against Standard, Standard + map retained all seven solves and added `arcadedb-4411`, `fallow-821` and `oxc-22623`.
+Read **across a row** to compare the six approaches on one challenge. Read **down a column** to see everything that setup solved or missed. The bugs are sorted by how many setups solved them.
 
-<details>
-<summary>Show all 24 bugs and their official outcomes</summary>
-
-✓ solved · × unsolved · pending means the verifier has yet to return a grade. Each row is the same bug across all six configurations.
+**✓** solved · **×** missed · **pending** means the official check has yet to return a grade. [Download the grid as a PNG](task-outcome-grid.png)
 
 | Bug | Standalone Pi | Standard | Standard + map | Task-driven | Task-driven + map | Task-driven + map + handoff |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|
-| `arcadedb-4411` | ✓ | × | ✓ | ✓ | ✓ | ✓ |
+| `core-14877` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `marimo-9626` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `ruff-25414` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `vinext-1371` | × | × | × | × | × | × |
-| `fallow-762` | × | × | × | × | × | × |
+| `arcadedb-4411` | ✓ | × | ✓ | ✓ | ✓ | ✓ |
+| `pyscn-500` | ✓ | ✓ | ✓ | ✓ | ✓ | × |
+| `vize-1265` | ✓ | ✓ | ✓ | × | ✓ | ✓ |
 | `fallow-821` | ✓ | × | ✓ | ✓ | × | ✓ |
-| `fallow-824` | × | × | × | ✓ | × | × |
-| `fallow-913` | ✓ | × | × | × | × | × |
+| `typescript-go-4062` | × | ✓ | ✓ | ✓ | pending | ✓ |
 | `gleam-5797` | ✓ | × | × | ✓ | × | × |
 | `lisette-491` | × | × | × | × | ✓ | ✓ |
 | `lisette-627` | × | × | × | × | ✓ | ✓ |
-| `lisette-657` | × | × | × | × | × | × |
-| `pyscn-500` | ✓ | ✓ | ✓ | ✓ | ✓ | × |
-| `marimo-9626` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `marimo-9754` | × | × | × | × | × | × |
 | `marimo-9766` | × | ✓ | ✓ | × | × | × |
-| `typescript-go-4062` | × | ✓ | ✓ | ✓ | pending | ✓ |
-| `mikro-orm-7799` | × | × | × | × | × | × |
-| `base-ui-4903` | × | × | × | × | × | × |
-| `rewrite-7784` | × | × | × | × | × | × |
 | `oxc-22623` | ✓ | × | ✓ | × | × | × |
-| `vize-1265` | ✓ | ✓ | ✓ | × | ✓ | ✓ |
+| `fallow-824` | × | × | × | ✓ | × | × |
+| `fallow-913` | ✓ | × | × | × | × | × |
+| `base-ui-4903` | × | × | × | × | × | × |
+| `fallow-762` | × | × | × | × | × | × |
+| `lisette-657` | × | × | × | × | × | × |
+| `marimo-9754` | × | × | × | × | × | × |
+| `mikro-orm-7799` | × | × | × | × | × | × |
+| `rewrite-7784` | × | × | × | × | × | × |
+| `vinext-1371` | × | × | × | × | × | × |
 | `vize-1281` | × | × | × | × | × | × |
 | `vize-769` | × | × | × | × | × | × |
-| `core-14877` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
-</details>
+## Which bugs were solved and which were missed?
+
+At least one setup solved **15 of 24 bugs**. The other 9 received a failing grade from all six setups.
+
+| Outcome across the six setups | Bugs |
+|---|---|
+| All six solved (3) | `core-14877`, `marimo-9626`, `ruff-25414` |
+| Some solved (12) | `arcadedb-4411`, `fallow-821`, `fallow-824`, `fallow-913`, `gleam-5797`, `lisette-491`, `lisette-627`, `marimo-9766`, `oxc-22623`, `pyscn-500`, `typescript-go-4062`, `vize-1265` |
+| All six missed (9) | `base-ui-4903`, `fallow-762`, `lisette-657`, `marimo-9754`, `mikro-orm-7799`, `rewrite-7784`, `vinext-1371`, `vize-1281`, `vize-769` |
+
+### Solved and missed by each setup
+
+“Missed” means the official check returned a failing grade. The pending TypeScript retry has its own column.
+
+| Setup | Solved | Missed | Pending |
+|---|---|---|---|
+| Standalone Pi | **10** · `arcadedb-4411`, `core-14877`, `fallow-821`, `fallow-913`, `gleam-5797`, `marimo-9626`, `oxc-22623`, `pyscn-500`, `ruff-25414`, `vize-1265` | **14** · `base-ui-4903`, `fallow-762`, `fallow-824`, `lisette-491`, `lisette-627`, `lisette-657`, `marimo-9754`, `marimo-9766`, `mikro-orm-7799`, `rewrite-7784`, `typescript-go-4062`, `vinext-1371`, `vize-1281`, `vize-769` | None |
+| Standard | **7** · `core-14877`, `marimo-9626`, `marimo-9766`, `pyscn-500`, `ruff-25414`, `typescript-go-4062`, `vize-1265` | **17** · `arcadedb-4411`, `base-ui-4903`, `fallow-762`, `fallow-821`, `fallow-824`, `fallow-913`, `gleam-5797`, `lisette-491`, `lisette-627`, `lisette-657`, `marimo-9754`, `mikro-orm-7799`, `oxc-22623`, `rewrite-7784`, `vinext-1371`, `vize-1281`, `vize-769` | None |
+| Standard + map | **10** · `arcadedb-4411`, `core-14877`, `fallow-821`, `marimo-9626`, `marimo-9766`, `oxc-22623`, `pyscn-500`, `ruff-25414`, `typescript-go-4062`, `vize-1265` | **14** · `base-ui-4903`, `fallow-762`, `fallow-824`, `fallow-913`, `gleam-5797`, `lisette-491`, `lisette-627`, `lisette-657`, `marimo-9754`, `mikro-orm-7799`, `rewrite-7784`, `vinext-1371`, `vize-1281`, `vize-769` | None |
+| Task-driven | **9** · `arcadedb-4411`, `core-14877`, `fallow-821`, `fallow-824`, `gleam-5797`, `marimo-9626`, `pyscn-500`, `ruff-25414`, `typescript-go-4062` | **15** · `base-ui-4903`, `fallow-762`, `fallow-913`, `lisette-491`, `lisette-627`, `lisette-657`, `marimo-9754`, `marimo-9766`, `mikro-orm-7799`, `oxc-22623`, `rewrite-7784`, `vinext-1371`, `vize-1265`, `vize-1281`, `vize-769` | None |
+| Task-driven + map | **8** · `arcadedb-4411`, `core-14877`, `lisette-491`, `lisette-627`, `marimo-9626`, `pyscn-500`, `ruff-25414`, `vize-1265` | **15** · `base-ui-4903`, `fallow-762`, `fallow-821`, `fallow-824`, `fallow-913`, `gleam-5797`, `lisette-657`, `marimo-9754`, `marimo-9766`, `mikro-orm-7799`, `oxc-22623`, `rewrite-7784`, `vinext-1371`, `vize-1281`, `vize-769` | **1** · `typescript-go-4062` |
+| Task-driven + map + handoff | **9** · `arcadedb-4411`, `core-14877`, `fallow-821`, `lisette-491`, `lisette-627`, `marimo-9626`, `ruff-25414`, `typescript-go-4062`, `vize-1265` | **15** · `base-ui-4903`, `fallow-762`, `fallow-824`, `fallow-913`, `gleam-5797`, `lisette-657`, `marimo-9754`, `marimo-9766`, `mikro-orm-7799`, `oxc-22623`, `pyscn-500`, `rewrite-7784`, `vinext-1371`, `vize-1281`, `vize-769` | None |
+
+## Which tasks changed the result
+
+Read the comparison from left to right. A gain is a bug only the second setup solved. A loss is a bug only the first setup solved. Each row uses bugs with an official grade from both setups.
+
+| First setup → second setup | Bugs compared | Solves | Gained by the second setup | Lost by the second setup |
+|---|---:|---:|---|---|
+| Standalone Pi → Standard + map | 24 | 10 → 10 | `marimo-9766`, `typescript-go-4062` | `fallow-913`, `gleam-5797` |
+| Standard → Standard + map | 24 | 7 → 10 | `arcadedb-4411`, `fallow-821`, `oxc-22623` | None |
+| Standard → Task-driven | 24 | 7 → 9 | `arcadedb-4411`, `fallow-821`, `fallow-824`, `gleam-5797` | `marimo-9766`, `vize-1265` |
+| Task-driven → Task-driven + map | 23 | 8 → 8 | `lisette-491`, `lisette-627`, `vize-1265` | `fallow-821`, `fallow-824`, `gleam-5797` |
+| Task-driven + map → Task-driven + map + handoff | 23 | 8 → 8 | `fallow-821` | `pyscn-500` |
+
+Standalone Pi and Standard + map shared eight solves. Splitting Standard into fresh sessions changed the outcome on six bugs. Task-driven gained four and lost two. The two comparisons covering 23 bugs both exclude `typescript-go-4062`.
+
+### Earlier GVS5H run
+
+The earlier interrupted run included the paper-inspired GVS5H setup. On the **21 bugs graded for both** in attempt 1, standalone Pi solved 10 and GVS5H solved 7. These are separate runs from the six-setup comparison above.
+
+- **GVS5H alone solved** `gleam-5797`, `pyscn-500`.
+- **Standalone Pi alone solved** `fallow-821`, `lisette-491`, `marimo-9766`, `oxc-22623`, `ruff-25414`.
 
 ## What ran
 
