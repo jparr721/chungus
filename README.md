@@ -17,9 +17,16 @@ We gave six setups the same 24 SWE-rebench bug reports. Luna wrote the code in e
 | Task-driven + map | The planner and workers also get a file guide | 8 / 23 | ≥$31.13 |
 | Task-driven + map + handoff | Jev also picks useful findings from earlier steps for the next worker | 9 / 24 | ≥$44.26 |
 
-**December 1, 2026 snapshot.** The scores include 134 original grades and nine retries on corrected Chungus code. One Task-driven + map retry was still pending. **≥** means “at least” because some call prices were missing.
+**December 1, 2026 snapshot.** Harbor graded 143 of the 144 runs, including nine retries after we fixed problems in Chungus. The Task-driven + map retry on `typescript-go-4062` was still pending. Each completed setup counts once per bug. Costs include failed fixes, and **≥** means some call prices were missing.
 
-- [Full results](research/round2/benchmark/snapshots/2026-12-01/README.md) · See what each setup tests, which bugs it fixed, which retries count, and how long it took.
+## Where we are
+
+- **The setups solve different bugs.** Standalone Pi and Standard + map shared eight of their ten fixes. The map setup alone fixed `marimo-9766` and `typescript-go-4062` in that comparison. Pi alone fixed `fallow-913` and `gleam-5797`. Across all six setups, 15 bugs were solved at least once and nine were missed every time.
+- **Splitting up the work helped on some tasks.** Without a map, Task-driven fixed four bugs Standard missed and missed two that Standard fixed. That took it from seven solves to nine. We have one graded attempt per setup on each of those 24 bugs, so the repeatability of that gain is still open.
+- **The next experiment is a cheaper map.** The full map was built afresh for each bug. We propose using the bug report to choose a smaller set of files to describe. We would start on four previously graded bugs, keep the model and tools the same, and compare the fixes, cost and time with their saved runs.
+
+- [Bug-by-bug results grid](research/round2/benchmark/snapshots/2026-12-01/README.md#which-setups-solved-each-bug) · Compare all six setups on each of the 24 challenges.
+- [Full results](research/round2/benchmark/snapshots/2026-12-01/README.md) · See what each setup tests, which retries count, and how long it took.
 - [Research tracker](research/STATUS.md) · See what changed between setups and which experiment we propose next.
 
 ## Load the plugin
