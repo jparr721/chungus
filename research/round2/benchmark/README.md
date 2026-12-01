@@ -263,3 +263,20 @@ Reports compare official success, cache-inclusive input, output, cached tokens,
 inference cost, and agent execution time. Missing receipts stay unknown.
 Different task identities, models, reasoning levels or budgets cannot be
 combined into the same version history.
+
+### Multi-task benchmark history
+
+The [December 1 snapshot](snapshots/2026-12-01/README.md) includes the six-configuration comparison, a cost plot and a downloadable dashboard with the underlying measurements.
+
+Run `node research/round2/benchmark/benchmark-history.mjs` to rebuild
+`~/.cache/chungus/benchmarks/swe-rebench-july-2026/benchmarks/history.html`
+from saved receipts. Add `--watch` to refresh it when the runner publishes results.
+The optional positional arguments are the benchmark root and output HTML path.
+This offline report covers the six-arm comparison, earlier partial runs and new
+version folders. Its CSV export includes original, interrupted and retry records.
+The grade and mean execution metrics use the effective attempt. Recorded spend
+retains superseded costs. Missing receipt charges appear as partial totals.
+For historical comparisons, choose a configuration and metric, then optionally a
+task. By default, each version is compared with the selected version on their
+shared graded attempts. Choose “Same pairs across all versions” to use one
+common sample throughout the chart.
