@@ -207,8 +207,9 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
           pending.push(group.slice(half), group.slice(0, half));
           continue;
         }
-        // Only a genuinely rejected singleton needs TypeSafe's extended context.
-        if (classifier.provider === "typesafe") {
+        // A genuinely rejected singleton gets one more attempt only when the settings say how to ask for a
+        // longer context (research.decision.overflowRetryHeaders); otherwise the rejection is a provider failure.
+        if (policy.overflowRetryHeaders) {
           if (!reserveRequests(1)) return fallback("call_limit");
           outcome = await ask(purpose, query, group, signal, countRequest, true);
         }
@@ -266,11 +267,13 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
 
   async function askOnce(purpose: DecisionPurpose, query: string, group: readonly DecisionCandidate[],
     signal: AbortSignal, observer: DecisionObserver, longContext: boolean): Promise<ProviderAttempt<DecisionScores | undefined>> {
+    // Extra request headers come only from the decision settings.
+    const headers = longContext ? { ...policy.headers, ...policy.overflowRetryHeaders } : policy.headers;
+    const extra = headers ? { headers: { ...headers } } : {};
     if (classifier && registry) {
       const reply = await run.dispatch(`decision:${purpose}`, () => {
         observer.onRequest();
-        return registry.classify(classifier, classifierInput(purpose, query, group), { signal, maxRetries: 0,
-          ...(longContext ? { headers: { "TypeSafe-Danger-Zone-Long-Context": "true" } } : {}) });
+        return registry.classify(classifier, classifierInput(purpose, query, group), { signal, maxRetries: 0, ...extra });
       },
       (result) => ({ model: result.model, provider: result.provider, responseId: result.responseId ?? null,
         finishReason: result.stopReason, errorMessage: result.errorMessage ? redactCredentials(result.errorMessage) : null,
@@ -290,7 +293,7 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
         return host.stream(chat, {
           systemPrompt: chatSystemPrompt(purpose),
           messages: [{ role: "user", content: JSON.stringify({ purpose, query, candidates: group }), timestamp: Date.now() }],
-        }, { signal, maxTokens: chat.maxTokens, maxRetries: 0,
+        }, { signal, maxTokens: chat.maxTokens, maxRetries: 0, ...extra,
           reasoning: configured?.thinkingLevel === "off" ? undefined : configured?.thinkingLevel }).result();
       }, reply => describePiReply(reply, chat.cost));
       signal.throwIfAborted();

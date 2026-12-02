@@ -42,6 +42,13 @@ export interface DecisionPolicy {
   /** Opt-in cap on decision-model requests; when absent every decision goes to the model. */
   readonly maxCalls?: number;
   readonly threshold: number;
+  /** Extra HTTP headers sent with every decision-model request, such as a provider's opt-in or routing header.
+   * Run configurations are recorded with each run, so never put credentials here. */
+  readonly headers?: Readonly<Record<string, string>>;
+  /** Native classifiers only. When the classifier rejects a single candidate as too long for its context, retry
+   * that request once with these headers added to `headers` (for example a provider's long-context opt-in).
+   * Unset: that rejection is a provider failure. */
+  readonly overflowRetryHeaders?: Readonly<Record<string, string>>;
 }
 
 export interface SchedulerPolicy {
@@ -221,14 +228,24 @@ function parseResearch(input: unknown): ResearchPolicy {
     entryRouting: boolean(s.entryRouting ?? defaultScheduler.entryRouting, "scheduler.entryRouting"),
     effort: choice(s.effort ?? defaultScheduler.effort, "scheduler.effort", ["fixed", "decision"]), effortLevels,
   };
-  const d = keys(row.decision ?? {}, "research.decision", ["mode", "model", "maxCalls", "threshold"]);
+  const d = keys(row.decision ?? {}, "research.decision", ["mode", "model", "maxCalls", "threshold", "headers", "overflowRetryHeaders"]);
   const mode = choice(d.mode ?? "disabled", "decision.mode", ["disabled", "heuristic", "native-classifier", "chat-json"]);
+  // Request headers are an RFC 9110 token name and a single-line value.
+  const headerSet = (value: unknown, label: string) => Object.fromEntries(Object.entries(record(value, label)).map(([name, text]) => {
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) throw new Error(`${label} has an invalid header name "${name}"`);
+    if (typeof text !== "string" || /[\0\r\n]/.test(text)) throw new Error(`${label}.${name} must be a single-line string`);
+    return [name, text];
+  }));
   const decision: DecisionPolicy = { mode,
     ...(d.maxCalls === undefined ? {} : { maxCalls: integer(d.maxCalls, "decision.maxCalls", 0, Number.MAX_SAFE_INTEGER) }),
     threshold: number(d.threshold ?? 0.5, "decision.threshold", 0, 1),
-    ...(d.model === undefined ? {} : { model: parseModel(d.model, "decision.model") }) };
+    ...(d.model === undefined ? {} : { model: parseModel(d.model, "decision.model") }),
+    ...(d.headers === undefined ? {} : { headers: headerSet(d.headers, "decision.headers") }),
+    ...(d.overflowRetryHeaders === undefined ? {} : { overflowRetryHeaders: headerSet(d.overflowRetryHeaders, "decision.overflowRetryHeaders") }) };
   if ((mode === "native-classifier" || mode === "chat-json") && !decision.model) throw new Error("Model-backed decisions require decision.model");
   if (mode === "native-classifier" && decision.model?.thinkingLevel !== undefined) throw new Error("A native classifier does not accept a thinking level");
+  if (decision.headers && mode !== "native-classifier" && mode !== "chat-json") throw new Error("decision.headers requires a model-backed decision mode");
+  if (decision.overflowRetryHeaders && mode !== "native-classifier") throw new Error("decision.overflowRetryHeaders applies only to a native classifier");
   const c = row.context === undefined ? undefined : keys(row.context, "research.context", ["selection", "maxChars", "compaction",
     "observationChars", "recentObservations", "retrieve", "retrievalLimit", "minScore"]);
   const context: ContextPolicy | undefined = c === undefined ? undefined : {

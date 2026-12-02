@@ -290,7 +290,46 @@ test("a native classifier gets to score even a singleton beyond the local token 
 const providerOverflow = { ...nativeResult({}), usage: undefined, stopReason: "error" as const,
   errorMessage: 'System One API error (400): {"detail":{"error_type":"max_tokens_exceeded"}}' };
 
-test("Pi's TypeSafe adapter retries an indivisible rejected request once with extended context", async t => {
+test("extra decision request headers are sent only when the decision settings give them", async t => {
+  const native: unknown[] = [], chat: unknown[] = [];
+  const adapter = host((_context, options) => { native.push(options?.headers); return nativeResult(); },
+    (_context, options) => { chat.push(options?.headers); return chatResult('[{"id":"a","score":0.3},{"id":"b","score":0.8}]'); });
+  const headers = { "X-Fixture-Route": "decisions" };
+  const { result } = await fixture(t, async run => {
+    for (const policy of [nativePolicy, { ...nativePolicy, headers }, chatPolicy, { ...chatPolicy, headers }])
+      await createDecisionRanker(adapter, run, policy)!("next_action", query, candidates, signal);
+  });
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  assert.deepEqual(native, [undefined, headers]);
+  assert.deepEqual(chat, [undefined, headers]);
+});
+
+test("an indivisible rejected request gets one more attempt only with overflow-retry headers from the settings", async t => {
+  const single = candidates.slice(0, 1);
+  const seen: unknown[] = [];
+  const adapter = host((_context, options) => {
+    seen.push(options?.headers);
+    return options?.headers?.["X-Fixture-Long-Context"] === "yes"
+      ? nativeResult({ item_0: { type: "bool", probability: 0.8 } }) : providerOverflow;
+  });
+  const plain = await fixture(t, async run => {
+    await createDecisionRanker(adapter, run, { ...nativePolicy, maxCalls: undefined })!("file_relevance", query, single, signal);
+  });
+  assert.equal(plain.result.state, "infra_error");
+  assert.deepEqual(seen, [undefined], "no retry without configured headers, whatever the provider");
+
+  seen.length = 0;
+  const route = { "X-Fixture-Route": "decisions" }, longContext = { "X-Fixture-Long-Context": "yes" };
+  const configured = await fixture(t, async run => {
+    const rank = createDecisionRanker(adapter, run, { ...nativePolicy, maxCalls: undefined, headers: route,
+      overflowRetryHeaders: longContext })!;
+    assert.deepEqual(await rank("file_relevance", query, single, signal), { a: 0.8 });
+  });
+  assert.equal(configured.result.state, "completed", JSON.stringify(configured.result.summary));
+  assert.deepEqual(seen, [route, { ...route, ...longContext }]);
+});
+
+test("settings reproduce the earlier extended-context retry through Pi's TypeSafe adapter", async t => {
   const model = TYPESAFE_CLASSIFIER_MODELS["jev-latest"];
   const headers: (string | null)[] = [];
   let rejectExtended = false;
@@ -307,14 +346,33 @@ test("Pi's TypeSafe adapter retries an indivisible rejected request once with ex
       if (!extended || rejectExtended) return Response.json({ detail: { error_type: "max_tokens_exceeded" } }, { status: 400 });
       return Response.json({ answers: { item_0: { type: "noul", noul: 0.8 } } });
     } }));
+  const policy = parseConfig({ research: { decision: { mode: "native-classifier", model: { provider: model.provider, id: model.id },
+    overflowRetryHeaders: { "TypeSafe-Danger-Zone-Long-Context": "true" } } } }).research!.decision;
   const { result } = await fixture(t, async run => {
-    const rank = createDecisionRanker(adapter, run, { ...nativePolicy, model, maxCalls: undefined })!;
+    const rank = createDecisionRanker(adapter, run, policy)!;
     assert.deepEqual(await rank("file_relevance", query, candidates.slice(0, 1), signal), { a: 0.8 });
     rejectExtended = true;
     await assert.rejects(rank("file_relevance", "another task", candidates.slice(0, 1), signal), /max_tokens_exceeded/);
   });
   assert.equal(result.state, "completed", JSON.stringify(result.summary));
   assert.deepEqual(headers, [null, "true", null, "true"]);
+});
+
+test("decision settings validate extra request headers", () => {
+  const model = { provider: "fixture", id: "native" };
+  const decision = { mode: "native-classifier", model, headers: { "X-Route": "a" }, overflowRetryHeaders: { "X-Long": "true" } };
+  assert.deepEqual(parseConfig({ research: { decision } }).research?.decision,
+    { mode: "native-classifier", model, threshold: 0.5, headers: { "X-Route": "a" }, overflowRetryHeaders: { "X-Long": "true" } });
+  assert.equal(parseConfig({ research: { decision: { mode: "native-classifier", model } } }).research?.decision.headers, undefined);
+  for (const bad of [
+    { ...decision, headers: { "bad header": "x" } },
+    { ...decision, headers: { "X-Route": "a\r\nInjected: 1" } },
+    { ...decision, headers: { "X-Route": 1 } },
+    { ...decision, headers: ["X-Route"] },
+    { ...decision, overflowRetryHeaders: { "": "x" } },
+    { mode: "chat-json", model, overflowRetryHeaders: { "X-Long": "true" } },
+    { mode: "heuristic", headers: { "X-Route": "a" } },
+  ]) assert.throws(() => parseConfig({ research: { decision: bad } }), /decision/, JSON.stringify(bad));
 });
 
 test("a caller's explicit request budget applies to provider-driven splits", async t => {
