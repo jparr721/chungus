@@ -73,7 +73,8 @@ export function forRole<T>(table: Readonly<Record<string, T>> | undefined, role:
 /** Per-role settings, combined field by field: an instance's own fields over its role's. */
 export function settingsForRole(roles: Config["roles"], role: string): RoleSettings | undefined {
   const base = forRole(roles, baseRole(role)), own = forRole(roles, role);
-  return base || own ? { ...base, ...own } : undefined;
+  // Without an entry of its own, forRole gives the instance its role's entry (or nothing): use that as it is.
+  return own === base ? base : { ...base, ...own };
 }
 
 export interface DecisionPolicy {

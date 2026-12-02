@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { featureFixture, say, write } from "./features-harness.ts";
+import { featureFixture, json, say, write } from "./features-harness.ts";
 import { protocol } from "../src/reference/protocol.ts";
 
 const fixture = await featureFixture();
@@ -13,6 +13,14 @@ test("pi-standard: a role without tools writes the last fenced block of its repl
   assert.equal(run.requests[0]!.system, "Solve.");
   assert.equal(run.requests[0]!.temperature, 0.2);
   assert.match(run.patch, /\+value=GOOD/);
+});
+
+test("a tool-less reply without code leaves replyFile as it was", async () => {
+  for (const reply of ["I cannot do that.", "```\n   \n  \n```"]) {
+    const run = await fixture.run("pi-standard", { settings: toolless }, [say(reply)]);
+    assert.equal(run.patch, "", JSON.stringify(reply));
+    assert.equal(run.summary.status, "no_candidate");
+  }
 });
 
 test("pi-single-budgeted: repair sessions inherit the role's settings, and an instance's own field overrides one", async () => {
@@ -34,6 +42,29 @@ test("without role settings a role keeps its tools, its default system prompt an
   assert.equal(run.requests[0]!.temperature, undefined);
 });
 
+test("pi-gvs5h: roles keep the mode's tools and system prompt by default, and role settings replace them", async () => {
+  const steps = [json({ plan: "Set it", tasks: ["Set value=GOOD"] }), json({ notes: "One file." }),
+    json({ action: "continue", next: "Set value=GOOD", tasks: ["Set value=GOOD"] }), write("value=GOOD\n"),
+    json({ notes: "Set.", summary: "Set value=GOOD" }), json({ action: "done", next: "", tasks: [] })];
+  const host = /^You are a Chungus repository role\. /;
+  const readOnly = ["repo_list", "repo_read", "repo_search"];
+  const run = await fixture.run("pi-gvs5h", {}, steps);
+  assert.equal(run.summary.termination, "manager_done_unverified", JSON.stringify(run.summary));
+  assert.equal(run.requests[0]!.role, "planner");
+  assert.match(run.requests[0]!.system, host);
+  assert.deepEqual(run.requests[0]!.tools, readOnly);
+  assert.equal(run.requests[0]!.temperature, undefined);
+  const set = await fixture.run("pi-gvs5h", { settings: { roles: { planner: { tools: false, systemPrompt: "Plan.", temperature: 0.7 } } } }, steps);
+  assert.equal(set.summary.termination, "manager_done_unverified", JSON.stringify(set.summary));
+  assert.deepEqual(set.requests[0]!.tools, []);
+  assert.equal(set.requests[0]!.system, "Plan.");
+  assert.equal(set.requests[0]!.temperature, 0.7);
+  assert.equal(set.requests[1]!.role, "brainstormer");
+  assert.match(set.requests[1]!.system, host, "other roles keep their defaults");
+  assert.deepEqual(set.requests[1]!.tools, readOnly);
+  assert.equal(set.requests[1]!.temperature, undefined);
+});
+
 test("a writing role without tools and without replyFile is refused before any model call", async () => {
   await assert.rejects(fixture.run("pi-standard", { settings: { roles: { standard: { tools: false } } } }, []),
     /roles.standard.tools false needs replyFile in mode pi-standard/);
@@ -53,8 +84,7 @@ test("a replyFile the repository policy does not let Chungus write is refused be
   const roles = { standard: { tools: false } };
   await assert.rejects(fixture.run("pi-standard", { settings: { roles, replyFile: "README.md" } }, []),
     /replyFile README.md cannot be written in mode pi-standard: The repository path is outside the write policy/);
-  await assert.rejects(fixture.run("pi-standard", { settings: { roles, replyFile: "src/value.txt",
-    repo: { allowedPaths: ["src"], protectedPaths: ["src/VALUE.txt"] } } }, []),
+  await assert.rejects(fixture.run("pi-standard", { settings: { roles, replyFile: "src/value.txt", repo: { protectedPaths: ["src/VALUE.txt"] } } }, []),
   /replyFile src\/value.txt cannot be written in mode pi-standard: The repository path is protected/);
   await assert.rejects(fixture.run("pi-standard", { settings: { roles, replyFile: ".GIT/x" } }, []),
     /replyFile .GIT\/x cannot be written in mode pi-standard: Use a checkout-relative path without traversal or Git metadata/);

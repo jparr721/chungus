@@ -181,17 +181,17 @@ export function accessPolicy(policy: Pick<RepoPolicy, "allowedPaths" | "protecte
   const allowed = policy.allowedPaths.map(repositoryPath);
   const protectedPaths = policy.protectedPaths.map((path) => portable(repositoryPath(path)));
   const isProtected = (name: string) => protectedPaths.some((entry) => containsPath(entry, portable(name)));
-  const isAllowed = (name: string) => allowed.some((entry) => entry === WHOLE_REPOSITORY || containsPath(entry, name));
-  const touchesProtected = (name: string) => isProtected(name) || protectedPaths.some((entry) => containsPath(portable(name), entry));
   return {
-    isAllowed,
     isProtected,
-    touchesProtected,
     /** The path, when Chungus may write it; otherwise an error that says why not. */
     writable(path: string): string {
       const name = repositoryPath(path);
-      if (touchesProtected(name)) throw new Error("The repository path is protected");
-      if (!isAllowed(name)) throw new Error("The repository path is outside the write policy");
+      if (isProtected(name) || protectedPaths.some((entry) => containsPath(portable(name), entry))) {
+        throw new Error("The repository path is protected");
+      }
+      if (!allowed.some((entry) => entry === WHOLE_REPOSITORY || containsPath(entry, name))) {
+        throw new Error("The repository path is outside the write policy");
+      }
       return name;
     },
   };

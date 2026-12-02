@@ -42,7 +42,7 @@ export interface RunOptions {
   readonly checks?: boolean;
   readonly maxRounds?: number;
   readonly score?: Scorer;
-  /** More settings (for example roles and replyFile), spread over the fixture's own. */
+  /** More settings (for example roles and replyFile), spread over the fixture's own; repo merges field by field. */
   readonly settings?: Record<string, unknown>;
 }
 export type Event = Record<string, unknown> & { type: string };
@@ -158,11 +158,12 @@ else if (action !== "rm") process.exit(2);
     }));
     scorer = options.score ?? (() => 0);
     decisions.length = 0;
+    const { repo, ...settings } = options.settings ?? {};
     const config = parseConfig({ output,
-      repo: { allowedPaths: ["src"], ...(options.checks ? { checks: [{ id: "unit", argv: ["fixture-check"] }] } : {}) },
+      repo: { allowedPaths: ["src"], ...(options.checks ? { checks: [{ id: "unit", argv: ["fixture-check"] }] } : {}), ...repo as object | undefined },
       ...(options.checks ? { sandbox: { image: IMAGE, runtime: ociRuntime } } : {}),
       ...(options.maxRounds === undefined ? {} : { maxRounds: options.maxRounds }),
-      ...(options.research === undefined ? {} : { research: options.research }), ...options.settings });
+      ...(options.research === undefined ? {} : { research: options.research }), ...settings });
     const handle = await startRepository(mode, config, { repo: source, task: TASK, pi: host });
     const result = await handle.result;
     const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).trim().split("\n")

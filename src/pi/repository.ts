@@ -9,7 +9,7 @@ import { activeContextQuery, compactObservations, contextArtifact, retrieveConte
 import type { ContextArtifact } from "../context.ts";
 import { chooseEffort, createDecisionRanker, prefers } from "../decision.ts";
 import type { DecisionRanker } from "../decision.ts";
-import { extractSubmission } from "../reference/parse.ts";
+import { extractSubmission, trimPython } from "../reference/parse.ts";
 import { protocol } from "../reference/protocol.ts";
 import { BudgetExhausted, isBudgetStop, startRun, UnsupportedRun } from "../run.ts";
 import type { RunContext } from "../run.ts";
@@ -61,16 +61,21 @@ const writingRoles: Readonly<Record<RepositoryMode, readonly string[]>> = {
   "pi-task-driven": ["worker", "finalizer", "standard"],
 };
 
+/** roles.<role>.tools false: the role runs without file tools. */
+function toolless(config: Config, role: string): boolean {
+  return settingsForRole(config.roles, role)?.tools === false;
+}
+
 /** Refuse, before any model call, role tools and replyFile settings the mode cannot use, and a replyFile the
  * repository policy does not let Chungus write. Tools are set per role, never per instance, so the roles cover every instance. */
 function checkReplySettings(mode: RepositoryMode, config: Config, policy: RepoPolicy): void {
-  const toolless = writingRoles[mode].filter((role) => settingsForRole(config.roles, role)?.tools === false);
-  if (toolless.length && !config.replyFile) throw new Error(`roles.${toolless[0]}.tools false needs replyFile in mode ${mode}`);
-  if (config.replyFile && mode !== "pi-gvs5h" && !toolless.length) {
+  const withoutTools = writingRoles[mode].filter((role) => toolless(config, role));
+  // Task 9 removes this line when pi-task-driven gains its tool-less reply protocol.
+  if (mode === "pi-task-driven" && withoutTools.length) throw new Error(`roles.${withoutTools[0]}.tools false is not yet supported in mode ${mode}`);
+  if (withoutTools.length && !config.replyFile) throw new Error(`roles.${withoutTools[0]}.tools false needs replyFile in mode ${mode}`);
+  if (config.replyFile && mode !== "pi-gvs5h" && !withoutTools.length) {
     throw new Error(`replyFile is not used by mode ${mode} while every writing role has tools`);
   }
-  // Task 9 removes this line when pi-task-driven gains its tool-less reply protocol.
-  if (mode === "pi-task-driven" && toolless.length) throw new Error(`roles.${toolless[0]}.tools false is not yet supported in mode ${mode}`);
   if (config.replyFile) {
     const access = accessPolicy(policy);
     try { access.writable(config.replyFile); } catch (error) {
@@ -225,7 +230,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
 
   async function call({ role, prompt, tools: access, systemPrompt, temperature, focus }: RoleCall): Promise<RoleReply> {
     const own = settingsForRole(config.roles, role);
-    const offered = own?.tools === false ? "none" : access;
+    const offered = toolless(config, role) ? "none" : access;
     await context.phase(role);
     const limit = new AbortController();
     const shared = policy.maxToolCallsPerSlot;
@@ -294,14 +299,14 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     }
   }
 
-  const toolless = (role: string) => settingsForRole(config.roles, role)?.tools === false;
-
-  /** One session of the single role. Without tools, the reply's last fenced block becomes replyFile. */
+  /** One session of the single role. Without tools, the reply's last fenced block becomes replyFile; a reply
+   * without code (no fenced block, or only whitespace in it) leaves replyFile as it was. */
   async function standard(role: string, prompt: string): Promise<string> {
     const reply = await call({ role, prompt, tools: "write" });
-    if (toolless(role)) {
+    if (toolless(config, role)) {
       const code = extractSubmission(reply.text);
-      if (code) await workspace.write(config.replyFile!, code);
+      // checkReplySettings guarantees replyFile for a tool-less writing role.
+      if (trimPython(code)) await workspace.write(config.replyFile!, code);
     }
     await checkCandidate(role);
     return reply.text.trim();
