@@ -9,7 +9,7 @@ import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-c
 import chungus from "../extensions/index.ts";
 import { benchmarkDescription, benchmarkReview, benchmarkSettingsFile, decisionModelsOf, describeHarborBenchmark,
   frozenKeys, harborPython, harborRunner, latestHarborRun, preparationEnvironment, resolveHarborSelection, reviewHarborBenchmark,
-  selectionArgs, runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
+  runnerFailure, selectionArgs, runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
 import type { BenchmarkDescription, HarborBenchmarkResume } from "../extensions/native-benchmark.ts";
 
 const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
@@ -111,10 +111,10 @@ test("the review runs the runner's data-only review with the model selected in P
   const fake = fakePi(true, "fixture-luna", root, "openai", keyRequests);
   const asked: unknown[][] = [];
   const refuse = () => { throw new Error("the review must not start or describe a benchmark"); };
-  const cutoff = { cutoff: "2026-05-10", afterCutoff: 20, notAfterCutoff: ["a", "b", "c", "d"], notes: [] };
-  const unknown = { cutoff: null, afterCutoff: null, notAfterCutoff: null,
+  const cutoff = { cutoff: "2026-05-10", afterCutoff: 20, notAfterCutoff: ["a", "b", "c", "d"], dateUnknown: [], notes: [] };
+  const unknown = { cutoff: null, afterCutoff: null, notAfterCutoff: null, dateUnknown: ["x", "y"],
     notes: ["No training cutoff for openai/fixture-luna in the benchmark settings (cutoffs); no task was checked against one."] };
-  const replies = [cutoff, unknown, { ...cutoff, controls: { tasks: 24, eligible: 18 } }];
+  const replies = [cutoff, unknown, { ...cutoff, notAfterCutoff: ["a", "b", "c"], dateUnknown: ["x"], controls: { tasks: 24, eligible: 18 } }];
   chungus(fake.pi, { describeBenchmark: refuse, startBenchmarkFull: refuse, startBenchmarkResume: refuse,
     reviewBenchmark: async (settings, model, output) => {
       asked.push([settings, model, output]);
@@ -128,23 +128,32 @@ test("the review runs the runner's data-only review with the model selected in P
     [join(root, ".chungus-benchmark.json"), "openai/fixture-luna", join(root, "runs/one")]]);
   assert.deepEqual(fake.notifications, [
     "swe-rebench fixture-r1: 24 tasks; 20/24 published after openai/fixture-luna's cutoff 2026-05-10\nNo model calls were made.",
-    "swe-rebench fixture-r1: 24 tasks\nNo training cutoff for openai/fixture-luna in the benchmark settings (cutoffs); " +
-      "no task was checked against one.\nNo model calls were made.",
-    "swe-rebench fixture-r1: 24 tasks; 20/24 published after openai/fixture-luna's cutoff 2026-05-10\ncontrols: 18/24 pass\n" +
-      "No model calls were made."]);
+    "swe-rebench fixture-r1: 24 tasks; 2 without a known publication date\nNo training cutoff for openai/fixture-luna in the " +
+      "benchmark settings (cutoffs); no task was checked against one.\nNo model calls were made.",
+    "swe-rebench fixture-r1: 24 tasks; 20/24 published after openai/fixture-luna's cutoff 2026-05-10; 1 without a known " +
+      "publication date\ncontrols: 18/24 pass\nNo model calls were made."]);
   assert.deepEqual([fake.confirmations.length, fake.entries.length, keyRequests], [0, 0, []], "no phase ran and no key was fetched");
 });
 
 test("the runner's review reply is checked before it is shown", () => {
   const reply = { benchmark: "swe-rebench", settings: "/s.json", dataset: "d", revision: "r", tasks: 3, model: "acme/big",
-    cutoff: "2026-05-10", afterCutoff: 2, notAfterCutoff: ["c"], notes: [] };
+    cutoff: "2026-05-10", afterCutoff: 2, notAfterCutoff: ["c"], dateUnknown: [], notes: [] };
   assert.deepEqual(benchmarkReview(JSON.stringify(reply)), reply);
-  const unknown = { ...reply, cutoff: null, afterCutoff: null, notAfterCutoff: null, notes: ["No training cutoff"], controls: { tasks: 3, eligible: 0 } };
+  const unknown = { ...reply, cutoff: null, afterCutoff: null, notAfterCutoff: null, dateUnknown: ["c"], notes: ["No training cutoff"],
+    controls: { tasks: 3, eligible: 0 } };
   assert.deepEqual(benchmarkReview(JSON.stringify(unknown)), unknown);
-  for (const changed of [{ benchmark: "" }, { revision: undefined }, { tasks: 0 }, { model: "big" }, { notes: "none" }, { notes: [1] },
+  for (const changed of [{ benchmark: "" }, { revision: undefined }, { tasks: 0 }, { model: "big" }, { notes: "none" }, { notes: [1] }, { dateUnknown: undefined }, { dateUnknown: [1] },
     { afterCutoff: 4 }, { cutoff: null }, { controls: { tasks: 3 } }, { controls: { tasks: 3, eligible: 4 } }])
     assert.throws(() => benchmarkReview(JSON.stringify({ ...reply, ...changed })), /did not report a review/, JSON.stringify(changed));
   assert.throws(() => benchmarkReview("warning: not json"), /did not report a review/);
+});
+
+test("a runner that does not answer in time says so; a refusal is the runner's last error line", () => {
+  assert.equal(runnerFailure("The benchmark review failed", Object.assign(new Error("Command failed"), { killed: true, stderr: "" })).message,
+    "The benchmark review failed: the runner did not answer within 60 s");
+  assert.equal(runnerFailure("The benchmark review failed", Object.assign(new Error("Command failed"),
+    { killed: false, stderr: "Using validated pinned dataset cache.\nDownloaded release does not match its inventory\n" })).message,
+  "The benchmark review failed: Downloaded release does not match its inventory");
 });
 
 test("the benchmark runs the model and thinking level selected in Pi and fetches only the keys it needs", async () => {

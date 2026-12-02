@@ -143,6 +143,14 @@ class SourceTest(unittest.TestCase):
         self.assertEqual((source["dataset"], source["revision"], [row["id"] for row in source["rows"]]),
                          ("fixture/dataset", "r1", ["acme__widget-7"]))
         self.assertEqual(swe_rebench.published(source), {"acme__widget-7": ["2026-05-16", "2026-05-17"]})
+        # An unknown issue date stays unknown, so the review cannot count the task as published after a cutoff.
+        source["inventory"]["acme__widget-7"].pop("issuePublished")
+        self.assertEqual(swe_rebench.published(source), {"acme__widget-7": [None, "2026-05-17"]})
+
+    def test_the_release_is_always_checked_against_a_named_inventory(self):
+        for function in (inspect, validate_source):
+            with self.subTest(function=function.__name__), self.assertRaises(TypeError):
+                function(Path("release"), *(({},) if function is validate_source else ()))
 
 
 if __name__ == "__main__":

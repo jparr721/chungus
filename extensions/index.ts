@@ -18,11 +18,12 @@ function wordsOf(input: string): string[] {
 }
 
 /** One block: the release and its task count, the tasks published after the model's training cutoff (or why none was
- * checked), and a prepared run's controls. */
+ * checked) and those without a known publication date, and a prepared run's controls. */
 function reviewNotice(review: BenchmarkReview): string {
-  const dates = review.cutoff === null ? ""
+  const after = review.cutoff === null ? ""
     : `; ${review.afterCutoff}/${review.tasks} published after ${review.model}'s cutoff ${review.cutoff}`;
-  return [`${review.benchmark} ${review.revision}: ${review.tasks} tasks${dates}`, ...review.notes,
+  const unknown = review.dateUnknown.length ? `; ${review.dateUnknown.length} without a known publication date` : "";
+  return [`${review.benchmark} ${review.revision}: ${review.tasks} tasks${after}${unknown}`, ...review.notes,
     ...(review.controls ? [`controls: ${review.controls.eligible}/${review.controls.tasks} pass`] : []),
     "No model calls were made."].join("\n");
 }

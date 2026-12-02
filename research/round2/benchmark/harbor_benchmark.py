@@ -25,7 +25,7 @@ starts no further trials. Keys are read by name from the environment of the live
 """
 import argparse
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -38,6 +38,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 from uuid import uuid4
 import warnings
 
@@ -64,7 +65,7 @@ PHASES = ("setups", "prepare", "controls", "live", "resume", "report", "cleanup"
 #       entry: id, baseCommit, instructionSha256, agentTimeoutSec, taskName, taskChecksum, reference (the task has a
 #       reference solution for the oracle control) and answerFile (the workspace file holding an agent's answer, or
 #       None). The runner adds taskTreeSha256 and package;
-#   published(source) -> each cohort task's source publication dates (YYYY-MM-DD).
+#   published(source) -> each cohort task's source publication dates (YYYY-MM-DD, or None when unknown).
 SOURCES = {"swe-rebench": swe_rebench}
 # Harbor agent and the name its receipts carry, for each kind of setup.
 AGENTS = {"pi": ("harbor_agent:NativePi", "pi"), "chungus": ("harbor_agent:ChungusPi", "chungus")}
@@ -207,11 +208,25 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
     return plan
 
 
-def load_plan(output):
-    plan = json.loads((output / "plan.json").read_text())
-    if plan.get("schemaVersion") != 3:
+def read_plan(output):
+    """A prepared run's plan, in this runner's format; the run may have been prepared by other code."""
+    try:
+        plan = json.loads((output / "plan.json").read_text())
+    except (FileNotFoundError, NotADirectoryError):
+        raise ValueError(f"{output} is not a prepared benchmark run") from None
+    if not isinstance(plan, dict) or plan.get("schemaVersion") != 3:
         raise ValueError("This run was prepared by a different runner; prepare a new run")
-    if implementation_identity(ROOT) != plan["implementationSha256"]:
+    return plan
+
+
+def same_implementation(plan):
+    return implementation_identity(ROOT) == plan["implementationSha256"]
+
+
+def load_plan(output):
+    """A prepared run's plan, when the code that prepared it is the code here: what controls, live and resume need."""
+    plan = read_plan(output)
+    if not same_implementation(plan):
         raise ValueError("The implementation changed since preparation; prepare a new run")
     return plan
 
@@ -722,25 +737,43 @@ def resume_plan(output):
 
 def review(settings_path, model, output=None):
     """Readiness from data only: the release matches its inventory and cohort (the same check prepare makes), which
-    cohort tasks were published after the model's training cutoff in the settings, and how a prepared run's controls
-    graded. Makes no model calls, downloads nothing and writes nothing."""
+    cohort tasks were published after the model's training cutoff in the settings, and how a prepared run (`output`,
+    prepared from the same release and cohort) graded in its controls. Makes no model calls, downloads nothing and
+    writes nothing."""
     settings = load_settings(settings_path)
     source = SOURCES[settings["benchmark"]]
     found = source.load(settings, fetch=False)
     cutoff = settings["cutoffs"].get(model)
     dates = source.published(found)
-    after = sorted(task for task, days in dates.items() if cutoff is not None and days and min(days) > cutoff)
+    # A task with a missing date is neither after nor before the cutoff: it is listed as unknown.
+    unknown = sorted(task for task, days in dates.items() if not days or None in days)
+    known = {task: days for task, days in dates.items() if task not in unknown}
+    after = sorted(task for task, days in known.items() if cutoff is not None and min(days) > cutoff)
     result = {"benchmark": settings["benchmark"], "settings": settings["file"], "dataset": found["dataset"],
               "revision": found["revision"], "tasks": len(found["rows"]), "model": model, "cutoff": cutoff,
               "afterCutoff": None if cutoff is None else len(after),
-              "notAfterCutoff": None if cutoff is None else sorted(set(dates) - set(after)), "notes": []}
+              "notAfterCutoff": None if cutoff is None else sorted(set(known) - set(after)), "dateUnknown": unknown,
+              "notes": []}
     if cutoff is None:
         result["notes"].append(f"No training cutoff for {model} in the benchmark settings (cutoffs); "
                                "no task was checked against one.")
     if output is not None:
-        plan = load_plan(output)
-        controls = read_controls(output, plan)
-        result["controls"] = {"tasks": len(controls), "eligible": sum(entry["eligible"] for entry in controls.values())}
+        plan = read_plan(output)
+        # The run must come from the same release and cohort. The settings file's own hash is not compared: it also
+        # holds the cutoffs, which a run does not record.
+        if (plan["benchmark"], plan["source"]["dataset"], plan["source"]["revision"], plan["source"]["cohort"]["sha256"]) != (
+                settings["benchmark"], found["dataset"], found["revision"], file_sha256(settings["cohort"])):
+            raise ValueError(f"{output} was prepared from {plan['settings']['file']} ({plan['benchmark']} "
+                             f"{plan['source']['revision']}); review it with --settings that file")
+        if plan["model"] != model:
+            result["notes"].append(f"{output} was prepared with {plan['model']}, not {model}.")
+        if not same_implementation(plan):
+            result["notes"].append("Chungus changed since this run was prepared; live and resume will refuse it.")
+        if (output / "controls.json").is_file():
+            controls = read_controls(output, plan)
+            result["controls"] = {"tasks": len(controls), "eligible": sum(entry["eligible"] for entry in controls.values())}
+        else:
+            result["notes"].append(f"The controls of {output} have not finished; run /chungus benchmark resume {output}.")
     return result
 
 
@@ -867,15 +900,22 @@ def main():
         arguments.exit(1, f"{error}\n")
 
 
+def json_reply(work):
+    """Print work()'s result as the phase's whole stdout, which the Pi extension parses as one JSON value. Anything
+    work() prints, such as a dataset download's progress, goes to stderr."""
+    with redirect_stdout(sys.stderr):
+        result = work()
+    print(json.dumps(result), flush=True)
+
+
 def run_phase(arguments, args):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         if args.phase == "setups":
-            print(json.dumps(describe_setups(args.settings)), flush=True)
+            json_reply(lambda: describe_setups(args.settings))
             return
         if args.phase == "review":
-            print(json.dumps(review(args.settings, args.model, None if args.output is None else args.output.resolve())),
-                  flush=True)
+            json_reply(lambda: review(args.settings, args.model, None if args.output is None else args.output.resolve()))
             return
         output = args.output.resolve()
         if args.phase == "prepare":

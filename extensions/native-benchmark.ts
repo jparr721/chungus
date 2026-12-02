@@ -233,17 +233,26 @@ export function benchmarkDescription(value: string): BenchmarkDescription {
     tasks: tasks!, attempts: attempts!, parallel: parallel!, trials: trials! };
 }
 
-/** Run a runner phase that makes no model calls and writes nothing, and return its reply. It gets no keys. A refusal
- * becomes one error line, after `failure`. */
+const RUNNER_ANSWER_SEC = 60;
+
+/** The error for a runner phase that failed: one line after `failure`, the runner's last error line or, when it was
+ * stopped for taking too long, that. */
+export function runnerFailure(failure: string, error: unknown): Error {
+  if ((error as { killed?: unknown }).killed === true)
+    return new Error(`${failure}: the runner did not answer within ${RUNNER_ANSWER_SEC} s`);
+  const last = String((error as { stderr?: unknown }).stderr ?? "").split("\n").filter(line => line.trim()).at(-1);
+  return new Error(`${failure}: ${textLine(last ?? (error instanceof Error ? error.message : String(error)))}`);
+}
+
+/** Run a runner phase that makes no model calls and writes nothing, and return its reply. It gets no keys. */
 async function askRunner(args: readonly string[], failure: string): Promise<string> {
   const { root, script } = harborRunner();
   const python = await harborPython();
   try {
-    return (await promisify(execFile)(python, ["-B", script, ...args],
-      { cwd: root, env: preparationEnvironment(), timeout: 60_000, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" })).stdout;
+    return (await promisify(execFile)(python, ["-B", script, ...args], { cwd: root, env: preparationEnvironment(),
+      timeout: RUNNER_ANSWER_SEC * 1000, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" })).stdout;
   } catch (error) {
-    const last = String((error as { stderr?: unknown }).stderr ?? "").split("\n").filter(line => line.trim()).at(-1);
-    throw new Error(`${failure}: ${textLine(last ?? (error instanceof Error ? error.message : String(error)))}`);
+    throw runnerFailure(failure, error);
   }
 }
 
@@ -261,8 +270,10 @@ export interface BenchmarkReview {
   readonly tasks: number;
   /** The model reviewed, as provider/id, and its training cutoff from the settings (null when they give none). */
   readonly model: string; readonly cutoff: string | null;
-  /** How many cohort tasks were published after the cutoff, and which were not; null without a cutoff. */
+  /** How many cohort tasks with known dates were published after the cutoff, and which were not; null without a cutoff. */
   readonly afterCutoff: number | null; readonly notAfterCutoff: readonly string[] | null;
+  /** The cohort tasks without a known publication date: neither after nor before any cutoff. */
+  readonly dateUnknown: readonly string[];
   readonly notes: readonly string[];
   /** A prepared run's controls: how many of its tasks passed them. */
   readonly controls?: { readonly tasks: number; readonly eligible: number };
@@ -280,12 +291,13 @@ export function benchmarkReview(value: string): BenchmarkReview {
   const cutoff = row.cutoff === null ? row.afterCutoff === null && row.notAfterCutoff === null
     : text(row.cutoff) && upTo(row.afterCutoff, row.tasks) && texts(row.notAfterCutoff);
   if (!text(row.benchmark) || !text(row.settings) || !text(row.dataset) || !text(row.revision) || !positive(row.tasks) ||
-      !text(row.model) || !modelName.test(row.model) || !cutoff || !texts(row.notes) ||
+      !text(row.model) || !modelName.test(row.model) || !cutoff || !texts(row.dateUnknown) || !texts(row.notes) ||
       (controls !== undefined && (!positive(controls.tasks) || !upTo(controls.eligible, controls.tasks))))
     throw new Error("The benchmark runner did not report a review.");
   return { benchmark: row.benchmark as string, settings: row.settings as string, dataset: row.dataset as string,
     revision: row.revision as string, tasks: row.tasks as number, model: row.model as string, cutoff: row.cutoff as string | null,
-    afterCutoff: row.afterCutoff as number | null, notAfterCutoff: row.notAfterCutoff as string[] | null, notes: row.notes as string[],
+    afterCutoff: row.afterCutoff as number | null, notAfterCutoff: row.notAfterCutoff as string[] | null,
+    dateUnknown: row.dateUnknown as string[], notes: row.notes as string[],
     ...(controls === undefined ? {} : { controls: { tasks: controls.tasks as number, eligible: controls.eligible as number } }) };
 }
 
