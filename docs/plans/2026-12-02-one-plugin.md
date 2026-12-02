@@ -1225,7 +1225,7 @@ This task is tests and settings files only. The paper's single baseline maps to 
 { "replyFile": "solution.py", "roles": { "worker": { "tools": false }, "finalize": { "tools": false } } }
 ```
 
-The benchmark adds per-problem `repo.checks` and `sandbox` to these files (follow-up plan).
+The benchmark adds per-problem `repo.checks` to these files (follow-up plan); the checks run in the folder, with no sandbox setting.
 
 `tests/lcb-folder.ts`:
 - `lcbFolder(root, problem)` makes a Git repository with `task.md` (the problem) and an empty `solution.py`, and commits once.
