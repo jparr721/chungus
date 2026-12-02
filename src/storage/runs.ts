@@ -170,6 +170,21 @@ export class RunStore {
   get cancelRequested(): boolean {
     return existsSync(join(this.directory, "cancel"));
   }
+
+  /** Where the attempt's content-addressed store keeps the artifact with this SHA-256 (the ledger's store). */
+  artifactPath(address: string): string {
+    if (!/^[a-f\d]{64}$/.test(address)) throw new Error("Invalid artifact address");
+    return join(this.attempt, "artifacts", "ledger", address);
+  }
+
+  /** Store `text` once under its SHA-256; a repeat writes nothing and returns the same address. */
+  async artifact(text: string): Promise<{ sha256: string; bytes: number }> {
+    const data = Buffer.from(text, "utf8");
+    const address = sha256(data);
+    const path = this.artifactPath(address);
+    if (!existsSync(path)) await atomicWrite(path, data);
+    return { sha256: address, bytes: data.length };
+  }
 }
 
 export async function readStatus(output: string, id: string): Promise<RunStatus> {
