@@ -36,7 +36,7 @@ test("threshold, entry routing: a standard score below the threshold keeps the t
 });
 
 test("entry routing with decision.mode heuristic: a simple task can be routed to pi-standard", {
-  todo: "heuristic decisions score every route 0 (src/decision.ts:177-178), so routing can never happen; src/config.ts:244 still accepts entryRouting with mode heuristic",
+  todo: "heuristic decisions score every route 0 (src/decision.ts:189-190), so routing can never happen; src/config.ts:251 still accepts entryRouting with mode heuristic",
 }, async () => {
   const run = await fixture.run("pi-task-driven", { research: research({ scheduler: { entryRouting: true }, decision: heuristic }) }, taskDriven);
   assert.equal(run.result.state, "completed", JSON.stringify(run.summary));
@@ -44,7 +44,7 @@ test("entry routing with decision.mode heuristic: a simple task can be routed to
 });
 
 test("entry routing, pi-standard", { skip: "does not apply: pi-standard is the router's single-role destination and has no router" });
-test("entry routing, pi-gvs5h", { skip: "does not apply today: only pi-task-driven has an entry router (src/pi/repository.ts:464); whether GVS5H should route is an open question" });
+test("entry routing, pi-gvs5h", { skip: "pi-gvs5h follows the paper, which has no entry router, and Chungus refuses research settings for pi-gvs5h (src/modes.ts)" });
 
 // --- Reasoning effort --------------------------------------------------------------------------------
 
@@ -66,20 +66,14 @@ test("threshold, effort: when the best level scores below the threshold a role k
   assert.ok(run.of("reasoning_effort").every(({ fallback }) => fallback === true));
 });
 
-test("effort, pi-standard: the standard role runs at the thinking level the decision model picks", {
-  todo: "pi-standard builds no decision model and effort is limited to roles other than \"standard\" (src/pi/repository.ts:95,354)",
-}, async () => {
-  const run = await fixture.run("pi-standard", { research: adaptive, score: high }, [write("value=GOOD\n"), say("Done")]);
-  assert.equal(run.result.state, "completed", JSON.stringify(run.summary));
-  assert.deepEqual(run.levels("standard"), ["high", "high"]);
-});
+test("effort, pi-standard", { skip: "Chungus refuses research settings for pi-standard (src/modes.ts)" });
 
 test("effort, pi-gvs5h: each role runs at the thinking level the decision model picks", {
   skip: "pi-gvs5h follows the paper; it builds no decision model and research.scheduler does not apply",
 });
 
 test("effort with decision.mode heuristic: some role's thinking level is chosen", {
-  todo: "heuristic decisions score every level 0 (src/decision.ts:177-178), so chooseEffort always falls back; src/config.ts:244 still accepts effort decision with mode heuristic",
+  todo: "heuristic decisions score every level 0 (src/decision.ts:189-190), so chooseEffort always falls back; src/config.ts:252 still accepts effort decision with mode heuristic",
 }, async () => {
   const run = await fixture.run("pi-task-driven", {
     research: research({ scheduler: { effort: "decision", effortLevels: ["low", "high"] }, decision: heuristic }) }, taskDriven);
@@ -131,7 +125,7 @@ test("ordering unblock, pi-task-driven: the ready task that unblocks the most pe
 });
 
 test("ordering, pi-standard", { skip: "does not apply: pi-standard has no task list" });
-test("ordering, pi-gvs5h", { skip: "does not apply today: GVS5H's manager names the next task itself and research.scheduler is never read (src/pi/repository.ts:156,408)" });
+test("ordering, pi-gvs5h", { skip: "pi-gvs5h follows the paper: its manager names the next task, and Chungus refuses research settings for pi-gvs5h (src/modes.ts)" });
 
 // --- Manager (a rule, not a decision-model use) ------------------------------------------------------
 
@@ -151,4 +145,4 @@ test("manager, pi-task-driven: a blocked task gets the manager, and manager neve
 });
 
 test("manager, pi-standard", { skip: "does not apply: pi-standard has no manager" });
-test("manager, pi-gvs5h", { skip: "does not apply today: GVS5H's manager runs every round by design and research.scheduler.manager is never read (src/pi/repository.ts:156,408)" });
+test("manager, pi-gvs5h", { skip: "pi-gvs5h follows the paper: its manager runs every round, and Chungus refuses research settings for pi-gvs5h (src/modes.ts)" });

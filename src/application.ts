@@ -9,10 +9,10 @@ import type { PiSession } from "./pi/session.ts";
 import { defaultRepositoryOutput, readStatus } from "./storage/runs.ts";
 
 /** The mode /chungus and `chungus run` use when no --mode is given. */
-export const DEFAULT_MODE: Mode = "pi-gvs5h";
+const DEFAULT_MODE: Mode = "pi-gvs5h";
 
 /** The settings file used when no --config is given: $CHUNGUS_CONFIG, else .chungus.json in the directory. */
-export function projectSettings(directory: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+function projectSettings(directory: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
   const project = join(directory, ".chungus.json");
   return env.CHUNGUS_CONFIG ?? (existsSync(project) ? project : undefined);
 }

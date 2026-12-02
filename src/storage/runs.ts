@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants, existsSync } from "node:fs";
-import { mkdir, open, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -21,26 +21,6 @@ export interface RunStatus {
 
 export function sha256(data: string | Buffer): string {
   return createHash("sha256").update(data).digest("hex");
-}
-
-/** Hash large artifacts without buffering their contents or following a link. */
-export async function sha256File(path: string, maxBytes = Infinity): Promise<string> {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const info = await file.stat();
-    if (!info.isFile() || info.size > maxBytes) throw new Error("Artifact exceeds its storage budget");
-    const hash = createHash("sha256");
-    let bytes = 0;
-    for await (const chunk of file.createReadStream({ autoClose: false })) {
-      bytes += chunk.length;
-      if (bytes > info.size) throw new Error("Artifact changed while hashing");
-      hash.update(chunk);
-    }
-    if (bytes !== info.size) throw new Error("Artifact changed while hashing");
-    return hash.digest("hex");
-  } finally {
-    await file.close();
-  }
 }
 
 export function defaultRepositoryOutput(): string {

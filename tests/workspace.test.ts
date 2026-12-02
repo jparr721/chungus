@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { accessPolicy, openRepository, resolveRepository, WHOLE_REPOSITORY } from "../src/pi/workspace.ts";
-import { sha256, sha256File } from "../src/storage/runs.ts";
+import { sha256 } from "../src/storage/runs.ts";
 import { gitDirectory, gitIn, isolateHome, project, writeFiles } from "./workspace-fixture.ts";
 
 isolateHome();
@@ -471,17 +471,6 @@ test("rollback to a checkpoint taken at the start returns the folder to how Chun
   assert.equal(await readFile(join(source, "reports", "run.txt"), "utf8"), "report\n", "a check's file stays");
   assert.deepEqual(git("status", "--porcelain", "--untracked-files=all").split("\n").filter((line) => line !== "?? reports/run.txt"),
     found.split("\n"), "the folder is as Chungus found it, besides the check's file");
-});
-
-test("large frozen artifacts use streaming hashes with no default size ceiling", async t => {
-  const root = await mkdtemp(join(tmpdir(), "chungus-patch-digest-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const path = join(root, "candidate.patch");
-  const body = Buffer.alloc(5 * 1024 * 1024, "a");
-  await writeFile(path, body);
-  assert.equal(await sha256File(path), sha256(body));
-  assert.equal(await sha256File(path, 10 * 1024 * 1024 * 1024), sha256(body));
-  await assert.rejects(sha256File(path, 4 * 1024 * 1024), /storage budget/);
 });
 
 test("one access policy: allowed containment, protected reads, protected writes in both directions, case-folded", () => {

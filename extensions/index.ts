@@ -44,8 +44,8 @@ export default function chungus(pi: ExtensionAPI, dependencies: {
   const describeBenchmark = dependencies.describeBenchmark ?? describeHarborBenchmark;
   let active: RunHandle | undefined;
   let recent: RunHandle | undefined;
-  let activeDiagnostic: HarborBenchmarkHandle | undefined;
-  let recentDiagnostic: { directory: string; stage: string; report?: string } | undefined;
+  let activeBenchmark: HarborBenchmarkHandle | undefined;
+  let recentBenchmark: { directory: string; stage: string; report?: string } | undefined;
   let starting = false;
   let shutdown = false;
 
@@ -115,16 +115,16 @@ export default function chungus(pi: ExtensionAPI, dependencies: {
     finished: (report: string) => string; failed: string }, start: (onStage: (line: string) => void) => Promise<HarborBenchmarkHandle>) {
     clearBenchmarkView(ctx.ui);
     recent = undefined;
-    const state: NonNullable<typeof recentDiagnostic> = { directory: "", stage: view.stage };
-    recentDiagnostic = state;
+    const state: NonNullable<typeof recentBenchmark> = { directory: "", stage: view.stage };
+    recentBenchmark = state;
     const refresh = () => {
-      if (shutdown || recentDiagnostic !== state) return;
+      if (shutdown || recentBenchmark !== state) return;
       ctx.ui.setStatus("chungus-benchmark", view.status);
       ctx.ui.setWidget("chungus-benchmark", [state.stage, view.hint]);
     };
     refresh();
     const handle = await start(line => { state.stage = line; refresh(); });
-    activeDiagnostic = handle;
+    activeBenchmark = handle;
     state.directory = handle.directory;
     void handle.result.then(({ report }) => {
       state.stage = "Finished"; state.report = report;
@@ -136,7 +136,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: {
       state.stage = error instanceof Error ? error.message : view.failed;
       if (!shutdown) ctx.ui.notify(`${state.stage}\nArtifacts: ${handle.directory}`, "warning");
     }).finally(() => {
-      if (activeDiagnostic === handle) activeDiagnostic = undefined;
+      if (activeBenchmark === handle) activeBenchmark = undefined;
       if (!shutdown) clearBenchmarkView(ctx.ui);
     }).catch(() => {});
   }
@@ -239,7 +239,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: {
   }
 
   async function startBenchmark(raw: string, ctx: ExtensionCommandContext) {
-    if (active || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
+    if (active || activeBenchmark || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
     const [word = "", rest = ""] = raw.trim().split(/\s+(.*)/s);
     if (word === "full") return startFullBenchmark(rest, ctx);
     if (word === "controls") return startFullBenchmark(rest, ctx, { controlsOnly: true });
@@ -253,7 +253,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: {
     async handler(raw, ctx) {
       const text = raw.trim();
       if (/^benchmark(?:\s|$)/.test(text)) return startBenchmark(text.slice("benchmark".length), ctx);
-      if (active || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
+      if (active || activeBenchmark || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
       if (!raw.trim()) {
         ctx.ui.notify("For a benchmark, run /chungus benchmark full [--settings FILE]; the settings file says which benchmark runs.\n" +
           "For only its no-model controls, run /chungus benchmark controls; to continue either, run /chungus benchmark resume [DIR].\n" +
@@ -270,24 +270,24 @@ export default function chungus(pi: ExtensionAPI, dependencies: {
         const handle = await startChungus(args, { cwd: ctx.cwd, task,
           pi: ctx.model ? createPiSession(ctx.modelRegistry, ctx.model, ctx.thinkingLevel ?? pi.getThinkingLevel()) : undefined });
         if (shutdown) handle.cancel();
-        else { recentDiagnostic = undefined; attach(handle, ctx); }
+        else { recentBenchmark = undefined; attach(handle, ctx); }
       } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : "Chungus failed to start", "error"); }
       finally { starting = false; }
     },
   });
   pi.registerCommand("chungus-benchmark", { description: "Run, resume or review a benchmark", handler: startBenchmark });
   pi.registerCommand("chungus-status", { description: "Show Chungus progress", handler: (raw, ctx) => display(ctx, async () => {
-    if (!raw.trim() && recentDiagnostic) return recentDiagnostic;
+    if (!raw.trim() && recentBenchmark) return recentBenchmark;
     const { id, output } = await resolveRun(raw, ctx);
     return readStatus(output, id);
   }) });
   pi.registerCommand("chungus-inspect", { description: "Show Chungus ledger and outcome", handler: (raw, ctx) => display(ctx, async () => {
-    if (!raw.trim() && recentDiagnostic) return recentDiagnostic;
+    if (!raw.trim() && recentBenchmark) return recentBenchmark;
     const { id, output } = await resolveRun(raw, ctx);
     return inspectRun(output, id);
   }) });
   pi.registerCommand("chungus-cancel", { description: "Cancel a Chungus run", handler: (raw, ctx) => display(ctx, async () => {
-    if (!raw.trim() && activeDiagnostic) { activeDiagnostic.cancel(); return "Cancelling the Harbor benchmark; settled receipts will be retained."; }
+    if (!raw.trim() && activeBenchmark) { activeBenchmark.cancel(); return "Cancelling the Harbor benchmark; settled receipts will be retained."; }
     const { id, output } = await resolveRun(raw, ctx);
     if (active?.id === id && active.output === output) active.cancel();
     return cancelRun(output, id);
@@ -296,8 +296,8 @@ export default function chungus(pi: ExtensionAPI, dependencies: {
     shutdown = true;
     const handle = active;
     handle?.cancel();
-    const diagnostic = activeDiagnostic;
-    diagnostic?.cancel();
-    await Promise.all([handle?.result.catch(() => {}), diagnostic?.result.catch(() => {})]);
+    const benchmark = activeBenchmark;
+    benchmark?.cancel();
+    await Promise.all([handle?.result.catch(() => {}), benchmark?.result.catch(() => {})]);
   });
 }

@@ -60,7 +60,6 @@ ROOT = Path(__file__).resolve().parents[3]
 BENCHMARK = ROOT / "research/round2/benchmark"
 # The built Chungus command, relative to the package root: every Chungus trial runs it.
 BUILT_CLI = "dist/src/cli.js"
-PHASES = ("setups", "prepare", "controls", "live", "resume", "report", "cleanup", "review")
 # Each benchmark kind's module. The runner reads a kind only through these four functions:
 #   cohort_ids(settings) -> the cohort's task IDs in order, after the settings' `tasks` filter (unknown IDs refused);
 #   load(settings, fetch) -> {"dataset", "revision", "rows", ...}: the checked source. Every row has an `id`, the task
