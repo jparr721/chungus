@@ -28,7 +28,7 @@ class DefaultsTest(unittest.TestCase):
         self.assertEqual(settings["release"], str(Path.home() / ".cache/chungus/benchmarks/swe-rebench-07-2026"))
         self.assertEqual(settings["setups"], [
             {"id": "pi", "agent": "pi"}, {"mode": "pi-standard"}, {"mode": "pi-gvs5h"}, {"mode": "pi-task-driven"},
-            {"mode": "pi-single-budgeted"}, {"settingsFolder": str(here / "settings")}])
+            {"mode": "pi-single-budgeted"}, {"settingsFolder": str(here / "settings"), "modes": ["pi-task-driven"]}])
 
     def test_a_settings_file_overrides_only_what_it_names_and_its_paths_resolve_beside_it(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -69,26 +69,32 @@ class SetupsTest(unittest.TestCase):
             {"id": "pi-gvs5h", "agent": "chungus", "mode": "pi-gvs5h", "settings": None, "settingsSha256": None,
              "decisionModel": None}])
 
-    def test_each_settings_file_runs_in_the_modes_it_states(self):
+    def test_each_settings_file_in_a_folder_runs_in_every_mode_the_setup_lists(self):
+        # The files are ordinary Chungus settings, exactly what a user writes; the benchmark's own setup says
+        # which modes they run in.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            write(root / "variants/entry.json", {"modes": ["pi-task-driven"], **RESEARCH})
-            write(root / "variants/full.json", {"modes": ["pi-task-driven", "pi-single-budgeted"], "research": {}})
+            write(root / "variants/entry.json", RESEARCH)
+            write(root / "variants/full.json", {"research": {}})
             (root / "variants/README.md").write_text("not a settings file")
-            setups = resolve_setups(self.settings(root, [{"settingsFolder": "variants"}]))
+            setups = resolve_setups(self.settings(root, [
+                {"settingsFolder": "variants", "modes": ["pi-task-driven", "pi-single-budgeted"]}]))
             self.assertEqual([(s["id"], s["mode"], Path(s["settings"]).name, s["decisionModel"]) for s in setups], [
                 ("pi-task-driven_entry", "pi-task-driven", "entry.json", "acme/ranker"),
+                ("pi-single-budgeted_entry", "pi-single-budgeted", "entry.json", "acme/ranker"),
                 ("pi-task-driven_full", "pi-task-driven", "full.json", None),
                 ("pi-single-budgeted_full", "pi-single-budgeted", "full.json", None)])
             self.assertTrue(all(s["agent"] == "chungus" and len(s["settingsSha256"]) == 64 for s in setups))
 
-    def test_a_settings_file_that_does_not_state_its_modes_is_flagged(self):
+    def test_a_settings_folder_setup_must_list_its_modes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             write(root / "variants/selected.json", {"research": {}})
-            write(root / "variants/unblock.json", {"research": {}})
-            with self.assertRaisesRegex(ValueError, r"do not state the mode.*selected\.json.*unblock\.json"):
-                resolve_setups(self.settings(root, [{"settingsFolder": "variants"}]))
+            for entry in ({"settingsFolder": "variants"}, {"settingsFolder": "variants", "modes": []},
+                          {"settingsFolder": "variants", "modes": ["pi-task-driven", "pi-task-driven"]},
+                          {"settingsFolder": "variants", "modes": ["pi-task-driven"], "id": "x"}):
+                with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "settingsFolder"):
+                    resolve_setups(self.settings(root, [entry]))
             # An explicit setup names its own mode.
             setups = resolve_setups(self.settings(root, [{"mode": "pi-task-driven", "settings": "variants/selected.json"}]))
             self.assertEqual(setups[0]["id"], "pi-task-driven_selected")
@@ -96,10 +102,10 @@ class SetupsTest(unittest.TestCase):
     def test_setups_are_refused_when_ambiguous_or_outside_the_selected_model(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            write(root / "roles.json", {"modes": ["pi-task-driven"], "models": {"roles": {}}})
-            write(root / "other.json", {"modes": ["pi-task-driven"], "research": {
+            write(root / "roles.json", {"models": {"roles": {}}})
+            write(root / "other.json", {"research": {
                 "decision": {"mode": "chat-json", "model": {"provider": "other", "id": "judge"}}}})
-            write(root / "entry.json", {"modes": ["pi-task-driven"], **RESEARCH})
+            write(root / "entry.json", RESEARCH)
             for setups, message in (
                     ([{"mode": "pi-standard"}, {"mode": "pi-standard"}], "Duplicate setup"),
                     ([{"agent": "pi"}, {"agent": "pi"}], "Duplicate setup"),
@@ -110,7 +116,7 @@ class SetupsTest(unittest.TestCase):
                     ([{"mode": "pi-task-driven", "settings": "missing.json"}], "missing.json"),
                     ([{"mode": "pi-task-driven", "settings": "entry.json"},
                       {"mode": "pi-task-driven", "settings": "other.json"}], "one decision-model provider"),
-                    ([{"settingsFolder": "nowhere"}], "nowhere")):
+                    ([{"settingsFolder": "nowhere", "modes": ["pi-task-driven"]}], "nowhere")):
                 with self.subTest(setups=setups), self.assertRaisesRegex(ValueError, message):
                     resolve_setups(self.settings(root, setups))
 

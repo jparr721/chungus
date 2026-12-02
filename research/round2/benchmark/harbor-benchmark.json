@@ -14,6 +14,6 @@
     {"mode": "pi-gvs5h"},
     {"mode": "pi-task-driven"},
     {"mode": "pi-single-budgeted"},
-    {"settingsFolder": "settings"}
+    {"settingsFolder": "settings", "modes": ["pi-task-driven"]}
   ]
 }

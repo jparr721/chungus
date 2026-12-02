@@ -248,9 +248,10 @@ the file that names it. Unknown keys are refused.
 
 The default `setups` are standalone Pi (`{"id": "pi", "agent": "pi"}`), the
 modes `pi-standard`, `pi-gvs5h`, `pi-task-driven` and `pi-single-budgeted` with no
-settings file, and `{"settingsFolder": "settings"}`: every settings file in
-`settings/`, run in each mode its top-level `"modes"` list names (setup ID
-`MODE_FILESTEM`). A file that names no modes is refused. A single setup can
+settings file, and `{"settingsFolder": "settings", "modes": ["pi-task-driven"]}`:
+every settings file in `settings/`, run in each listed mode (setup ID
+`MODE_FILESTEM`). The files are ordinary Chungus settings, exactly what a user
+writes; only the benchmark's own setup says which modes they run in. A single setup can
 also be `{"id": "…", "mode": "…", "settings": "file.json"}`. A setup's settings
 file may not set `models`: every setup runs on the selected model. A settings
 file whose `research.decision` uses `native-classifier` or `chat-json` names the

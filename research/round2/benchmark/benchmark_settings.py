@@ -139,33 +139,22 @@ def _chungus_setup(mode, settings_path, setup_id=None):
             "settingsSha256": digest, "decisionModel": decision}
 
 
-def stated_modes(path):
-    """The modes a settings file says it affects: its top-level `modes` list, or None when it states none."""
-    config, _ = _read(path)
-    modes = config.get("modes")
-    if modes is None:
-        return None
-    if not isinstance(modes, list) or not modes or not all(isinstance(m, str) and m for m in modes) or len(set(modes)) != len(modes):
-        raise ValueError(f"{Path(path).name} must state its modes as a nonempty list of distinct mode names")
-    return modes
-
-
 def resolve_setups(settings):
-    """Expand the settings' setups: standalone Pi, Chungus modes, and every settings file in a folder in each mode it states."""
-    setups, unstated = [], []
+    """Expand the settings' setups: standalone Pi, Chungus modes, and every settings file in a folder in each mode
+    the folder setup lists. The files themselves are ordinary Chungus settings, exactly what a user writes."""
+    setups = []
     for entry in settings["setups"]:
         keys = set(entry)
         if "settingsFolder" in entry:
-            if keys != {"settingsFolder"}:
-                raise ValueError("A settingsFolder setup takes no other fields; each file states its own modes")
+            modes = entry.get("modes")
+            if keys != {"settingsFolder", "modes"} or not isinstance(modes, list) or not modes \
+                    or not all(isinstance(m, str) and m for m in modes) or len(set(modes)) != len(modes):
+                raise ValueError("A settingsFolder setup takes only settingsFolder and modes, a nonempty list of "
+                                 "distinct modes to run each of its files in")
             folder = Path(entry["settingsFolder"])
             if not folder.is_dir():
                 raise ValueError(f"Settings folder not found: {folder}")
             for path in sorted(folder.glob("*.json")):
-                modes = stated_modes(path)
-                if modes is None:
-                    unstated.append(path.name)
-                    continue
                 setups.extend(_chungus_setup(mode, path) for mode in modes)
         elif "agent" in entry and entry["agent"] != "chungus":
             if entry["agent"] != "pi":
@@ -178,9 +167,6 @@ def resolve_setups(settings):
             if keys - {"id", "agent", "mode", "settings"}:
                 raise ValueError(f"Unknown setup field {sorted(keys - {'id', 'agent', 'mode', 'settings'})[0]}")
             setups.append(_chungus_setup(entry.get("mode"), entry.get("settings"), entry.get("id")))
-    if unstated:
-        raise ValueError("These settings files do not state the mode(s) they affect: " + ", ".join(unstated)
-                         + ". Add a top-level \"modes\" list to each, or name the file and its mode under setups.")
     ids = [setup["id"] for setup in setups]
     for setup_id in ids:
         if not isinstance(setup_id, str) or not SETUP_ID.fullmatch(setup_id):

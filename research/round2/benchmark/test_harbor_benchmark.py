@@ -230,13 +230,13 @@ class PrepareTest(unittest.TestCase):
         (root / "cohort.json").write_text(json.dumps(cohort))
         (root / "inventory.json").write_text("{}")
         (root / "variants").mkdir()
-        (root / "variants/entry.json").write_text(json.dumps({"modes": ["pi-task-driven"], "research": {
+        (root / "variants/entry.json").write_text(json.dumps({"research": {
             "decision": {"mode": "native-classifier", "model": {"provider": "ranker", "id": "small"}}}}))
         user = root / "bench.json"
         user.write_text(json.dumps({"release": "release", "releaseInventory": "inventory.json", "cohort": "cohort.json",
                                     "attempts": 2, "parallel": 3, "setupHosts": ["registry.example.test"],
                                     "prices": {"ranker/small": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0}},
-                                    "setups": [{"id": "pi", "agent": "pi"}, {"mode": "pi-standard"}, {"settingsFolder": "variants"}],
+                                    "setups": [{"id": "pi", "agent": "pi"}, {"mode": "pi-standard"}, {"settingsFolder": "variants", "modes": ["pi-task-driven"]}],
                                     **(settings or {})}))
         inventory = {row["id"]: {"baseCommit": "e" * 40, "repository": "acme/" + row["id"]} for row in cohort["tasks"]}
         derived = []
@@ -527,7 +527,7 @@ class CommandLineTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / "cohort.json").write_text(json.dumps({"tasks": [{"id": "a"}, {"id": "b"}]}))
-            (root / "s.json").write_text(json.dumps({"modes": ["pi-gvs5h"], "research": {
+            (root / "s.json").write_text(json.dumps({"research": {
                 "decision": {"mode": "chat-json", "model": {"provider": "ranker", "id": "small"}}}}))
             settings = root / "bench.json"
             settings.write_text(json.dumps({"cohort": "cohort.json", "attempts": 1, "tasks": ["b"],
