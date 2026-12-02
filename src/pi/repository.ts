@@ -89,6 +89,13 @@ function checkReplySettings(mode: Mode, config: Config, policy: RepoPolicy): voi
   }
   if (mixed) throw new Error(`${together.map((role) => `roles.${role}.tools`).join(" and ")} must match in mode ${mode}`);
   if (withoutTools.length && !config.replyFile) throw new Error(`roles.${withoutTools[0]}.tools false needs replyFile in mode ${mode}`);
+  // pi-task-driven's scheduled writers get the host prompt, which asks for JSON without a code fence, while their tool-less
+  // work instruction asks for the program in one. Their role entry must replace it, as instances are created at run time.
+  const unprompted = mode === "pi-task-driven"
+    ? together.find((role) => withoutTools.includes(role) && settingsForRole(config.roles, role)?.systemPrompt === undefined) : undefined;
+  if (unprompted) {
+    throw new Error(`roles.${unprompted}.tools false needs roles.${unprompted}.systemPrompt in mode ${mode}: the default prompt asks for JSON without a code fence`);
+  }
   if (config.replyFile && mode !== "pi-gvs5h" && !withoutTools.length) {
     throw new Error(`replyFile is not used by mode ${mode} while every writing role has tools`);
   }

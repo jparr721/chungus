@@ -90,8 +90,10 @@ test("replyFile with a writing role that has tools is refused", async () => {
 });
 
 // task-driven-raw's settings: no tools for any role, and the program goes to replyFile. src/solution.py does not exist yet, so the
-// first worker starts from no program, as task-driven-raw's did.
-const raw = { replyFile: "src/solution.py", roles: { planner: { tools: false }, worker: { tools: false }, finalizer: { tools: false } } };
+// first worker starts from no program, as task-driven-raw's did. Tool-less writers need their own system prompt.
+const program = "Return the metadata JSON object, then the whole program.";
+const raw = { replyFile: "src/solution.py", roles: { planner: { tools: false }, worker: { tools: false, systemPrompt: program },
+  finalizer: { tools: false, systemPrompt: program } } };
 const plan = json({ plan: "Set it", tasks: [{ id: "value", description: "Set value=GOOD", dependsOn: [] }] });
 
 test("pi-task-driven with tool-less workers: metadata JSON, then the whole program, which becomes replyFile", async () => {
@@ -167,6 +169,34 @@ test("pi-task-driven: with entry routing, a tool-less standard role writes its r
 test("pi-task-driven: worker and finalizer must agree on tools", async () => {
   await assert.rejects(fixture.run("pi-task-driven", { settings: { replyFile: "src/value.txt", roles: { worker: { tools: false } } } }, []),
     /roles.worker.tools and roles.finalizer.tools must match in mode pi-task-driven/);
+});
+
+test("pi-task-driven: a tool-less worker or finalizer without its own role-level systemPrompt is refused before any model call", async () => {
+  const why = "in mode pi-task-driven: the default prompt asks for JSON without a code fence";
+  const refused = [
+    [{ worker: { tools: false }, finalizer: { tools: false } }, `roles.worker.tools false needs roles.worker.systemPrompt ${why}`],
+    [{ worker: { tools: false, systemPrompt: "Write." }, finalizer: { tools: false } }, `roles.finalizer.tools false needs roles.finalizer.systemPrompt ${why}`],
+    // Instances are created at run time, so one instance's prompt leaves the others without one.
+    [{ worker: { tools: false }, "worker:1": { systemPrompt: "Write." }, finalizer: { tools: false, systemPrompt: "Write." } },
+      `roles.worker.tools false needs roles.worker.systemPrompt ${why}`],
+  ] as const;
+  for (const [roles, message] of refused) {
+    await assert.rejects(fixture.run("pi-task-driven", { settings: { replyFile: "src/value.txt", roles } }, []), { message }, JSON.stringify(roles));
+  }
+  const roles = { worker: { tools: false, systemPrompt: "Write." }, finalizer: { tools: false, systemPrompt: "Finish." } };
+  const run = await fixture.run("pi-task-driven", { settings: { replyFile: "src/value.txt", roles } }, [plan,
+    say('{"status":"done","notes":"","summary":"wrote it"}\n```python\nvalue=GOOD\n```')]);
+  assert.equal(run.summary.termination, "tasks_done_unverified", JSON.stringify(run.summary));
+  assert.equal(run.last("worker:1")!.system, "Write.");
+});
+
+test("configs/lcb-task-driven-raw.json starts in pi-task-driven", async () => {
+  const file = JSON.parse(readFileSync(new URL("../configs/lcb-task-driven-raw.json", import.meta.url), "utf8"));
+  const run = await fixture.run("pi-task-driven", { settings: { ...file, repo: { allowedPaths: ["*"] } } }, [plan,
+    say('{"status":"done","notes":"","summary":"wrote it"}\n```python\nprint(1)\n```')]);
+  assert.equal(run.summary.termination, "tasks_done_unverified", JSON.stringify(run.summary));
+  assert.equal(run.last("worker:1")!.system, file.roles.worker.systemPrompt);
+  assert.deepEqual(run.summary.changedFiles, ["solution.py"]);
 });
 
 test("a replyFile the repository policy does not let Chungus write is refused before any model call", async () => {
