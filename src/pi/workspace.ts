@@ -188,7 +188,7 @@ function checkedPath(path: string, metadata: boolean): string {
   return path;
 }
 
-export function containsPath(parent: string, child: string): boolean {
+function containsPath(parent: string, child: string): boolean {
   return parent === child || child.startsWith(parent + "/");
 }
 

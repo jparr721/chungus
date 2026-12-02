@@ -150,8 +150,8 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal(rankedResult.state, "completed");
   assert.deepEqual(rankedResult.summary, { candidate: 0.8 });
 
-  // End-to-end repository scheduling and tool/patch adapter. Each run starts from the committed checkout,
-  // whether the workspace edits a copy or the checkout itself.
+  // End-to-end repository scheduling and tool/patch adapter. Chungus edits the checkout itself, so each run
+  // resets it to the commit before the next one starts.
   const { startRepository } = await import("../src/pi/repository.ts");
   const source = join(output, "source");
   await mkdir(join(source, "src"), { recursive: true });
