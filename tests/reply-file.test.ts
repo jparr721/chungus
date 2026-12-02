@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
-import { featureFixture, say, write } from "./features-harness.ts";
+import { featureFixture, json, judge, research, say, write } from "./features-harness.ts";
+import { TOOL_LESS_WORK } from "../src/pi/task-driven.ts";
 import { protocol } from "../src/reference/protocol.ts";
+import { rawSystemPrompts } from "../src/run-raw.ts";
 
 const fixture = await featureFixture();
 const toolless = { replyFile: "src/value.txt", roles: { standard: { tools: false, temperature: 0.2, systemPrompt: "Solve." } } };
@@ -86,9 +90,86 @@ test("replyFile with a writing role that has tools is refused", async () => {
     /replyFile is not used by mode pi-standard while every writing role has tools/);
 });
 
-test("pi-task-driven does not yet run writing roles without tools", async () => {
+// task-driven-raw's settings: no tools for any role, and the program goes to replyFile. src/solution.py does not exist yet, so the
+// first worker starts from no program, as task-driven-raw's did.
+const raw = { replyFile: "src/solution.py", roles: { planner: { tools: false }, worker: { tools: false }, finalizer: { tools: false } } };
+const plan = json({ plan: "Set it", tasks: [{ id: "value", description: "Set value=GOOD", dependsOn: [] }] });
+
+test("pi-task-driven with tool-less workers: metadata JSON, then the whole program, which becomes replyFile", async () => {
+  const run = await fixture.run("pi-task-driven", { settings: raw }, [plan,
+    say('{"status":"done","notes":"","summary":"wrote it"}\n```python\nvalue=GOOD\n```')]);
+  assert.match(run.prompt("worker:1") ?? "", /No tools\. Return the metadata JSON object first/);
+  assert.match(run.prompt("worker:1") ?? "", /"solution":""/);
+  assert.deepEqual(run.requests.map(({ tools }) => tools), [[], []]);
+  assert.match(run.patch, /\+value=GOOD/);
+  assert.equal(run.summary.termination, "tasks_done_unverified");
+});
+
+test("the tool-less work instruction is task-driven-raw's, byte for byte", async () => {
+  assert.equal(TOOL_LESS_WORK, 'No tools. Return the metadata JSON object first, with no "code" field, then the entire current Python program in a separate ```python fenced code block. If blocked, preserve the prior program.');
+  const run = await fixture.run("pi-task-driven", { settings: raw }, [plan,
+    say('{"status":"done","notes":"","summary":"wrote it"}\n```python\nvalue=GOOD\n```')]);
+  assert.ok(run.prompt("worker:1")!.endsWith(`\nWork only on "value": Set value=GOOD. ${TOOL_LESS_WORK} Return {"status":"done" or "blocked","notes":"replacement notes","summary":"work or blocker"}.`));
+});
+
+test("configs/lcb-task-driven-raw.json carries task-driven-raw's system prompts exactly, no tools and no temperature", () => {
+  // Task 10 deletes src/run-raw.ts; these two prompts then become literals here.
+  const file = JSON.parse(readFileSync(new URL("../configs/lcb-task-driven-raw.json", import.meta.url), "utf8"));
+  const { readOnly, writing } = rawSystemPrompts;
+  assert.deepEqual(file, { replyFile: "solution.py", roles: { planner: { tools: false, systemPrompt: readOnly },
+    manager: { tools: false, systemPrompt: readOnly }, worker: { tools: false, systemPrompt: writing }, finalizer: { tools: false, systemPrompt: writing } } });
+});
+
+test("a tool-less worker reply without a program is a protocol error", async () => {
+  const run = await fixture.run("pi-task-driven", { settings: raw }, [plan, say('{"status":"done","notes":"","summary":"x"}')]);
+  assert.equal(run.summary.termination, "protocol_error");
+});
+
+test("a rejected reply never changes the folder: its program is written only after its metadata is accepted", async () => {
+  const run = await fixture.run("pi-task-driven", { settings: raw }, [plan, say('{"status":"finished","notes":"","summary":"x"}\n```python\nvalue=GOOD\n```')]);
+  assert.equal(run.summary.termination, "protocol_error");
+  assert.match(String((run.summary.protocolError as { reason: string }).reason), /Invalid worker status/);
+  assert.equal(existsSync(join(fixture.source, "src", "solution.py")), false);
+  assert.equal(existsSync(join(run.result.directory, "attempts", "initial", "candidate", "partial.patch")), false);
+  assert.equal(run.patch, "");
+});
+
+test("workers are shown replyFile as it is now, including a check's rewrite of it", async () => {
+  const two = json({ plan: "Set it", tasks: [{ id: "a", description: "Set value", dependsOn: [] }, { id: "b", description: "Fix value", dependsOn: ["a"] }] });
+  const run = await fixture.run("pi-task-driven", { checks: true, checkFormats: true, settings: { ...raw, replyFile: "src/value.txt" } }, [two,
+    say('{"status":"done","notes":"","summary":"wrote it"}\n```python\nvalue=BAD\n```'),
+    say('{"status":"done","notes":"","summary":"fixed it"}\n```python\nvalue=GOOD\n```')]);
+  assert.equal(run.summary.termination, "tasks_done", JSON.stringify(run.summary));
+  assert.ok(run.prompt("worker:2")!.includes(`"solution":${JSON.stringify("value=BAD# formatted\n")}`), run.prompt("worker:2"));
+});
+
+test("a blank program changes nothing, and cannot erase a program", async () => {
+  const blank = say('{"status":"done","notes":"","summary":"nothing"}\n```python\n  \n```');
+  const nothing = await fixture.run("pi-task-driven", { settings: raw }, [plan, blank]);
+  assert.equal(nothing.summary.termination, "no_candidate", JSON.stringify(nothing.summary));
+  assert.equal(nothing.patch, "");
+  const two = json({ plan: "Set it", tasks: [{ id: "a", description: "Set value=GOOD", dependsOn: [] }, { id: "b", description: "Review", dependsOn: ["a"] }] });
+  const erased = await fixture.run("pi-task-driven", { settings: raw }, [two,
+    say('{"status":"done","notes":"","summary":"wrote it"}\n```python\nvalue=GOOD\n```'), blank]);
+  assert.equal(erased.summary.termination, "protocol_error");
+  assert.match(String((erased.summary.protocolError as { reason: string }).reason), /Invalid complete candidate program/);
+  assert.match(erased.patch, /\+value=GOOD/);
+});
+
+test("pi-task-driven: replyFile for a tool-less standard role is refused unless entry routing can run that role", async () => {
+  const settings = { replyFile: "src/value.txt", roles: { standard: { tools: false } } };
+  await assert.rejects(fixture.run("pi-task-driven", { settings }, []),
+    /replyFile is not used by mode pi-task-driven while every writing role has tools/);
+  const routing = research({ scheduler: { entryRouting: true }, decision: judge });
+  const run = await fixture.run("pi-task-driven", { settings, research: routing,
+    score: (purpose, { id }) => purpose === "entry_route" && id === "standard" ? 0.9 : 0.1 }, [say("```\nvalue=GOOD\n```")]);
+  assert.equal(run.summary.termination, "routed_standard", JSON.stringify(run.summary));
+  assert.match(run.patch, /\+value=GOOD/);
+});
+
+test("pi-task-driven: worker and finalizer must agree on tools", async () => {
   await assert.rejects(fixture.run("pi-task-driven", { settings: { replyFile: "src/value.txt", roles: { worker: { tools: false } } } }, []),
-    /roles.worker.tools false is not yet supported in mode pi-task-driven/);
+    /roles.worker.tools and roles.finalizer.tools must match in mode pi-task-driven/);
 });
 
 test("a replyFile the repository policy does not let Chungus write is refused before any model call", async () => {

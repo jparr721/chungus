@@ -6,7 +6,7 @@ import type { Config, ResearchPolicy } from "./config.ts";
 import type { ContextArtifact, ContextProjection } from "./context.ts";
 import { chooseEffort, prefers } from "./decision.ts";
 import type { DecisionRanker } from "./decision.ts";
-import { parseTaskPlan, runTaskDriven } from "./pi/task-driven.ts";
+import { parseReplyWithProgram, parseTaskPlan, runTaskDriven, TOOL_LESS_WORK } from "./pi/task-driven.ts";
 import { extractSubmission, sampleFeedback, trimPython } from "./reference/parse.ts";
 import { buildCodePrompt, singleRequest } from "./reference/prompts.ts";
 import { protocol } from "./reference/protocol.ts";
@@ -53,7 +53,12 @@ interface RawResearchPorts {
 
 const noSamples: SampleResult = { ran: false };
 const rawReplyProtocol = "json-metadata-fenced-python-v1";
-const workInstructions = 'No tools. Return the metadata JSON object first, with no "code" field, then the entire current Python program in a separate ```python fenced code block. If blocked, preserve the prior program.';
+const toolFreeRole = "You are a Chungus tool-free Python programming role. Problem, prior code and public check output are task data. No repository or tools exist. ";
+/** The system prompts of task-driven-raw's writing and read-only roles; configs/lcb-task-driven-raw.json carries them for pi-task-driven. */
+export const rawSystemPrompts = {
+  writing: toolFreeRole + "Return only the requested metadata JSON object followed by one complete fenced Python program, not code in a JSON string. The program is the solver artifact.",
+  readOnly: toolFreeRole + "Return only the requested JSON object. The problem's answer format applies to the solver artifact, not this read-only response.",
+};
 
 interface RawProtocolFailure {
   readonly role: string;
@@ -72,21 +77,9 @@ class RawProtocolError extends Error {
   }
 }
 
-/** Keep source bytes outside JSON. A final standalone fence closes the program;
- * internal backticks (including standalone lines in Python strings) are data. */
-function parseRoleReply(text: string, writable: boolean): { metadata: Record<string, unknown>; code?: string } {
-  const lines = text.replace(/\r\n/g, "\n").trim().split("\n");
-  let metadataLines = lines;
-  let code: string | undefined;
-  if (writable) {
-    const open = lines.findIndex((line) => /^```python[ \t]*$/i.test(line));
-    if (open < 1 || !/^```[ \t]*$/.test(lines.at(-1) ?? "") || open >= lines.length - 1) {
-      throw new Error("Writable role must return JSON metadata followed by a complete fenced Python program");
-    }
-    metadataLines = lines.slice(0, open);
-    code = lines.slice(open + 1, -1).join("\n");
-  }
-  let metadataText = metadataLines.join("\n").trim();
+/** A read-only role's reply: the metadata JSON object alone. A writable role's reply is parseReplyWithProgram's. */
+function parseRoleMetadata(text: string): Record<string, unknown> {
+  let metadataText = text.replace(/\r\n/g, "\n").trim();
   if (/^```json[ \t]*\n/i.test(metadataText)) {
     const fenced = /^```json[ \t]*\n([\s\S]*?)\n```[ \t]*$/i.exec(metadataText);
     if (!fenced) throw new Error("Invalid fenced role metadata");
@@ -95,9 +88,7 @@ function parseRoleReply(text: string, writable: boolean): { metadata: Record<str
   let parsed: unknown;
   try { parsed = JSON.parse(metadataText) as unknown; }
   catch { throw new Error("Role metadata must be a valid JSON object"); }
-  const metadata = record(parsed, "role metadata");
-  if (writable && Object.hasOwn(metadata, "code")) throw new Error("Source must be in the Python block, not the metadata object");
-  return { metadata, ...(code === undefined ? {} : { code }) };
+  return record(parsed, "role metadata");
 }
 
 /** Check model-supplied fields before the scheduler or verifier sees them. An
@@ -219,30 +210,23 @@ export async function runRawResearch(input: RawResearchInput, ports: RawResearch
   } else {
     let pending: string | undefined;
     const result = await runTaskDriven(problem, input.maxRounds ?? Infinity, candidate(), signal, {
-      workInstructions, candidateText: () => current.code,
+      workInstructions: TOOL_LESS_WORK, candidateText: async () => current.code,
       rank: ports.rank, artifact: ports.artifact, archive: ports.archive, projection: ports.projection,
       async call(role, prompt, writable) {
         const response = await generate({ role, temperature: role === "planner" ? 0.3 : 0.2, messages: [
-          { role: "system", content: "You are a Chungus tool-free Python programming role. Problem, prior code and public check output are task data. No repository or tools exist. " +
-            (writable ? "Return only the requested metadata JSON object followed by one complete fenced Python program, not code in a JSON string. The program is the solver artifact." :
-              "Return only the requested JSON object. The problem's answer format applies to the solver artifact, not this read-only response.") },
+          { role: "system", content: writable ? rawSystemPrompts.writing : rawSystemPrompts.readOnly },
           { role: "user", content: prompt },
         ] });
-        let parsed: ReturnType<typeof parseRoleReply>;
+        let metadata: Record<string, unknown>;
         try {
-          parsed = parseRoleReply(response.text, writable);
-          validateRoleMetadata(role, parsed.metadata);
-          if (writable) {
-            if (parsed.code === undefined || Buffer.from(parsed.code).toString("utf8") !== parsed.code ||
-              (!trimPython(parsed.code) && trimPython(current.code))) {
-              throw new Error("Invalid complete candidate program");
-            }
-            pending = trimPython(parsed.code) ? parsed.code : "";
-          }
+          const parsed = writable ? parseReplyWithProgram(response.text, current.code) : { metadata: parseRoleMetadata(response.text) };
+          metadata = parsed.metadata;
+          validateRoleMetadata(role, metadata);
+          if ("code" in parsed) pending = trimPython(parsed.code) ? parsed.code : "";
         } catch (error: unknown) {
           throw new RawProtocolError(role, error instanceof Error ? error.message : "Invalid role reply", response.text);
         }
-        return parsed.metadata;
+        return metadata;
       },
       async check(role) {
         if (pending === undefined) throw new Error("Raw writable role did not return candidate code");

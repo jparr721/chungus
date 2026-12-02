@@ -5,6 +5,7 @@ import { contextArtifact, selectContext } from "../context.ts";
 import type { ContextArtifact, ContextProjection } from "../context.ts";
 import { prefers } from "../decision.ts";
 import type { DecisionRanker } from "../decision.ts";
+import { trimPython } from "../reference/parse.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
 
 type Check = Pick<RepoCheckResult, "id" | "status" | "exitCode"> & { readonly output?: string };
@@ -38,9 +39,40 @@ interface TaskDrivenPorts {
   artifact?(artifact: ContextArtifact): Promise<void>;
   archive?(): readonly ContextArtifact[];
   projection?(role: string, projection: ContextProjection): void;
-  // Raw-code experiments use the same scheduler with a tool-free candidate artifact.
+  /** How a writing role delivers its work; unset, it edits with its tools. */
   workInstructions?: string;
-  candidateText?(): string;
+  /** The current program, shown to every role, when writing roles return it rather than edit with tools. */
+  candidateText?(): Promise<string>;
+}
+
+/** The work instruction for a writing role without tools: it returns the whole program (task-driven-raw's protocol). */
+export const TOOL_LESS_WORK = 'No tools. Return the metadata JSON object first, with no "code" field, then the entire current Python program in a separate ```python fenced code block. If blocked, preserve the prior program.';
+
+/** A tool-less writing role's reply: metadata JSON, then one complete fenced program. Source bytes stay outside JSON: a final
+ * standalone fence closes the program, and internal backticks (including standalone lines in Python strings) are data. A
+ * blank program cannot replace the current one. */
+export function parseReplyWithProgram(text: string, current: string): { metadata: Record<string, unknown>; code: string } {
+  const lines = text.replace(/\r\n/g, "\n").trim().split("\n");
+  const open = lines.findIndex((line) => /^```python[ \t]*$/i.test(line));
+  if (open < 1 || !/^```[ \t]*$/.test(lines.at(-1) ?? "") || open >= lines.length - 1) {
+    throw new ModelProtocolError("Writable role must return JSON metadata followed by a complete fenced Python program");
+  }
+  const code = lines.slice(open + 1, -1).join("\n");
+  let metadataText = lines.slice(0, open).join("\n").trim();
+  if (/^```json[ \t]*\n/i.test(metadataText)) {
+    const fenced = /^```json[ \t]*\n([\s\S]*?)\n```[ \t]*$/i.exec(metadataText);
+    if (!fenced) throw new ModelProtocolError("Invalid fenced role metadata");
+    metadataText = fenced[1]!;
+  }
+  let parsed: unknown;
+  try { parsed = JSON.parse(metadataText) as unknown; }
+  catch { throw new ModelProtocolError("Role metadata must be a valid JSON object"); }
+  const metadata = modelReplyRecord(parsed, "role metadata");
+  if (Object.hasOwn(metadata, "code")) throw new ModelProtocolError("Source must be in the Python block, not the metadata object");
+  if (Buffer.from(code).toString("utf8") !== code || (!trimPython(code) && trimPython(current))) {
+    throw new ModelProtocolError("Invalid complete candidate program");
+  }
+  return { metadata, code };
 }
 
 /** Model-written handoff text is passed on in full; context selection, not truncation, decides what a role sees. */
@@ -130,7 +162,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
   };
   async function prompt(role: string, suffix: string, query: string) {
     suffix += guidance(role);
-    const solution = ports.candidateText?.();
+    const solution = await ports.candidateText?.();
     const shared = { task, plan: state.plan, candidate: candidate.digest, checks: candidate.checks,
       ...(solution === undefined ? {} : { solution }) };
     if (!research?.context) return `${JSON.stringify({ task, plan: state.plan, notes: state.notes, tasks: state.tasks,
