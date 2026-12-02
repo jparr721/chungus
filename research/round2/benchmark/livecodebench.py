@@ -56,7 +56,7 @@ def cached_shard(cache, repository, revision, shard, pin, fetch):
                 count += len(chunk)
                 digest.update(chunk)
         if count != pin["bytes"]:
-            raise ValueError("Cached dataset shard does not have its pinned byte count; stop before reading dataset")
+            raise ValueError("Cached official shard does not have its pinned byte count; stop before reading dataset")
         if digest.hexdigest() != pin["sha256"]:
             raise ValueError("Cached official shard SHA256 mismatch; stop before reading dataset")
         print("Using validated pinned LiveCodeBench dataset cache.", flush=True)
