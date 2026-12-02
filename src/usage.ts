@@ -1,3 +1,5 @@
+import { baseRole } from "./config.ts";
+
 /** Shared receipt accounting for the run budget, live view and final report.
  * A missing measurement is unknown, never zero. Reasoning is part of the
  * provider's output/total accounting, not an extra token charge. */
@@ -114,7 +116,7 @@ export function accountInferenceEvents(events: readonly unknown[]) {
   const byRole = new Map<string, { started: number; settled: number; failed: number }>();
   for (const [id, startRole] of starts) {
     const receipt = receipts.get(id);
-    const roleName = startRole?.split(":", 1)[0] || "unknown";
+    const roleName = baseRole(startRole ?? "") || "unknown";
     const counts = byRole.get(roleName) ?? { started: 0, settled: 0, failed: 0 };
     counts.started++;
     if (receipt) counts.settled++;

@@ -46,7 +46,8 @@ export interface ModelPolicy {
 }
 
 export interface RoleSettings {
-  /** false: the role runs without file tools. A role that writes then writes the code in its reply to replyFile. */
+  /** false: the role runs without file tools. A role that writes then writes the code in its reply to replyFile.
+   * Set per role, never per instance. */
   readonly tools?: boolean;
   /** Sampling temperature sent to the provider. null sends none, overriding a mode default such as the paper's. */
   readonly temperature?: number | null;
@@ -57,9 +58,22 @@ export interface RoleSettings {
 /** A role key: a role (`worker`) or one role instance (`worker:2`). Shared by models.roles and roles. */
 const ROLE_KEY = /^[a-z][a-z0-9_-]*(?::[a-z0-9_-]+)?$/;
 
-/** Per-role settings, looked up like models.roles: the exact role, then its prefix. */
+/** The role an instance belongs to: `worker` for `worker:2`, and a role itself for a role. */
+export function baseRole(role: string): string {
+  return role.split(":", 1)[0]!;
+}
+
+/** A role's entry in a table keyed by role keys: the exact key, else the base role's. Only the table's own keys
+ * count, so a role named like a built-in property (`constructor`) finds nothing. */
+export function forRole<T>(table: Readonly<Record<string, T>> | undefined, role: string): T | undefined {
+  for (const key of [role, baseRole(role)]) if (table && Object.hasOwn(table, key)) return table[key];
+  return undefined;
+}
+
+/** Per-role settings, combined field by field: an instance's own fields over its role's. */
 export function settingsForRole(roles: Config["roles"], role: string): RoleSettings | undefined {
-  return roles?.[role] ?? roles?.[role.split(":", 1)[0]!];
+  const base = forRole(roles, baseRole(role)), own = forRole(roles, role);
+  return base || own ? { ...base, ...own } : undefined;
 }
 
 export interface DecisionPolicy {
@@ -100,9 +114,6 @@ export interface ResearchPolicy {
   readonly roleGuidance?: Readonly<Partial<Record<"planner" | "worker" | "manager" | "finalizer", string>>>;
 }
 
-/** GVS5H's manager-to-worker round cap (SPEC 4.3), also the bounded repair budget of the single-role controls. */
-export const DESIGN_ROUNDS = 10;
-
 export const defaultScheduler: SchedulerPolicy = {
   order: "ordered", manager: "blocked", managerRetries: 1, finalizer: true, earlyStop: false, entryRouting: false,
   effort: "fixed", effortLevels: ["low", "medium", "high"],
@@ -111,8 +122,8 @@ export const defaultScheduler: SchedulerPolicy = {
 export interface Config {
   readonly sandbox: { readonly image: string; readonly runtime?: string } | undefined;
   readonly repo: RepoPolicy | undefined;
-  /** Optional round cap. Unset: task-driven modes run until every task is settled; GVS5H and the
-   * budgeted single-role controls use their design default (DESIGN_ROUNDS). */
+  /** Optional round cap. Unset: the task-driven modes run until every task is settled; the GVS5H and
+   * budgeted single-role modes use the paper's protocol.maxRounds. */
   readonly maxRounds?: number;
   /** Optional model-call budget. Unset means the run continues until the agents finish. */
   readonly maxCalls?: number;
@@ -210,6 +221,10 @@ function parseRoles(input: unknown): Readonly<Record<string, RoleSettings>> {
   return Object.fromEntries(Object.entries(record(input, "roles")).map(([role, value]) => {
     if (!ROLE_KEY.test(role)) throw new Error(`Invalid role ${role}`);
     const row = keys(value, `roles.${role}`, ["tools", "temperature", "systemPrompt"]);
+    // Tools decide where a role's code is written, so every instance of a role has the same tools.
+    if (row.tools !== undefined && baseRole(role) !== role) {
+      throw new Error(`roles.${role}.tools cannot be set for one instance; set roles.${baseRole(role)}.tools`);
+    }
     return [role, {
       ...(row.tools === undefined ? {} : { tools: boolean(row.tools, `roles.${role}.tools`) }),
       ...(row.temperature === undefined ? {} : { temperature: row.temperature === null ? null : number(row.temperature, `roles.${role}.temperature`, 0, 2) }),

@@ -31,6 +31,10 @@ export interface Request {
   readonly prompt: string;
   readonly messages: readonly Message[];
   readonly tools: readonly string[];
+  /** The instruction text of the request's system messages. */
+  readonly system: string;
+  /** The temperature Pi passed to the provider, if any. */
+  readonly temperature: number | undefined;
 }
 export interface RunOptions {
   readonly research?: unknown;
@@ -38,6 +42,8 @@ export interface RunOptions {
   readonly checks?: boolean;
   readonly maxRounds?: number;
   readonly score?: Scorer;
+  /** More settings (for example roles and replyFile), spread over the fixture's own. */
+  readonly settings?: Record<string, unknown>;
 }
 export type Event = Record<string, unknown> & { type: string };
 
@@ -73,7 +79,7 @@ function offeredTools(messages: readonly Message[]): string[] {
 }
 
 function text(message: Message | undefined): string {
-  if (!message || message.role !== "user") return "";
+  if (!message || (message.role !== "user" && message.role !== "system")) return "";
   return typeof message.content === "string" ? message.content
     : message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("");
 }
@@ -145,8 +151,9 @@ else if (action !== "rm") process.exit(2);
     // Chungus edits the folder itself, so every case starts from the committed fixture, not the last case's edits.
     git("checkout", "--", "."); git("clean", "-fdq");
     const recorded: Omit<Request, "role" | "prompt">[] = [];
-    faux.setResponses(steps.map((step): FauxResponseFactory => (context) => {
-      recorded.push({ messages: structuredClone(context.messages), tools: offeredTools(context.messages) });
+    faux.setResponses(steps.map((step): FauxResponseFactory => (context, options) => {
+      recorded.push({ messages: structuredClone(context.messages), tools: offeredTools(context.messages),
+        system: context.messages.filter(({ role }) => role === "system").map(text).filter(Boolean).join("\n"), temperature: options?.temperature });
       return typeof step === "function" ? step(context) : step;
     }));
     scorer = options.score ?? (() => 0);
@@ -155,7 +162,7 @@ else if (action !== "rm") process.exit(2);
       repo: { allowedPaths: ["src"], ...(options.checks ? { checks: [{ id: "unit", argv: ["fixture-check"] }] } : {}) },
       ...(options.checks ? { sandbox: { image: IMAGE, runtime: ociRuntime } } : {}),
       ...(options.maxRounds === undefined ? {} : { maxRounds: options.maxRounds }),
-      ...(options.research === undefined ? {} : { research: options.research }) });
+      ...(options.research === undefined ? {} : { research: options.research }), ...options.settings });
     const handle = await startRepository(mode, config, { repo: source, task: TASK, pi: host });
     const result = await handle.result;
     const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).trim().split("\n")

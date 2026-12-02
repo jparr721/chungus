@@ -181,10 +181,19 @@ export function accessPolicy(policy: Pick<RepoPolicy, "allowedPaths" | "protecte
   const allowed = policy.allowedPaths.map(repositoryPath);
   const protectedPaths = policy.protectedPaths.map((path) => portable(repositoryPath(path)));
   const isProtected = (name: string) => protectedPaths.some((entry) => containsPath(entry, portable(name)));
+  const isAllowed = (name: string) => allowed.some((entry) => entry === WHOLE_REPOSITORY || containsPath(entry, name));
+  const touchesProtected = (name: string) => isProtected(name) || protectedPaths.some((entry) => containsPath(portable(name), entry));
   return {
-    isAllowed: (name: string) => allowed.some((entry) => entry === WHOLE_REPOSITORY || containsPath(entry, name)),
+    isAllowed,
     isProtected,
-    touchesProtected: (name: string) => isProtected(name) || protectedPaths.some((entry) => containsPath(portable(name), entry)),
+    touchesProtected,
+    /** The path, when Chungus may write it; otherwise an error that says why not. */
+    writable(path: string): string {
+      const name = repositoryPath(path);
+      if (touchesProtected(name)) throw new Error("The repository path is protected");
+      if (!isAllowed(name)) throw new Error("The repository path is outside the write policy");
+      return name;
+    },
   };
 }
 
@@ -623,13 +632,6 @@ export async function openRepository(
     return found.filter((path) => !ignored.has(path));
   }
 
-  function writePath(path: string): string {
-    const name = repositoryPath(path);
-    if (access.touchesProtected(name)) throw new Error("The repository path is protected");
-    if (!access.isAllowed(name)) throw new Error("The repository path is outside the write policy");
-    return name;
-  }
-
   function readPath(path: string): string {
     const name = checkedPath(path, true);
     if (access.isProtected(name)) throw new Error("The repository path is protected");
@@ -710,13 +712,13 @@ export async function openRepository(
         .filter((file) => !access.isProtected(file) && (name === undefined || containsPath(name, file))).sort());
     },
     async write(path, contents) {
-      const name = writePath(path);
+      const name = access.writable(path);
       if (LONE_SURROGATE.test(contents)) throw new Error("Repository text must be valid Unicode");
       const bytes = Buffer.from(contents);
       await serial(async () => store(await place(name, true), bytes));
     },
     async remove(path) {
-      const name = writePath(path);
+      const name = access.writable(path);
       await serial(() => removeFile(name));
     },
     async checkpoint() {
@@ -730,7 +732,7 @@ export async function openRepository(
         const target = saved;
         const changes = await difference((await snapshot()).tree, target);
         for (const change of changes) {
-          writePath(change.path);
+          access.writable(change.path);
           if ([change.from, change.to].some((mode) => mode !== ABSENT && !regularMode(mode))) throw new Error(IMMUTABLE);
         }
         // Remove obsolete files first so file/directory replacements restore correctly.
