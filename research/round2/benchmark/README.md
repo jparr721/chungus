@@ -272,7 +272,7 @@ combined into the same version history.
 
 The [December 1 snapshot](snapshots/2026-12-01/README.md), corrected on December 2, has the six-configuration comparison. It counts Harbor's grade for every run of the published run, including the ten that ended in an error (each graded 0), and counts no retries. Standalone Pi solved 10 of 24 bugs; the best Chungus setups solved 9.
 
-**These results are superseded.** The benchmark path ran a different Chungus from the one a user runs: benchmark-only settings; no checks, compaction or context selection in any setup, and no decision model in Standard and Task-driven; one attempt per setup; the 3,000-second agent time limit lifted; and the same 24 bugs also used to debug and tune Chungus. See the [audit](../../../docs/audit/2026-12-02-what-went-wrong.md). The snapshot's cost plot, PNG grid and dashboard are from the December 1 version, which counted retries, and are superseded too.
+**These results are superseded.** The benchmark path ran a different Chungus from the one a user runs, and the run had other limits: benchmark-only settings; no checks or compaction in any setup and the context-selection setting `full` (nothing excluded), and no decision model in Standard and Task-driven; one attempt per setup; the 3,000-second agent time limit lifted; and the same 24 bugs also used to debug and tune Chungus. See the [audit](../../../docs/audit/2026-12-02-what-went-wrong.md). The snapshot's cost plot, PNG grid and dashboard are from the December 1 version, which counted retries, and are superseded too.
 
 Three statements elsewhere on this page do not describe the published run:
 

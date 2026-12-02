@@ -4,10 +4,10 @@ Updated December 2, 2026. This page starts with our test on real bugs, followed 
 
 ## Repository benchmark (superseded)
 
-> **These results are superseded.** They came from a benchmark path that ran a different Chungus from the one a user runs:
+> **These results are superseded.** They came from a benchmark path that ran a different Chungus from the one a user runs, and the run had other limits:
 >
 > - The benchmark entry point used benchmark-only settings and skipped the normal `/chungus` path.
-> - No setup ran checks, compaction or context selection. Standard and Task-driven also ran without the decision model.
+> - No setup ran checks or compaction, and Chungus's context-selection setting was `full` (nothing excluded) in every setup. Standard and Task-driven also ran without the decision model.
 > - Each setup made one attempt per bug.
 > - SWE-rebench's 3,000-second agent time limit was lifted.
 > - The same 24 bugs were also used to debug and tune Chungus.
@@ -84,7 +84,7 @@ Sections 1–3 summarise the November 28 key-free pilots: Luna and Terra on smal
 
 Not tested → Initial result → Repeated → Confirmed.
 
-**Pilot** and **Partial** mark the November 28 key-free work, as defined in the [key-free pilot results](KEYFREE_RESEARCH.md). A Pilot is a small measurement with Luna and Terra on hand-authored tasks or fixtures. A Partial is a narrower test or a feasibility check. Neither is a result on DeepSeek or on real repositories. **Superseded** marks results from the repository benchmark described above.
+**Pilot** and **Partial** mark the November 28 key-free work, following the [key-free pilot results](KEYFREE_RESEARCH.md), which define them as measured direct or proxy evidence, including null or negative findings. Here a Pilot is a small measurement with Luna and Terra on hand-authored tasks or fixtures. A Partial is a narrower test or a feasibility check. Neither is a result on DeepSeek or on real repositories. **Superseded** marks results from the repository benchmark described above.
 
 An initial result is useful evidence, not a definitive answer. Repeat the
 experiments across more tasks and independent runs, then measure actual
@@ -95,7 +95,7 @@ The early context pilots measured characters. The SWE-rebench dollar figures use
 
 ## Open questions
 
-- **Which model is under test?** The research questions in [RESEARCH.md](../RESEARCH.md) name DeepSeek. Every measurement on this page used Luna, and the pilots also used Terra. Whether to change the model under test or the questions has not been decided.
+- **Which model is under test?** The research questions in [RESEARCH.md](../RESEARCH.md) name DeepSeek. Every measurement on this page used Luna, Terra or both. Whether to change the model under test or the questions has not been decided.
 - **How does Chungus as a user runs it compare with standalone Pi?** No benchmark has run Chungus through the normal `/chungus` path with its checks, compaction, context selection and decision model.
 - **Which bugs to evaluate on.** The 24 SWE-rebench bugs were also used to debug and tune Chungus. The cohort file describes them as control validation only, not a confirmatory evaluation cohort.
 - **Whether to run the proposed cheaper map**, and on which bugs. Its four starting bugs were chosen from known outcomes on the same 24 bugs.

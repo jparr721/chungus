@@ -53,6 +53,9 @@ def main() -> int:
         if data.get("reward_valid") is not True:
             invalid.add(key)
 
+    found = {setup for _, setup in grades}
+    if found != set(SETUPS):
+        raise SystemExit(f"setups found {sorted(found)} differ from the expected {SETUPS}")
     tasks = sorted({task for task, _ in grades})
     missing = [(t, s) for t in tasks for s in SETUPS if (t, s) not in grades]
     print(f"tasks: {len(tasks)}  graded trials: {len(grades)}  missing: {missing or 'none'}")

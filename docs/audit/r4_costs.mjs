@@ -1,6 +1,7 @@
 // Recorded spend and agent time for the published six-setup run (R4), original attempts only.
 // Uses the unmodified receipt accounting in research/round2/benchmark/benchmark-history.mjs.
-// Retries are never counted. Grades come from docs/audit/r4_grades.py, not from this file.
+// Retries are never counted in the totals; their spend is printed separately on the last line.
+// Grades come from docs/audit/r4_grades.py, not from this file.
 //
 // Usage: node docs/audit/r4_costs.mjs [benchmarks folder]
 import { homedir } from "node:os";

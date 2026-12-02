@@ -4,10 +4,10 @@ Chungus is an extension for Pi, a program that lets an AI read and edit code. We
 
 ## Benchmark results (superseded)
 
-> **These results are superseded.** They came from a benchmark path that ran a different Chungus from the one a user runs:
+> **These results are superseded.** They came from a benchmark path that ran a different Chungus from the one a user runs, and the run had other limits:
 >
 > - The benchmark entry point used benchmark-only settings and skipped the normal `/chungus` path.
-> - No setup ran checks, compaction or context selection. Standard and Task-driven also ran without the decision model.
+> - No setup ran checks or compaction, and Chungus's context-selection setting was `full` (nothing excluded) in every setup. Standard and Task-driven also ran without the decision model.
 > - Each setup made one attempt per bug.
 > - SWE-rebench's 3,000-second agent time limit was lifted.
 > - The same 24 bugs were also used to debug and tune Chungus.
