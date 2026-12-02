@@ -44,8 +44,8 @@ Each finished trial has one of four outcomes (`outcomes.py`):
 
 - solved: Harbor's verifier gave reward 1.
 - provider failure: the model provider kept failing until the agent's retries ran out. Chungus records this as its run state `provider_error`; standalone Pi writes it to its JSON event stream (`pi.txt`). Resume runs these again.
-- model failure: the agent ended normally and Harbor graded the result 0. For Chungus this is the run state `completed` or `budget_exhausted`; for standalone Pi, Harbor recorded no error and Pi's last reply ended normally.
-- harness failure: everything else, so that every trial counts. Harbor recorded an error or gave no grade; Chungus ended `infra_error`, `unsupported` or `cancelled`, or left no state; or standalone Pi's last reply ended in an error (a 401, a 400, a context overflow, retries that stopped early) or was aborted, or Pi recorded no reply.
+- model failure: the agent ended normally and Harbor graded the result 0. For Chungus this is the run state `completed` or `budget_exhausted`, whatever exit Harbor recorded; for standalone Pi, Harbor recorded no error and Pi's last reply ended normally.
+- harness failure: everything else, so that every trial counts. Harbor gave no grade; Chungus ended `infra_error`, `unsupported` or `cancelled`, or left no state; or, for standalone Pi, Harbor recorded an error, or Pi's last reply ended in an error (a 401, a 400, a context overflow, retries that stopped early) or was aborted, or Pi recorded no reply.
 
 Every trial counts in the solve rate: solved trials out of every finished trial. Open the reported `report.html`, or `summary.json` and `trials.json` beside it, for each setup's solve rate, outcomes, cost and tokens, and every comparison against standalone Pi on the same task and attempt. The runner rewrites them after every settled trial. Each Chungus trial keeps its saved role replies in the trial's agent logs (`chungus-replies/`). `node research/round2/benchmark/benchmark-history.mjs RUNS_FOLDER` builds a page of every run in a runs folder.
 
