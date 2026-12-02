@@ -22,7 +22,6 @@
     "research/round2/benchmark/benchmark_usage.py",
     "research/round2/benchmark/harbor-benchmark.json",
     "research/round2/benchmark/settings",
-    "research/round2/benchmark/harbor-conditions.mjs",
     "research/round2/benchmark/study.mjs",
     "research/round2/benchmark/swe-rebench-control-cohort.json",
     "research/round2/benchmark/swe-rebench-workspace-audit.json",
