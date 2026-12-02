@@ -111,7 +111,7 @@ def graded(reward_value, error=None, agent_sec=50):
 
 
 class NoRetryTest(unittest.TestCase):
-    def test_there_is_no_retry_phase_and_no_built_in_model_host_or_map(self):
+    def test_there_is_no_retry_phase_and_no_built_in_model_host(self):
         self.assertNotIn("prepare-retry", harbor_benchmark.PHASES)
         for name in ("prepare_retry", "retry_candidates", "confirmed_fault", "network_allocation_failed",
                      "generate_conditions", "INFERENCE_HOST", "DECISION_HOST", "DECISION_MODEL", "DECISION_KEY_ENV", "MODEL"):

@@ -1,6 +1,6 @@
 # Chungus
 
-Chungus is an extension for Pi, a program that lets an AI read and edit code. We test whether giving the AI a guide to the files or breaking a bug fix into smaller steps helps it fix more bugs.
+Chungus is an extension for Pi, a program that lets an AI read and edit code. We test whether breaking a bug fix into smaller steps helps it fix more bugs.
 
 ## Benchmark results (superseded)
 
@@ -11,6 +11,7 @@ Chungus is an extension for Pi, a program that lets an AI read and edit code. We
 > - Each setup made one attempt per bug.
 > - SWE-rebench's 3,000-second agent time limit was lifted.
 > - The same 24 bugs were also used to debug and tune Chungus.
+> - The map (the file guide in three setups) has since been removed from Chungus.
 >
 > Details are in the [audit](docs/audit/2026-12-02-what-went-wrong.md).
 

@@ -20,7 +20,6 @@ What the files leave out, on purpose:
   image are specific to a repository, so they are not written here.
 - **Budgets** (`maxCalls`, `maxRounds`, `timeoutMs`, `maxCostUsd`, `maxTokens`, `decision.maxCalls`): leaving one
   out is the only way to say "no limit", which is what every benchmark condition used.
-- **`research.systemControl`**: the map variants are out of scope here.
 
 With the current `src/config.ts`, a repository run still needs a `repo` section (`src/pi/repository.ts:74`). The
 planned no-settings defaults ("edit any file, no checks") remove that requirement.
@@ -28,7 +27,7 @@ planned no-settings defaults ("edit any file, no checks") remove that requiremen
 ## What "no settings file" means
 
 The comparison column below is against Chungus with no settings file, after the planned default change: edit any
-file, no checks, and context management, decision model and map all off. With no `research` section, pi-task-driven
+file, no checks, and context management and the decision model off. With no `research` section, pi-task-driven
 uses the `src/config.ts` scheduler defaults (`ordered`, manager on `blocked` with 1 retry, finalizer on, early stop,
 entry routing and adaptive effort off), and rollback is on.
 
@@ -87,7 +86,6 @@ repository modes.
 - `capability-cost-N`: same settings as `full.json` with a lower `maxCostUsd`. That is a budget, not a variant.
 - The capability study's `pi-standard`, `pi-single-budgeted`, `pi-gvs5h` and `pi-task-driven` conditions, and
   `manager-reference`: they are `full.json` run with `--mode` set to that mode.
-- Every map condition (`*-map`, `*-map-handoff`).
 
 ## What takes effect
 
@@ -97,9 +95,8 @@ local decision model and a stand-in OCI runtime (`tests/features-context.test.ts
 code accepts but never applies.
 
 - **pi-task-driven** applies every setting above.
-- **pi-standard** and **pi-gvs5h** ignore the whole `research` section except `systemControl` (the map) and the
-  decision model the map uses: they build no other decision model (`src/pi/repository.ts:95`), read no context,
-  scheduler or rollback setting
+- **pi-standard** and **pi-gvs5h** ignore the whole `research` section: they build no decision model
+  (`src/pi/repository.ts:95`), read no context, scheduler or rollback setting
   (`src/pi/repository.ts:155-156`), and limit context management and effort to roles other than `standard`
   (`src/pi/repository.ts:323,354`). Chungus accepts these files in those modes without a warning.
 - In pi-task-driven, a task that entry routing sends to its `standard` role also loses compaction, retrieval and

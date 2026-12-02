@@ -66,22 +66,6 @@ skips settled trials and completes any unfinished controls before starting paid
 trials. `/chungus benchmark swe-rebench controls [--settings FILE]` runs only the
 official no-model controls on the settings' `release`.
 
-System Control maps are built from a specific repository commit. From Pi,
-`/chungus map build --repo DIR --commit SHA --model none` uses the no-model floor.
-Use `--model provider/id` for a model-built map. The development commands are
-`/chungus map build-devset --model provider/id` and
-`/chungus map evaluate --builder provider/id --variant plain`. Both accept
-`--snapshot owner/repo@SHA` to select a development snapshot. Map building also
-accepts `--categories source,test,docs,generated`. Add `--maintain provider/id`
-to evaluation to compare a maintained map with a fresh map of the same patched
-tree. Pi shows the estimate and asks before paid inference.
-
-For a `pi-task-driven` repository run with System Control localization, set
-`research.systemControl.handoffTokens` to jointly rank file entries and prior
-findings under one optional prompt budget. The required assignment and check
-status stay in the prompt. Workers can retrieve omitted findings by keyword
-or artifact ID. See the [handoff decision and alternative](plans/2026-11-29-fresh-role-handoff.md).
-
 `/chungus benchmark swe-rebench [--settings FILE]` on its own reviews the July 2026 inventory and its official control receipts. It reads `release`, `review` (the review folder) and `cutoffs` (training cutoffs by `provider/id`) from the same benchmark settings; a model with no cutoff is reported, not refused. The published run used the `full` command and Harbor's official verifier. All 24 included tasks scored zero on the untouched checkout and one with the reference fix.
 
 The review binds the selected model and thinking level to the model's cutoff in the settings, when there is one, requires an explicit disposition for all 111 published problems, checks dates of the original issue and solution PR, and checks pinned task, verifier, image and control receipt identities. Only reviewed ordinary non-security engineering tasks are eligible. The cost-tier plan reports the number of paired attempts and nominal settled cost against the declared approval; identical ceilings are not evidence of identical realized compute.
