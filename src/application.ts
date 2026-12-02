@@ -33,7 +33,6 @@ export async function launch(args: readonly string[], environment: {
   readonly task?: string;
   readonly defaultConfig?: string;
   readonly pi?: PiSession;
-  readonly expectedBaseCommit?: string;
 }) {
   const { values } = parseArgs({ args: [...args], options: {
     mode: { type: "string" }, config: { type: "string" }, output: { type: "string" }, repo: { type: "string" },
@@ -54,7 +53,7 @@ export async function launch(args: readonly string[], environment: {
   if (!task) throw new Error("Provide --task-file or an inline task");
   if (!pi) throw new Error("Select a model in Pi before starting Chungus");
   const { startRepository } = await import("./pi/repository.ts");
-  return startRepository(mode, config, { repo: fromCwd(values.repo) ?? environment.cwd, task, pi, expectedBaseCommit: environment.expectedBaseCommit });
+  return startRepository(mode, config, { repo: fromCwd(values.repo) ?? environment.cwd, task, pi });
 }
 
 export async function locateRun(cwd: string, id: string, override?: string): Promise<string> {

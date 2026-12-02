@@ -30,8 +30,6 @@ interface RepositoryOptions {
   readonly repo: string;
   readonly task: string;
   readonly pi: PiSession;
-  /** Optional: refuse a checkout whose HEAD is not this commit. */
-  readonly expectedBaseCommit?: string;
 }
 
 async function repositoryOutput(config: Config, repo: string): Promise<string> {
@@ -132,7 +130,6 @@ export async function startRepository(mode: Mode, config: Config, options: Repos
   if (!options.task.trim()) throw new Error("Provide a repository task");
   checkReplySettings(mode, config, policy);
   const source = await resolveRepository(options.repo);
-  if (options.expectedBaseCommit !== undefined && source.base !== options.expectedBaseCommit) throw new Error("Repository base does not match frozen task");
   const output = await repositoryOutput(config, source.root);
   return startRun(mode, { ...config, output, repo: policy }, {
     baseCommit: source.base, taskSha256: sha256(options.task),
