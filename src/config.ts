@@ -367,8 +367,9 @@ export function parseConfig(input: unknown): Config {
 
 export async function loadConfig(path: string | undefined, mode?: Mode): Promise<Config> {
   const settings: unknown = path ? JSON.parse(await readFile(path, "utf8")) : {};
+  const config = parseConfig(settings);
   if (mode) refuseUnusedSettings(mode, settings);
-  return parseConfig(settings);
+  return config;
 }
 
 export function parseMode(value: string | undefined): Mode {

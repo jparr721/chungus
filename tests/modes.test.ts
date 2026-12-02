@@ -52,6 +52,33 @@ test("an empty object is read when it leads to a setting the mode reads, and ref
     /Setting research.scheduler is not used by mode pi-single-budgeted/);
 });
 
+test("a role instance is read only when the mode creates that instance", () => {
+  assert.throws(() => refuseUnusedSettings("pi-standard", { roles: { "standard:review-2": {} } }),
+    /Setting roles.standard:review-2 is not used by mode pi-standard/);
+  assert.throws(() => refuseUnusedSettings("pi-gvs5h", { models: { roles: { "primary_plan:2": { provider: "p", id: "m" } } } }),
+    /Setting models.roles.primary_plan:2 is not used by mode pi-gvs5h/);
+  assert.throws(() => refuseUnusedSettings("pi-gvs5h", { roles: { "finalize:1": { temperature: null } } }),
+    /Setting roles.finalize:1 is not used by mode pi-gvs5h/);
+  assert.throws(() => refuseUnusedSettings("pi-task-driven", { roles: { "manager:1": {} } }), /Setting roles.manager:1 is not used by mode pi-task-driven/);
+  assert.throws(() => refuseUnusedSettings("pi-single-budgeted", { roles: { "standard:9": {} } }),
+    /Setting roles.standard:9 is not used by mode pi-single-budgeted/);
+  refuseUnusedSettings("pi-gvs5h", { models: { roles: { "worker:2": { provider: "p", id: "m" } } } });
+  refuseUnusedSettings("pi-task-driven", { models: { roles: { "worker:2": { provider: "p", id: "m" } } } });
+  refuseUnusedSettings("pi-single-budgeted", { roles: { "standard:repair-2": {}, "standard:review-1": {} } });
+});
+
+test("loadConfig refuses an unknown or invalid setting with parseConfig's message, before asking whether the mode reads it", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "chungus-modes-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const load = async (settings: unknown) => {
+    const file = join(directory, "settings.json");
+    await writeFile(file, JSON.stringify(settings));
+    return loadConfig(file, "pi-standard");
+  };
+  await assert.rejects(load({ sandbox: { mode: "docker" } }), /Unknown config field sandbox/);
+  await assert.rejects(load({ repo: null }), (error: Error) => !/is not used by mode/.test(error.message));
+});
+
 test("every shipped settings file is accepted by the mode it is used with", async () => {
   const root = join(import.meta.dirname, "..");
   const variants = join(root, "research", "round2", "benchmark", "settings");

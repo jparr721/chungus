@@ -13,12 +13,21 @@ export const modeSettings: Readonly<Record<Mode, readonly string[]>> = {
   "pi-task-driven": [...shared, "replyFile", "maxRounds", "research.*"],
 };
 
-/** The roles each mode runs. Keys under models.roles and roles must name one of them (or one instance, e.g. worker:2). */
+/** The roles each mode runs. Keys under models.roles and roles must name one of them, or one instance of it the mode creates
+ * (modeInstances). */
 export const modeRoles: Readonly<Record<Mode, readonly string[]>> = {
   "pi-standard": ["standard"],
   "pi-single-budgeted": ["standard"],
   "pi-gvs5h": ["primary_plan", "ideation", "primary_manage", "worker", "finalize", "cutoff_summary"],
   "pi-task-driven": ["planner", "worker", "manager", "finalizer", "standard"],
+};
+
+/** The instances each mode creates, by the suffix after "role:": pi-gvs5h's workers (src/gvs5h/prompts.ts), pi-task-driven's
+ * workers (src/pi/task-driven.ts) and pi-single-budgeted's repair and review sessions (src/pi/repository.ts). */
+const modeInstances: Partial<Readonly<Record<Mode, Readonly<Record<string, RegExp>>>>> = {
+  "pi-gvs5h": { worker: /^\d+$/ },
+  "pi-task-driven": { worker: /^\d+$/ },
+  "pi-single-budgeted": { standard: /^(?:repair|review)-\d+$/ },
 };
 
 /** pi-gvs5h follows the paper: its advisors never get tools, so roles.<advisor>.tools is not read. */
@@ -54,8 +63,9 @@ export function refuseUnusedSettings(mode: Mode, settings: unknown): void {
     if (!modeSettings[mode].some((pattern) => covers(pattern, path, empty))) refuse(path);
     const at = path[0] === "roles" ? 1 : path[0] === "models" && path[1] === "roles" ? 2 : -1;
     if (at < 0 || path.length <= at) continue;
-    const role = baseRole(path[at]!);
-    if (!modeRoles[mode].includes(role) || (role === "standard" && mode === "pi-task-driven" && !entryRouting(settings))) {
+    const key = path[at]!, role = baseRole(key);
+    const created = key === role || modeInstances[mode]?.[role]?.test(key.slice(role.length + 1)) === true;
+    if (!modeRoles[mode].includes(role) || !created || (role === "standard" && mode === "pi-task-driven" && !entryRouting(settings))) {
       refuse(path.slice(0, at + 1));
     }
     if (path[0] === "roles" && path[2] === "tools" && advisorsWithoutTools[mode]?.includes(role)) refuse(path);

@@ -75,10 +75,7 @@ function toolless(config: Config, role: string): boolean {
 /** Refuse, before any model call, role tools and replyFile settings the mode cannot use, and a replyFile the
  * repository policy does not let Chungus write. Tools are set per role, never per instance, so the roles cover every instance. */
 function checkReplySettings(mode: Mode, config: Config, policy: RepoPolicy): void {
-  // pi-task-driven's standard role runs only when entry routing can send the task to it.
-  const writers = mode === "pi-task-driven" && !config.research?.scheduler.entryRouting
-    ? writingRoles[mode].filter((role) => role !== "standard") : writingRoles[mode];
-  const withoutTools = writers.filter((role) => toolless(config, role));
+  const withoutTools = writingRoles[mode].filter((role) => toolless(config, role));
   const together = sameTools[mode] ?? [];
   const withTools = together.filter((role) => !withoutTools.includes(role));
   const mixed = withTools.length > 0 && withTools.length < together.length;
