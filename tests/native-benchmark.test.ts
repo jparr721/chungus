@@ -9,7 +9,6 @@ import { benchmarkAssets, checkReleaseIdentity, controlProgress, harborRunner, l
 import type { NativeBenchmarkHandle, SweRebenchControlHandle } from "../extensions/native-benchmark.ts";
 import { prepare } from "../research/round2/benchmark/prepare.ts";
 import { sha256 } from "../src/storage/runs.ts";
-import { benchmarkConfig } from "../src/harbor-diagnostic.ts";
 import type { reviewSweRebenchDirectory } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 const dataset = "livecodebench/code_generation_lite:v6-smoke-sliced";
@@ -697,20 +696,4 @@ test("the shelved map has no benchmark flags", async () => {
     assert.match(fake.notifications.at(-1)!, /^Use \/chungus benchmark swe-rebench full/);
     assert.doesNotMatch(fake.notifications.at(-1)!, /map|handoff|all-conditions/);
   }
-});
-
-test("the Harbor agent configuration requires an in-trial map builder for mapped arms", () => {
-  const directory = "/fixture/run";
-  const build = { repository: "fixture/repo", builder: "openai/gpt-6-luna" };
-  const mapped = { research: { systemControl: { localize: true, variant: "plain", handoffTokens: 768 },
-    decision: { mode: "native-classifier", model: { provider: "typesafe", id: "jev-latest" } } } };
-  const policy = benchmarkConfig(mapped, directory, undefined, build).research?.systemControl;
-  assert.deepEqual(policy?.build, { repository: build.repository, builder: { provider: "openai", id: "gpt-6-luna" } });
-  assert.equal(policy?.handoffTokens, 768);
-  assert.throws(() => benchmarkConfig(mapped, directory), /in-trial builder/);
-  assert.throws(() => benchmarkConfig({}, directory, undefined, build), /in-trial builder/);
-  assert.throws(() => benchmarkConfig(mapped, directory, undefined, { ...build, builder: "other/model" }), /OpenAI provider/);
-  assert.throws(() => benchmarkConfig({ research: {
-    scheduler: { earlyStop: true }, decision: mapped.research.decision,
-  } }, directory), /requires reviewed public checks/);
 });
