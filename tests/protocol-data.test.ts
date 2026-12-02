@@ -12,8 +12,8 @@ async function code(): Promise<string> {
   return raw.replace(/["'`]\s*\+\s*["'`]/g, "").replace(/\\x60/g, "`");
 }
 
-/** The protocol sections whose text the model sees. */
-const visible = ["prompts", "user", "notes", "empty", "tasks", "summaries", "feedback"] as const;
+/** The protocol sections the model never sees; every other section, including one added later, is scanned. */
+const hidden = new Set(["description", "strictFormat", "roles"]);
 
 /** Every string under `value`, as [path, text]. */
 function texts(value: unknown, path: string): [string, string][] {
@@ -30,7 +30,7 @@ function windows(piece: string): string[] {
 
 test("every text the model sees lives in the protocol file", async () => {
   const source = await code();
-  for (const [path, text] of visible.flatMap((section) => texts(protocol[section], section))) {
+  for (const [path, text] of Object.entries(protocol).filter(([section]) => !hidden.has(section)).flatMap(([section, value]) => texts(value, section))) {
     // The literal runs between placeholders, quotes, backticks and line breaks: what a copy in code holds verbatim.
     // A bare word such as 'continue' is a parse token the code must keep, not copied text.
     for (const piece of text.split(/\{\w+\}|[\n`'"\\]/).map((piece) => piece.trim())) {
