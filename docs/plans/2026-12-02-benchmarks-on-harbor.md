@@ -1863,7 +1863,7 @@ The extension contract test: the real runner's `setups` reply for `livecodebench
 - `images.task` is the image the agents and the sample checks run in. Task 8 lists what it must contain.
 
 - The images are tags until the owner pins them, so `prepare` refuses with the digest message from Task 8 test 7. That is intended: pinning needs Docker.
-- `sampleCheckTimeoutMs` 10000 is the value one-plugin Task 8 uses in `tests/lcb-folder.ts`. The checks run with the task image's Python 3.12, the same version as the verifier image.
+- `sampleCheckTimeoutMs` 10000 matches the paper's sample timeout (upstream `multiagent.py:382`, `timeout=10`). The checks run with the task image's Python 3.12, the same version as the verifier image.
 - `attempts` and `parallel` match `harbor-benchmark.json`.
 
 The other three files:
