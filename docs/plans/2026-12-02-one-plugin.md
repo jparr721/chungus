@@ -1615,6 +1615,8 @@ export async function loadConfig(path: string | undefined, mode?: Mode): Promise
 
 `src/application.ts:46` becomes `const loaded = await loadConfig(configuredPath, mode);`. Make `writingRoles` in `repository.ts` read `modeRoles`, so the role lists exist once: it keeps its own subset (the writers) and asserts each one is in `modeRoles[mode]`.
 
+**Amendment (implementation):** an empty object is not a setting the mode ignores when it sits on the way to a setting the mode reads. `{"repo": {}}` for pi-gvs5h, `{"research": {}}` for pi-single-budgeted and `{"roles": {}}` are accepted, as `parseConfig` accepted them. An empty object at path P is read when P is a prefix of a pattern's fixed parts, or a wide pattern's fixed parts are a prefix of P. The role check runs only when the path reaches a role name. `{"research": {}}` for pi-standard is still refused, because that mode reads nothing under `research`.
+
 **Step 4: Run and confirm it passes**
 
 Run: `node --experimental-strip-types --test tests/modes.test.ts tests/application.test.ts` → PASS.
