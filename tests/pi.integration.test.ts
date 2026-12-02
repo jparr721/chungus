@@ -55,13 +55,13 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   faux.setResponses([record(toolReply("first")), record(toolReply("second")), record(fauxAssistantMessage("finished"))]);
   const run = await startRun("pi-task-driven", parseConfig({ output, maxCalls: 5 }), {}, async (context) => {
     const runner = createPiRoleRunner(host, context, models, true);
-    return runner({ role: "worker:1", cwd: output, prompt: "Use the fixture", instructions: ["Keep this instruction"], tools,
+    return (await runner({ role: "worker:1", cwd: output, prompt: "Use the fixture", instructions: ["Keep this instruction"], tools,
       signal: context.signal, projectContext: (request) => {
         originals.push(request.messages.flatMap((message) => message.role === "toolResult"
           ? message.content.flatMap((part) => part.type === "text" ? [part.text] : []) : []));
         return { ...request, messages: request.messages.map((message) => message.role === "toolResult"
           ? { ...message, content: [{ type: "text" as const, text: "masked observation" }] } : message) };
-      } });
+      } })).text.trim();
   });
   const result = await run.result;
   assert.equal(result.state, "completed", JSON.stringify(result.summary));
@@ -113,8 +113,8 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     retrySeen.push(structuredClone(context.messages)); return reply; };
   faux.setResponses([recordRetry(throttled()), recordRetry(fauxAssistantMessage("recovered"))]);
   const recovered = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
-      signal: context.signal }));
+    (await createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+      signal: context.signal })).text.trim());
   const recoveredResult = await recovered.result;
   assert.equal(recoveredResult.state, "completed", JSON.stringify(recoveredResult.summary));
   assert.equal(recoveredResult.summary, "recovered");
