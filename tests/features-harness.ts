@@ -90,6 +90,14 @@ function text(message: Message | undefined): string {
     : message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("");
 }
 
+/** A model request as the model received it: its messages, the tools offered, the system text, the first user message and
+ * the temperature Pi passed to the provider. */
+export function requestView(context: { readonly messages: readonly Message[] }, options?: { readonly temperature?: number }): Omit<Request, "role"> {
+  return { messages: structuredClone(context.messages), tools: offeredTools(context.messages),
+    system: context.messages.filter(({ role }) => role === "system").map(text).filter(Boolean).join("\n"),
+    prompt: text(context.messages.find(({ role }) => role === "user")), temperature: options?.temperature };
+}
+
 export async function featureFixture() {
   mock.method(globalThis, "fetch", async () => { throw new Error("Network is disabled for feature fixtures"); });
   const root = await mkdtemp(join(tmpdir(), "chungus-features-"));
@@ -147,10 +155,9 @@ process.exitCode = pass ? 0 : 1;
   async function run(mode: RepositoryMode, options: RunOptions, steps: readonly Step[]) {
     // Chungus edits the folder itself, so every case starts from the committed fixture, not the last case's edits.
     git("checkout", "--", "."); git("clean", "-fdq");
-    const recorded: Omit<Request, "role" | "prompt">[] = [];
+    const recorded: Omit<Request, "role">[] = [];
     faux.setResponses(steps.map((step): FauxResponseFactory => (context, options) => {
-      recorded.push({ messages: structuredClone(context.messages), tools: offeredTools(context.messages),
-        system: context.messages.filter(({ role }) => role === "system").map(text).filter(Boolean).join("\n"), temperature: options?.temperature });
+      recorded.push(requestView(context, options));
       return typeof step === "function" ? step(context) : step;
     }));
     scorer = options.score ?? (() => 0);
@@ -168,8 +175,7 @@ process.exitCode = pass ? 0 : 1;
     // Role requests are sequential, so chat dispatches and faux requests pair up in order.
     const chatRoles = events.filter(({ type, role }) => type === "inference_start" && !String(role).startsWith("decision:"))
       .map(({ role }) => String(role));
-    const requests: Request[] = recorded.map((request, index) =>
-      ({ ...request, role: chatRoles[index] ?? "unknown", prompt: text(request.messages.find(({ role }) => role === "user")) }));
+    const requests: Request[] = recorded.map((request, index) => ({ ...request, role: chatRoles[index] ?? "unknown" }));
     const patch = await readFile(join(result.directory, "attempts", "initial", "candidate", "change.patch"), "utf8").catch(() => "");
     const dispatched = new Map(events.filter(({ type }) => type === "inference_start").map(({ id, role }) => [id, String(role)]));
     return {
