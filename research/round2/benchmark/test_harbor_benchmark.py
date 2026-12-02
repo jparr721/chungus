@@ -613,7 +613,8 @@ class ControlsAndResumeTest(unittest.TestCase):
             self.assertEqual(harbor_benchmark.read_controls(root, plan), controls)
             for task, entry in (("task-0", {"nop": 0, "oracle": None, "eligible": True}),
                                 ("task-1", {"nop": 0, "oracle": 1, "eligible": True}),
-                                ("task-1", {"nop": 1, "oracle": None, "eligible": True})):
+                                ("task-1", {"nop": 1, "oracle": None, "eligible": True}),
+                                ("task-1", {"nop": 0, "eligible": True})):
                 (root / "controls.json").write_text(json.dumps({**controls, task: entry}))
                 with self.subTest(task=task, entry=entry), self.assertRaisesRegex(ValueError, f"eligibility for {task}"):
                     harbor_benchmark.read_controls(root, plan)

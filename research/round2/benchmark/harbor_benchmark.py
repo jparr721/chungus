@@ -744,8 +744,8 @@ def read_controls(output, plan):
     for task in plan["tasks"]:
         entry = controls[task["id"]]
         # The oracle grade is null exactly when the task has no reference solution.
-        if (not isinstance(entry, dict) or entry.get("nop") not in (0, 1)
-                or entry.get("oracle") not in ((0, 1) if task["reference"] else (None,))
+        if (not isinstance(entry, dict) or entry.get("nop") not in (0, 1) or "oracle" not in entry
+                or entry["oracle"] not in ((0, 1) if task["reference"] else (None,))
                 or entry.get("eligible") is not passes_controls(task, entry["nop"], entry["oracle"])):
             raise ValueError(f"Saved controls do not give a valid grade and eligibility for {task['id']}")
     return controls
