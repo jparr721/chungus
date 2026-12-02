@@ -1,4 +1,4 @@
-import { protocol } from "./protocol.ts";
+import { fill, protocol } from "./protocol.ts";
 import type { SampleResult } from "./types.ts";
 
 export interface Task {
@@ -131,14 +131,13 @@ function pythonRepr(text: string): string {
 
 export function sampleFeedback(result: SampleResult): string {
   if (!result.ran) return "";
-  if (result.passed === result.total) {
-    return "[SAMPLE TESTS: PASSED all " + result.total + " public samples -- the solution looks correct.] ";
-  }
-  const input = pythonRepr(result.fail?.input ?? "");
-  const expected = pythonRepr(result.fail?.expected ?? "");
-  const got = pythonRepr(result.fail?.got ?? "");
-  return "[SAMPLE TESTS: FAILED -- passed " + result.passed + "/" + result.total +
-    ". The current solution is WRONG. First failing case: input=" + input +
-    " expected=" + expected + " got=" + got + ". Fix the bug or, if this approach keeps " +
-    "failing, switch to a DIFFERENT approach.] ";
+  const total = String(result.total);
+  if (result.passed === result.total) return fill(protocol.feedback.passed, { total });
+  return fill(protocol.feedback.failed, {
+    passed: String(result.passed),
+    total,
+    input: pythonRepr(result.fail?.input ?? ""),
+    expected: pythonRepr(result.fail?.expected ?? ""),
+    got: pythonRepr(result.fail?.got ?? ""),
+  });
 }

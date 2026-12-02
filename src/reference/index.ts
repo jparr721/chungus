@@ -16,7 +16,7 @@ import {
   trimPython,
 } from "./parse.ts";
 import type { Task } from "./parse.ts";
-import { protocol } from "./protocol.ts";
+import { fill, protocol } from "./protocol.ts";
 import {
   buildCodePrompt,
   cutoffRequest,
@@ -44,9 +44,6 @@ import type {
 export { buildCodePrompt } from "./prompts.ts";
 export { extractSubmission } from "./parse.ts";
 export type * from "./types.ts";
-
-const IMPLEMENT_TASK = "Implement the full working solution for the most promising approach in the notes.";
-const REPAIR_TASK = "The solution fails the public sample tests; fix it or try a different approach.";
 
 function getProblem(input: ReferenceInput): string {
   if (input.problem !== undefined) return input.problem;
@@ -92,11 +89,11 @@ function managerDecision(reply: string, solution: string, tasks: readonly Task[]
   }
   if (!solution && !next) {
     status = "continue";
-    next = IMPLEMENT_TASK;
+    next = protocol.tasks.implement;
   }
   if (status === "done" && samples.ran && samples.passed < samples.total) {
     status = "continue";
-    next ||= REPAIR_TASK;
+    next ||= protocol.tasks.repair;
   }
   return { status, next, tasks: nextTasks };
 }
@@ -210,17 +207,19 @@ export async function runReference(input: ReferenceInput, ports: ReferencePorts)
     await mark(request.role);
     const next = parseBullets(sections.get("NEXT") ?? "").filter((item) => item.toLowerCase() !== "none");
     const topic = crop(task?.desc ?? "finalize", 0, protocol.summary.taskChars);
-    let summary = "worker reported '" + (sections.get("STATUS") ?? "continue").toLowerCase() +
-      "' on: " + topic + ". " + crop(notes, 0, protocol.summary.notesChars);
+    let summary = fill(protocol.summaries.worker, {
+      status: (sections.get("STATUS") ?? "continue").toLowerCase(),
+      topic,
+      notes: crop(notes, 0, protocol.summary.notesChars),
+    });
     if (task !== null && finishReason === "length") {
       const cutoff = cutoffRequest(stripThink(text) || text, task.desc);
       const { text: digest } = await generate(cutoff);
       await mark("cutoff_summary");
-      summary = "worker EXCEEDED THE TOKEN LIMIT and was cut off before finishing task: " +
-        topic + ". No complete solution was produced -- the approach was " +
-        "too long to finish in one call, so prefer a simpler or different approach " +
-        "next. Summary of its partial thinking: " +
-        crop(stripThink(digest) || "(the cut-off attempt could not be summarized)", 0, protocol.cutoff.digestChars);
+      summary = fill(protocol.summaries.cutoff, {
+        topic,
+        digest: crop(stripThink(digest) || protocol.empty.digest, 0, protocol.cutoff.digestChars),
+      });
     }
     return { next, summary, wrote: Boolean(code) };
   }
@@ -239,7 +238,7 @@ export async function runReference(input: ReferenceInput, ports: ReferencePorts)
   const proposals = parseBullets(ideas.get("NEXT") ?? "").map(stripCode);
   await mark("ideation");
 
-  let decision = await manage(tasks, proposals, "ideation complete", NO_SAMPLE_RESULT);
+  let decision = await manage(tasks, proposals, protocol.summaries.ideation, NO_SAMPLE_RESULT);
   let previous: string | undefined;
   let reason: ReferenceReason | undefined;
 
