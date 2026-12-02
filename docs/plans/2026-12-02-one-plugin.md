@@ -1683,6 +1683,21 @@ The owner decided that checks run "in the project folder: run directly in your f
 - **Task 11's** shared setting list drops `sandbox.*`.
 - **The benchmark follow-up plan.** A LiveCodeBench task's `.chungus.json` has no `sandbox`, and its checks run inside the Harbor task container. The container needs Python for `solution.py`, and nothing else.
 
+## Amendment: temperature and saved replies (owner decisions, 2026-12-02)
+
+- **Temperature follows the paper's intent (Task 7).** The paper's code leaves temperature out for its own reasoning models by matching their names. The owner chose the intent, not the name list:
+  - a mode's default temperature (the paper's 0.2/0.3/0.4) is left out when Pi's model info has `reasoning: true`;
+  - an explicit `roles.<role>.temperature` in settings is always sent;
+  - when a default is left out, the run record says so (for example `temperatureLeftOut: "reasoning model"` on `role_session_start`), so a reader can tell "not requested" from "requested".
+
+  This goes in `call()` in `src/pi/repository.ts`, where the mode's default meets the role's setting. Test it with a faux model marked `reasoning: true` and one marked `false`.
+- **Save each role's reply (new Task 2c, after Task 6 merges).** The owner asked that each role's reply text be saved in the local run folder, "that way we can look over and improve". This is observation only: it changes no behaviour or prompts.
+  - The role runner (`src/pi/session.ts`) writes the untrimmed reply text to `replies/<sequence>-<role>.txt` in the run directory. `inference_end` gains `replyPath`, relative to the run directory.
+  - A reply that fails to settle is saved too, if it has text.
+  - The existing `replySha256` stays.
+  - Tests: every role session in a faux run has a saved reply whose SHA-256 matches its record.
+- **Provider failure (owner decision, open question 2).** Benchmark plan Task 7 records it as `status.json` `state: "provider_error"`, right after one-plugin Task 2. That is the only place it is built, and this plan adds no separate task for it.
+
 ## Open questions for the owner
 
 1. **Paper prompts on repositories.** The paper's prompts talk about "a self-contained Python program" and a CODE section, which is wrong on a repository.
