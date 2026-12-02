@@ -1772,6 +1772,20 @@ git commit -m "docs: four modes, per-mode settings, the paper's LiveCodeBench se
 
 ---
 
+## Owner decisions (2026-12-02), applied to this plan
+
+- **Planning roles on repositories (Q-planner).** They keep the paper's design: plan, ideation, manage and the cutoff summary get no tools, and code knowledge reaches them through the workers' NOTES. Whether read-only access helps is a later variant to measure; this plan doesn't build it.
+- **Prompt wording on repositories (open question 1).** The paper's prompts are used verbatim everywhere, as this plan already does. Repository wording, meaning replacements for the "self-contained Python program", "stdin" and "### CODE" lines, is NOT added by this plan. The owner said it "needs to be validated before being put in", so it is drafted and validated separately and then reviewed by the owner.
+- **Provider failure (open question 2).** The owner chose: "It needs to fail but you need to be able to restart it from where it failed... restart number 4." In practice:
+  - after the shared retry policy, the run ends and records the failure as a *provider* failure, distinguishable from a harness bug and a model failure (Task 2 adds this);
+  - a benchmark resume reruns exactly the tasks that ended in provider failure and keeps the finished ones (benchmark follow-up plan).
+- **Benchmark gate (3):** (a). Phase B waits for the benchmark follow-up plan.
+- **task-driven-raw (4):** (a), folded in (Task 9).
+- **best-of-N (5):** (a), deleted. The owner was told "Best-of-N goes" and didn't object.
+- **Single arm (6):** (a).
+- **Role names (7):** (a), the paper's names.
+- **"one to twelve tasks" (8):** (a), unchanged.
+
 ## Open questions for the owner
 
 1. **Paper prompts on repositories.** The paper's prompts talk about "a self-contained Python program" and a CODE section, which is wrong on a repository.
