@@ -1762,7 +1762,14 @@ The owner: "This is something that needs to be written down because we cannot tr
 4. **Uncropped patch (known risk).** In the repository setup, planners are shown the whole patch each round, as the paper shows the whole `solution.py`. A role that rewrites a large file can push a prompt past the context window. The run then ends `infra_error`, a harness failure. It is not cropped, because cropping would change what roles read.
 5. **Not open:** the role runner's tool line ("Use the supplied repository tools…") is left out of pi-gvs5h (owner, 2026-12-02, "Drop it for pi-gvs5h"). A check that cannot start ends the run as `unsupported` in every mode, so no verdict line is needed for it.
 
-## Open questions for the owner
+## Deferred questions for the owner (ask together at the very end)
+
+The owner, 2026-12-02: when something is still unsure after reading the paper and doing the research, "save that for the last bit. Then ask me after you have done all the other work." Each item says what is already in place meanwhile.
+
+1. **Validate the failed plain-check line?** It is listed under "Unvalidated model-facing wording". Settling it needs a paid paired test, which the owner must approve. Meanwhile the plan's line is in place, marked unvalidated.
+2. **The wording draft's other questions** (`f5f16f5`): domain words, the `### CODE` slot, "write a FRESH solution" with no rollback, and the cut-off line. Meanwhile pi-gvs5h stays verbatim.
+
+## Open questions for the owner (all answered; see "Owner decisions")
 
 1. **Paper prompts on repositories.** The paper's prompts talk about "a self-contained Python program" and a CODE section, which is wrong on a repository.
    - (a) Use the paper's prompts verbatim everywhere, and let anyone override a role's system prompt with the general `roles.<role>.systemPrompt`.
