@@ -15,12 +15,16 @@ function formatRule(sections: readonly string[]): string {
 
 function system(kind: PaperRole, base: string, strict: boolean): string {
   const sections = roles[kind].strictSections;
-  return base + (strict && sections ? formatRule(sections) : "");
+  return base + (strict && sections?.length ? formatRule(sections) : "");
 }
 
-function request(role: ReferenceRole, system: string, userText: string): ReferenceRequest {
-  const kind = role.split(":", 1)[0] as PaperRole;
-  return { role, messages: [{ role: "system", content: system }, { role: "user", content: userText }], temperature: roles[kind].temperature };
+const isPaperRole = (kind: string): kind is PaperRole => Object.hasOwn(roles, kind);
+
+function request(role: ReferenceRole, systemText: string, userText: string): ReferenceRequest {
+  // A numbered role such as worker:3 uses the settings of its kind, worker.
+  const kind = role.split(":", 1)[0]!;
+  if (!isPaperRole(kind)) throw new Error(`The protocol has no settings for role ${role}`);
+  return { role, messages: [{ role: "system", content: systemText }, { role: "user", content: userText }], temperature: roles[kind].temperature };
 }
 
 export function buildCodePrompt({ questionContent, starterCode }: {

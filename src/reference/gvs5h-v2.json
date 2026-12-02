@@ -53,7 +53,7 @@
     "proposal": "- {proposal}"
   },
   "notes": {
-    "ideationHeading": "\n## ideation\n",
+    "ideation": "\n## ideation\n{notes}\n",
     "codeOmitted": "[code omitted -- approach only]"
   },
   "empty": {

@@ -2,9 +2,6 @@ import {
   crop,
   extractPython,
   extractSubmission,
-  MAX_NOTES_CHARS,
-  MAX_PLAN_CHARS,
-  MAX_TASKS,
   parseBullets,
   parseNext,
   parseSections,
@@ -66,7 +63,7 @@ function initialTasks(items: readonly string[]): Task[] {
     if (seen.has(key)) continue;
     seen.add(key);
     tasks.push({ id: tasks.length + 1, desc, status: "pending", result: "" });
-    if (tasks.length === MAX_TASKS) break;
+    if (tasks.length === protocol.maxTasks) break;
   }
   return tasks;
 }
@@ -202,12 +199,13 @@ export async function runReference(input: ReferenceInput, ports: ReferencePorts)
     }
     const notes = sections.get("NOTES") ?? "";
     if (notes && finishReason !== "length") {
-      ledger = { ...ledger, "notes.md": crop(notes, 0, MAX_NOTES_CHARS) + "\n" };
+      ledger = { ...ledger, "notes.md": crop(notes, 0, protocol.maxNotesChars) + "\n" };
     }
     await mark(request.role);
     const next = parseBullets(sections.get("NEXT") ?? "").filter((item) => item.toLowerCase() !== "none");
     const topic = crop(task?.desc ?? "finalize", 0, protocol.summary.taskChars);
     let summary = fill(protocol.summaries.worker, {
+      // "continue" is the paper's status word, the same token managerDecision parses.
       status: (sections.get("STATUS") ?? "continue").toLowerCase(),
       topic,
       notes: crop(notes, 0, protocol.summary.notesChars),
@@ -227,14 +225,14 @@ export async function runReference(input: ReferenceInput, ports: ReferencePorts)
   await mark("init");
   const plan = await generate(planRequest(problem, strict));
   const planSections = parseSections(plan.text);
-  ledger = { ...ledger, "plan.md": crop(planSections.get("PLAN") || trimPython(plan.text), 0, MAX_PLAN_CHARS) };
+  ledger = { ...ledger, "plan.md": crop(planSections.get("PLAN") || trimPython(plan.text), 0, protocol.maxPlanChars) };
   const tasks = initialTasks(parseBullets(planSections.get("TASKS") ?? ""));
   await mark("primary_plan");
 
   const ideation = await generate(ideationRequest(problem, readText(ledger["plan.md"]), strict));
   const ideas = parseSections(ideation.text);
-  const ideasNotes = crop(stripCode(ideas.get("NOTES") || trimPython(ideation.text)), 0, MAX_NOTES_CHARS);
-  ledger = { ...ledger, "notes.md": protocol.notes.ideationHeading + ideasNotes + "\n" };
+  const ideasNotes = crop(stripCode(ideas.get("NOTES") || trimPython(ideation.text)), 0, protocol.maxNotesChars);
+  ledger = { ...ledger, "notes.md": fill(protocol.notes.ideation, { notes: ideasNotes }) };
   const proposals = parseBullets(ideas.get("NEXT") ?? "").map(stripCode);
   await mark("ideation");
 

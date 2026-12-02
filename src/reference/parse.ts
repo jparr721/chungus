@@ -8,10 +8,6 @@ export interface Task {
   readonly result: "";
 }
 
-export const MAX_TASKS = protocol.maxTasks;
-export const MAX_PLAN_CHARS = protocol.maxPlanChars;
-export const MAX_NOTES_CHARS = protocol.maxNotesChars;
-
 const whitespaceChars = "\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
 const whitespace = "[" + whitespaceChars + "]";
 const edgeWhitespace = new RegExp("^" + whitespace + "+|" + whitespace + "+$", "gu");
@@ -83,7 +79,7 @@ export function parseTasks(text: string): Task[] {
     if (desc) {
       const status = tag === "done" ? "done" : tag === "wip" || tag === "inprogress" ? "in_progress" : "pending";
       tasks.push({ id: tasks.length + 1, desc, status, result: "" });
-      if (tasks.length === MAX_TASKS) break;
+      if (tasks.length === protocol.maxTasks) break;
     }
   }
   return tasks;
