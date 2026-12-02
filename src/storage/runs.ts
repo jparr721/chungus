@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Mode } from "../config.ts";
 
-export type RunState = "running" | "completed" | "cancelled" | "budget_exhausted" | "infra_error" | "unsupported";
+export type RunState = "running" | "completed" | "cancelled" | "budget_exhausted" | "infra_error" | "unsupported" | "provider_error";
 
 export interface RunStatus {
   readonly id: string;
