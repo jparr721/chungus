@@ -50,11 +50,17 @@ test("history reads runs prepared by the runner and lists the runs it cannot rea
   const older = join(root, "older");
   await mkdir(older);
   await writeFile(join(older, "plan.json"), JSON.stringify({ schemaVersion: 1 }));
+  for (const [name, plan] of [["newer", { schemaVersion: 4 }], ["unknown", {}]]) {
+    await mkdir(join(root, name));
+    await writeFile(join(root, name, "plan.json"), JSON.stringify(plan));
+  }
   const history = await collectHistory(root);
   assert.equal(history.runs.length, 1);
   assert.deepEqual(history.skipped, [
+    { directory: "newer", reason: "not prepared by this version of harbor_benchmark.py" },
     { directory: "old", reason: "prepared before failures were classified three ways (plan schema 2); see snapshots/2026-12-01" },
-    { directory: "older", reason: "prepared before failures were classified three ways (plan schema 1); see snapshots/2026-12-01" }]);
+    { directory: "older", reason: "prepared before failures were classified three ways (plan schema 1); see snapshots/2026-12-01" },
+    { directory: "unknown", reason: "not prepared by this version of harbor_benchmark.py" }]);
   const [loaded] = history.runs;
   assert.deepEqual(loaded.setups.map(s => [s.id, s.solved, s.harnessFailures, s.providerFailures, s.allUsd]),
     [["pi", 1, 0, 0, 0.76], ["pi-standard", 0, 1, 0, 0]]);
