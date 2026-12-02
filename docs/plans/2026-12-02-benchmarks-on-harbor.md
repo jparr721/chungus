@@ -94,7 +94,7 @@
 - **A provider failure that still solved is `solved`.** Harbor's grade 1 wins over everything else. A provider failure is rerun only when it did not solve.
 - **A Chungus `budget_exhausted` run graded 0 is a model failure.** The run ended normally inside the limits its settings set, and a user would see the same thing.
 - **For a Chungus trial, Chungus's recorded state decides, not the class Harbor guessed from its output.** Harbor's regex can only see Chungus's exit-2 text (Fact 3), so the runner does not use Harbor's exception class for Chungus trials. Other Harbor exceptions still make a harness failure when there is no grade.
-- **Standalone Pi is not in the LiveCodeBench default setups.** The paper's problem prompt asks for a code block in the reply, not a file, so standalone Pi would always score 0. Anyone who wants it can add `{"id": "pi", "agent": "pi"}` to the settings.
+- **(Overridden by the owner's answers below.) Standalone Pi is not in the LiveCodeBench default setups.** The paper's problem prompt asks for a code block in the reply, not a file, so standalone Pi would always score 0. Anyone who wants it can add `{"id": "pi", "agent": "pi"}` to the settings.
 - **Plan `schemaVersion` becomes 3.** Old runs cannot be resumed (the implementation fingerprint changes anyway). `benchmark-history.mjs` lists schema-2 runs as skipped. Their pages stay in `snapshots/2026-12-01/`.
 - **Every image a LiveCodeBench task uses is named in its settings file and must be pinned by digest.** `prepare` refuses a tag-only image.
 - **Nothing in the dataset path is capped.** The shards are pinned by SHA-256, so `decode_private` and `tree_digest` read without size limits. This matches the earlier lifting of workspace limits (`b354481`).
@@ -1677,7 +1677,7 @@ git commit -m "cleanup: drop expectedBaseCommit, whose only callers were the del
 
   Fact 8 and Task 8 must be read with this in mind.
 - **Q2-Q8: (a), as recommended.** The owner also accepted this plan's own decisions: a budget-exhausted run that scores 0 is a model failure, schema version 3, digest-pinned images, and no caps on the dataset path.
-- **Standalone Pi on LiveCodeBench.** Still open. The owner asked whether the way the answer is taken should change.
+- **Standalone Pi on LiveCodeBench: one answer rule for every agent.** Every agent gets the paper's prompt word for word. The answer is the last fenced code block in the agent's final reply, which is how LiveCodeBench itself grades. Chungus already does this through `replyFile`. For standalone Pi, the benchmark's `NativePi` adapter writes that block to `solution.py` after Pi finishes. If there is no block, `solution.py` stays empty and the trial scores 0. Standalone Pi joins the LiveCodeBench default setups. The owner: "we can do that and try it but it's important that we don't become a benchmarking thing. We become a useful harness." So this rule lives only in the benchmark's adapter, and nothing in Chungus changes for it.
 
 ## Open questions for the owner
 
