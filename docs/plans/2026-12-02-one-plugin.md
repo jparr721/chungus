@@ -1210,12 +1210,12 @@ This task is tests and settings files only. The paper's single baseline maps to 
 
 **Step 1: Write the settings files and the failing tests**
 
-`configs/paper-lcb-single.json`. The `systemPrompt` value is `protocol.prompts.solver`, copied byte for byte; a test pins it.
+`configs/paper-lcb-single.json`. The `systemPrompt` value is `protocol.prompts.solver`, copied byte for byte; a test pins it. It sets no temperature: the owner made temperature a setting that is off by default (see "Amendment: temperature and saved replies"). A user who wants the paper's 0.2 adds `"temperature": 0.2` to `roles.standard`.
 
 ```json
 {
   "replyFile": "solution.py",
-  "roles": { "standard": { "tools": false, "temperature": 0.2, "systemPrompt": "You are an elite competitive programmer. Solve the given problem in Python. Think carefully about algorithmic complexity and edge cases. Output EXACTLY ONE complete, self-contained Python program inside a single ```python ...``` fenced block, and nothing else after it." } }
+  "roles": { "standard": { "tools": false, "systemPrompt": "You are an elite competitive programmer. Solve the given problem in Python. Think carefully about algorithmic complexity and edge cases. Output EXACTLY ONE complete, self-contained Python program inside a single ```python ...``` fenced block, and nothing else after it." } }
 }
 ```
 
@@ -1237,11 +1237,17 @@ The benchmark adds per-problem `repo.checks` and `sandbox` to these files (follo
 ```ts
 const settings = (name: string) => JSON.parse(readFileSync(new URL(`../configs/${name}`, import.meta.url), "utf8")) as Record<string, unknown>;
 
-test("the single-arm settings carry the paper's solver prompt and temperature exactly", () => {
+test("the single-arm settings carry the paper's solver prompt exactly and set no temperature", () => {
   const standard = (settings("paper-lcb-single.json").roles as any).standard;
   assert.equal(standard.systemPrompt, protocol.prompts.solver);
-  assert.equal(standard.temperature, protocol.roles.single.temperature);
+  assert.equal(Object.hasOwn(standard, "temperature"), false);
 });
+
+// The upstream oracle ran a model that does not reason, at the paper's 0.2. Parity adds that one setting, exactly as a user would.
+const withPaperTemperature = (file: Record<string, unknown>) => {
+  const roles = file.roles as any;
+  return { ...file, roles: { ...roles, standard: { ...roles.standard, temperature: protocol.roles.single.temperature } } };
+};
 
 for (const fixture of oracle.cases.filter(({ mode }) => mode === "single")) {
   test("upstream single baseline through pi-standard / " + fixture.id, async (t) => {
@@ -1250,7 +1256,7 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "single")) {
     const seen: { context: Context; options?: SimpleStreamOptions }[] = [];
     const [reply] = fixture.replies;
     faux.setResponses([(context, options) => { seen.push({ context, options }); return toFaux(reply!); }]);
-    const handle = await startRepository("pi-standard", parseConfig({ ...settings("paper-lcb-single.json"), output }), { repo: folder, task: problem, pi });
+    const handle = await startRepository("pi-standard", parseConfig({ ...withPaperTemperature(settings("paper-lcb-single.json")), output }), { repo: folder, task: problem, pi });
     const outcome = await handle.result;
     const [expected] = fixture.expected.requests;
     assert.equal(systemText(seen[0]!.context), expected!.messages[0]!.content);
@@ -1429,10 +1435,10 @@ git commit -m "pi-task-driven: tool-less writing roles return a program that bec
 
 ```bash
 grep -rnE 'publicSamplePolicy|bestOfN|gvs5h-v2|task-driven-raw|single-best-of-n|"single-budgeted"|"single"' \
-  research extensions src/benchmark.ts tests/benchmark*.ts tests/native-benchmark.test.ts tests/variant-settings.test.ts
+  research extensions tests/native-benchmark.test.ts tests/variant-settings.test.ts
 ```
 
-Each hit is a benchmark-side dependency listed in "Benchmark-side dependencies" below. They belong to the follow-up plan. One kind of hit is allowed: condition-id strings in `tests/benchmark-view.test.ts`, which never reach `parseMode`. If anything else prints, report it and stop.
+The benchmark plan's branch is merged into core before this task (its merge point M2). That plan's Task 3 deletes `src/benchmark.ts` and `tests/benchmark*.ts`, so the grep does not name them. Naming a missing path would make grep fail and stop the gate. Any hit is a benchmark-side dependency the follow-up plan missed ("Benchmark-side dependencies" below): report it and stop.
 
 **Step 1: Write the failing test** (append to `tests/task-driven.test.ts` next to line 45)
 
@@ -1613,6 +1619,13 @@ git commit -m "modes: each mode declares the settings and roles it reads and ref
 
 **Files:**
 - Modify: `docs/usage.md:90-106` (modes), `:108-153` (settings table: remove `publicSamplePolicy` at 129; add `roles`, `replyFile`, `repo.checks[].stdin/stdout/ignoreExitCode`; one `maxRounds` row with the per-mode meaning; a column or sentence saying which mode reads which setting, matching `src/modes.ts`), `:155-165` ("Run the paper scaffold" → "Run the paper's LiveCodeBench setup": a folder with the problem text and `solution.py`, `configs/paper-lcb-gvs5h.json` or `configs/paper-lcb-single.json`, per-problem output checks).
+- Modify: `docs/usage.md`, a short section "How Chungus changes your folder" (owner decisions, 2026-12-02). Also fix line 92, "Work starts from the clean `HEAD` snapshot", which is wrong. The section covers:
+  - Chungus edits the folder in place, starting from it as it is, uncommitted work included;
+  - checks run in the folder, like Pi's shell;
+  - versions, rollback and `change.patch` cover only files roles edited, gitignored ones included;
+  - a rollback restores each file as it was just before a role first edited it, so it never deletes your files or undoes what a check wrote;
+  - `change.patch` is measured from the folder as found, so it applies to your original checkout;
+  - each role's reply text is saved under the run's `replies/`.
 - Modify: `README.md` (four modes, and one line saying the paper protocol lives in `src/gvs5h/protocol.json`).
 - Modify: `SPEC.md:21-31`. Add a dated note above the table: the `single`/`gvs5h-v2` arms are now `pi-standard` and `pi-gvs5h` with settings, and parity is in `tests/gvs5h-parity.test.ts` and `tests/paper-parity-pi.test.ts`. Do not rewrite the historical spec.
 - Modify: `extensions/index.ts:390`. The help text "For a reference task, run /chungus --mode gvs5h-v2 --task-file FILE." becomes "For a programming problem, run /chungus in its folder with --config configs/paper-lcb-gvs5h.json."
@@ -1671,7 +1684,10 @@ These apply to the tasks named. Implementers of those tasks must apply them.
 - **Task 7: missing replyFile.** The `shown()` helper must treat a missing `replyFile` as empty. `workspace.read` throws a plain `Error("Repository file does not exist")` with no `code` (`src/pi/workspace.ts`), so catching only `code === "ENOENT"` would throw on the first read.
 - **Task 7: one role lookup.** Use `baseRole(request.role)` (added by Task 6) instead of `request.role.split(":", 1)[0] as PaperRole`.
 - **Task 7: crop limits from data.** `src/verification/public-samples.ts` still crops with the literals 600/400/400. Read `protocol.feedback.crop` there too, so the limits exist once (unless Task 10 has already deleted the file).
+- **Task 7: `settle` writes `replyFile` only for a role without tools** (from the Task 5 review). The paper's code fallback (`extractPython(text)`) can pick up a snippet the worker only quoted. With file tools on, writing `code` to `replyFile` on every reply would overwrite the worker's own edit. Use Task 6's rule: only a writing role without tools writes its reply's code to `replyFile`. `settle` receives `role` for this.
+- **Task 7: port signatures** (from Task 5 as merged). `solution(signal)` takes the run's AbortSignal, because `shown()` may run a git subprocess. `settle(role: ReferenceRole, …)` takes the role type. `candidateRevision` goes up when `settle` reports a change, even when the shown solution file didn't change.
 - **Tasks 6-7: pi-gvs5h and replyFile.** Task 6 exempts pi-gvs5h from the "replyFile unused" refusal because Task 7 makes `replyFile` the solution file the paper loop shows its roles. Between the two tasks, pi-gvs5h accepts `replyFile` without using it. No temporary refusal is added, because both tasks land before `TJ/one-chungus-core` merges.
+- **Task 12: saved replies in the docs** (from Task 2c). `SPEC.md` §9 says full responses are "opt-in" and "redacted". Since Task 2c, role replies are saved by default and verbatim under the run's `replies/`, as the owner decided. Update §9 to match, and add `replies/` to the run-folder list in `docs/usage.md` (around line 104).
 - **Task 12: docs.** Say that providers enforce their own temperature range; Chungus accepts 0-2.
 
 ## Amendment: checks run in the project folder (owner decision, applied 2026-12-02)
@@ -1686,6 +1702,12 @@ The owner decided that checks run "in the project folder: run directly in your f
 
 ## Amendment: temperature and saved replies (owner decisions, 2026-12-02)
 
+- **Temperature is a setting, and it is off by default where the provider recommends against it** (owner, 2026-12-02). OpenAI's reasoning models accept temperature only when reasoning effort is "none" and reject it otherwise. So:
+  - the paper's single-arm settings file (Task 8, `configs/paper-lcb-single.json`) sets **no** temperature;
+  - anyone who wants the paper's 0.2 adds `roles.standard.temperature`;
+  - pi-gvs5h's paper defaults follow the rule below.
+  - Known difference: on a model that doesn't reason, the single arm then sends no temperature while pi-gvs5h sends the paper's.
+
 - **Temperature follows the paper's intent (Task 7).** The paper's code leaves temperature out for its own reasoning models by matching their names. The owner chose the intent, not the name list:
   - a mode's default temperature (the paper's 0.2/0.3/0.4) is left out when Pi's model info has `reasoning: true`;
   - an explicit `roles.<role>.temperature` in settings is always sent;
@@ -1698,6 +1720,33 @@ The owner decided that checks run "in the project folder: run directly in your f
   - The existing `replySha256` stays.
   - Tests: every role session in a faux run has a saved reply whose SHA-256 matches its record.
 - **Provider failure (owner decision, open question 2).** Benchmark plan Task 7 records it as `status.json` `state: "provider_error"`, right after one-plugin Task 2. That is the only place it is built, and this plan adds no separate task for it.
+
+## Amendment: versions cover only the files roles edit (owner decision, 2026-12-02)
+
+**The problem.** The Task 4 code review found it. Since checks now run in the project folder, files they write (reports, coverage, caches) land in the folder. The workspace recorded whole-folder versions, so each check run looked like a new candidate. In a scratch copy, rollback then failed: either "outside the write policy", or "Restored candidate does not match its checkpoint". `pi-single-budgeted` also made twice the repair calls.
+
+**What other harnesses do.** The owner asked to do what popular harnesses do:
+- Claude Code's checkpoints track only edits made through its file tools. Changes made by shell commands are not tracked or undone.
+- Aider commits only the files it edited, and its undo reverts only its own commit.
+- Codex CLI snapshots the whole tree, but its undo is reported experimental.
+
+**The rule (Task 4b, done in the Task 4 worktree before Task 4 merges).**
+- A version is the starting folder, plus the current content of every path a role changed through the workspace (`write`, `remove`, `replyFile`).
+- Files written by checks, or by anything else, are not part of a version. Chungus leaves them in the folder as they are.
+- What this means for each operation:
+  - `patch()` returns the version and its diff; there is no separate `checkpoint()` (as built).
+  - `restoreCheckpoint(version)` restores only role-changed paths. It never touches a check's files, so it never needs the write policy for them.
+  - The diff is measured from the folder as found (see "Patch base" below).
+  - The candidate digest comes from it, so a check that writes files never creates a new candidate.
+- **Edge case.** A check that rewrites a file a role edited (a formatter, say) changes that file's content, and so the next version. This is the same caveat Claude Code documents.
+- **The checkpoint is the version the checks judged.** That is the tree behind the digest taken before the checks ran, not a fresh read afterwards. Otherwise a formatter-style check makes rollback fail with "Restored candidate does not match its checkpoint" (found in the Task 4 review).
+- **Ignored files** (owner, 2026-12-02: "Track them"). A role's edit to a path the ignore rules exclude (`.env.local`, a build output) is part of the version, the patch and rollback, as in Claude Code. The write policy is unchanged. Files that checks write stay untracked whether ignored or not.
+- **First-edit base** (as Claude Code backs up a file before its first edit). On a role's first write or remove of any path, the path as the folder has it then (content or absent) becomes that path's rollback base. A rollback therefore never deletes a user's existing file and never undoes a check's change.
+- **Patch base** (owner, 2026-12-02: "Folder as found"). `patch()` and the candidate digest measure against the folder as Chungus found it, so `change.patch` always applies to the original checkout. If a check changed a file before a role edited it, that earlier change is in the patch for that file too.
+- **Tests:**
+  - A fixture check that writes a timestamped, non-ignored file inside `allowedPaths` and another outside them. Rollback works in `pi-task-driven`. `pi-single-budgeted` makes the expected number of calls. Both files stay in the folder. The patch has only the role's edit.
+  - A role-edited file that a check rewrites is part of the next version.
+  - Starting from uncommitted work still works. The start version is the folder as it was found.
 
 ## Open questions for the owner
 

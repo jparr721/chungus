@@ -2,12 +2,12 @@ import { randomUUID } from "node:crypto";
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentEvent, AgentInitialState, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { clampThinkingLevel, getSupportedThinkingLevels, retryDelayMs } from "@earendil-works/pi-ai";
-import type { Api, AssistantMessageEventStream, Context, Model, StopReason } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEventStream, Context, Model, StopReason } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { forRole } from "../config.ts";
 import type { ModelPolicy, ModelSpec } from "../config.ts";
 import { estimateRequestTokens, fitContextWindow } from "../context.ts";
-import { describePiReply, redactCredentials } from "../decision.ts";
+import { describePiReply, redactCredentials, replyText } from "../decision.ts";
 import { abortableDelay, isTransientFailure, PI_RECOVERY } from "../provider-recovery.ts";
 import type { ProviderRecovery } from "../provider-recovery.ts";
 import type { RunContext } from "../run.ts";
@@ -256,19 +256,23 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
         return new Promise<AssistantMessageEventStream>((resolve, reject) => {
           settlement = run.dispatch(input.role, async () => {
             signal.throwIfAborted();
+            let message: AssistantMessage;
             try {
               const stream = selected.stream(model, projected, { ...options, signal, ...temperature,
                 ...(disableRetries || input.projectContext ? { maxRetries: 0 } : {}),
                 ...(changed ? { disableContinuation: true } : {}) });
               resolve(stream);
-              return await stream.result();
+              message = await stream.result();
             } catch (error) {
               signal.throwIfAborted();
               const detail = error instanceof Error && error.message ? `: ${redactCredentials(error.message)}` : "";
               throw new Error(`Pi model request failed${detail}`);
             }
-          }, (message) => ({ ...describePiReply(message, model.cost), requestedThinkingLevel: selected.thinkingLevel,
-            ...requestedTemperature,
+            // Every reply with text is saved for reading after the run, settled or not. Failing to save it fails the run.
+            const text = replyText(message);
+            return { message, replyPath: text ? await run.store.reply(input.role, text) : undefined };
+          }, ({ message, replyPath }) => ({ ...describePiReply(message, model.cost), requestedThinkingLevel: selected.thinkingLevel,
+            ...requestedTemperature, ...(replyPath === undefined ? {} : { replyPath }),
             // A provider stream that did not settle (failed, aborted, or deferred and never resolved) is
             // infrastructure, not a successfully graded model budget cutoff.
             transportFailure: !settled(message.stopReason) })).then(() => {}, (error: unknown) => {
@@ -315,8 +319,7 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
         const detail = reply?.role === "assistant" && reply.errorMessage ? `: ${redactCredentials(reply.errorMessage)}` : "";
         throw new Error(`Pi role did not settle with a usable response${reason}${detail}`);
       }
-      return { text: reply.content.flatMap((content) => content.type === "text" ? [content.text] : []).join(""),
-        stopReason: reply.stopReason };
+      return { text: replyText(reply), stopReason: reply.stopReason };
     } catch (error) {
       failure = { error };
       throw error;

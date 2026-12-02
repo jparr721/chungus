@@ -2,7 +2,6 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import type { RepositoryArchive } from "../pi/workspace.ts";
 
 // Output is never a reason to stop a program. Each stream keeps its first and last bytes
 // (the check runner marker is at the start, failure summaries at the end) to bound memory.
@@ -40,6 +39,12 @@ class RetainedOutput {
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const IMAGE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}$/;
 const CONTAINER_ID = /^[0-9a-f]{64}$/;
+
+/** A streamed input of known length, such as a repository tar. */
+export interface RepositoryArchive {
+  readonly byteLength: number;
+  chunks(): AsyncIterable<Buffer>;
+}
 
 export interface OciOptions {
   image: string;

@@ -14,7 +14,7 @@ import { protocol } from "../reference/protocol.ts";
 import { BudgetExhausted, isBudgetStop, startRun, UnsupportedRun } from "../run.ts";
 import type { RunContext } from "../run.ts";
 import { assertOutside, atomicWrite, defaultRepositoryOutput, sha256 } from "../storage/runs.ts";
-import { createRepositoryChecker } from "../verification/repository.ts";
+import { runCheck } from "../verification/repository.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
 import { createPiRoleRunner, sessionForRole } from "./session.ts";
 import type { PiSession, RoleReply, RoleSessionInput, RunRole } from "./session.ts";
@@ -24,7 +24,6 @@ import { accessPolicy, openRepository, resolveRepository } from "./workspace.ts"
 import type { RepositorySource } from "./workspace.ts";
 
 export type RepositoryMode = Extract<Mode, `pi-${string}`>;
-type RepositoryChecker = ReturnType<typeof createRepositoryChecker>;
 
 interface RepositoryOptions {
   readonly repo: string;
@@ -90,13 +89,12 @@ function gateStatus(checks: readonly RepoCheckResult[]): "unverified" | "pass" |
 }
 
 export async function startRepository(mode: RepositoryMode, config: Config, options: RepositoryOptions) {
+  if (config.sandbox) throw new Error(`Setting sandbox is not used by mode ${mode}: repository checks run in the project folder`);
   // Without a settings file Chungus works like Pi: any file, nothing protected, no checks.
   const policy = config.repo ?? defaultRepoPolicy;
   const pi = options.pi;
   if (!options.task.trim()) throw new Error("Provide a repository task");
   checkReplySettings(mode, config, policy);
-  const checker = config.sandbox ? createRepositoryChecker(config.sandbox) : undefined;
-  if (policy.checks.length && !checker) throw new UnsupportedRun("Repository checks require a configured OCI sandbox");
   const source = await resolveRepository(options.repo);
   if (options.expectedBaseCommit !== undefined && source.base !== options.expectedBaseCommit) throw new Error("Repository base does not match frozen task");
   const output = await repositoryOutput(config, source.root);
@@ -107,7 +105,7 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
     try {
       const research = config.research;
       const rank = research && mode === "pi-task-driven" ? createDecisionRanker(pi, context, research.decision) : undefined;
-      return await runRepository(mode, context, source, config, policy, options.task, checker, pi,
+      return await runRepository(mode, context, source, config, policy, options.task, pi,
         createPiRoleRunner(pi, context, config.models, true), rank);
     } finally {
       await rm(join(context.store.attempt, "workspace"), { recursive: true, force: true });
@@ -116,7 +114,7 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
 }
 
 async function runRepository(mode: RepositoryMode, context: RunContext, source: RepositorySource, config: Config,
-  policy: RepoPolicy, task: string, checker: RepositoryChecker | undefined, pi: PiSession, runRole: RunRole, rank?: DecisionRanker) {
+  policy: RepoPolicy, task: string, pi: PiSession, runRole: RunRole, rank?: DecisionRanker) {
   const workspace = await openRepository(source, join(context.store.attempt, "workspace"), policy);
   const rollbackEnabled = (mode === "pi-task-driven" || mode === "pi-single-budgeted") && config.research?.rollback !== false;
   const research = mode === "pi-task-driven" ? config.research : undefined;
@@ -136,7 +134,9 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   let baselineDigest: string | undefined;
   let evidence: readonly RepoCheckResult[] = [];
   let checkedDigest: string | undefined;
-  let lastPublicValidDigest: string | undefined;
+  /** The last candidate whose checks passed, exactly as they judged it: rollback returns to its version, even when a
+   * check then rewrote a file the role changed. */
+  let lastPublicValid: Awaited<ReturnType<typeof workspace.patch>> | undefined;
   let slotToolCalls = 0;
   let lastModelReply: { role: string; replySha256: string } | undefined;
 
@@ -154,21 +154,19 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   function ledger(phase: string) { return writeLedger(phase, { plan, notes, tasks }); }
 
   async function runChecks(label: "baseline" | "candidate", digest: string): Promise<readonly RepoCheckResult[]> {
-    if (!checker || !policy.checks.length) return [];
-    const archive = await workspace.archive();
+    if (!policy.checks.length) return [];
     const results: RepoCheckResult[] = [];
     for (const check of policy.checks) {
       context.signal.throwIfAborted();
-      results.push(await checker(archive, check, context.signal));
+      results.push(await runCheck(workspace.directory, check, context.signal));
     }
     const receipt = label === "baseline" ? "baseline.json" : (++receiptNumber + "-" + digest + ".json");
     await mkdir(receiptsDirectory, { recursive: true, mode: 0o700 });
     await atomicWrite(join(receiptsDirectory, receipt), JSON.stringify({ label, candidateDigest: digest, results }, null, 2) + "\n");
     context.store.event("repository_checks", { label, candidateDigest: digest, receipt: "verification/" + receipt,
       gates: results.map(({ id, status, exitCode, elapsedMs }) => ({ id, status, exitCode, elapsedMs })) });
-    if (results.some(({ status }) => status === "infrastructure_error")) {
-      throw new UnsupportedRun("Repository verification could not run in the configured sandbox");
-    }
+    const failed = results.find(({ status }) => status === "infrastructure_error");
+    if (failed) throw new UnsupportedRun(`Repository check ${failed.id} could not run: ${failed.output}`);
     return results;
   }
 
@@ -197,23 +195,22 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
         ? baseline : await runChecks("candidate", candidate.digest);
       checkedDigest = candidate.digest;
     }
-    if (candidate.files.length && gateStatus(evidence) === "pass" && lastPublicValidDigest !== candidate.digest) {
-      if (rollbackEnabled) await workspace.checkpoint();
+    if (candidate.files.length && gateStatus(evidence) === "pass" && lastPublicValid?.digest !== candidate.digest) {
       await atomicWrite(join(candidateDirectory, "last-public-valid.json"), JSON.stringify({
         candidateSha256: candidate.digest, changedFiles: candidate.files,
       }, null, 2) + "\n");
-      lastPublicValidDigest = candidate.digest;
+      lastPublicValid = candidate;
       context.store.event("repository_candidate_promoted", { candidateSha256: candidate.digest });
     }
   }
 
   async function restorePublicValid(): Promise<boolean> {
-    const from = committed?.digest, target = lastPublicValidDigest;
-    if (!rollbackEnabled || !from || !target || from === target || checkedDigest !== from || gateStatus(evidence) !== "fail") return false;
+    const from = committed?.digest, target = lastPublicValid;
+    if (!rollbackEnabled || !from || !target || from === target.digest || checkedDigest !== from || gateStatus(evidence) !== "fail") return false;
     context.signal.throwIfAborted();
-    await workspace.restoreCheckpoint();
-    await checkCandidate("rollback", target);
-    context.store.event("repository_candidate_restored", { fromCandidateSha256: from, candidateSha256: target, verification: gateStatus(evidence) });
+    await workspace.restoreCheckpoint(target.version);
+    await checkCandidate("rollback", target.digest);
+    context.store.event("repository_candidate_restored", { fromCandidateSha256: from, candidateSha256: target.digest, verification: gateStatus(evidence) });
     return true;
   }
 
@@ -250,9 +247,8 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
       }
     }, policy.checks.map(({ id }) => id), async (id, cancellation) => {
       const selection = policy.checks.find((check) => check.id === id);
-      if (!selection || !checker) throw new Error("Check ID is outside the configured capability list");
-      const verdict = await checker(await workspace.archive(), selection,
-        cancellation ? AbortSignal.any([signal, cancellation]) : signal);
+      if (!selection) throw new Error("Check ID is outside the configured capability list");
+      const verdict = await runCheck(workspace.directory, selection, cancellation ? AbortSignal.any([signal, cancellation]) : signal);
       return { id: verdict.id, status: verdict.status, exitCode: verdict.exitCode };
     }, useContext && contextPolicy?.retrieve ? {
       get(id) {
@@ -450,16 +446,16 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     if (!isBudgetStop(error, context.signal)) throw error;
     const message = error instanceof Error ? error.message : "Budget exhausted";
     // All arms submit their last settled candidate. The optional rollback policy may select an earlier public-valid revision.
-    if (rollbackEnabled && lastPublicValidDigest && lastPublicValidDigest !== (partial ?? committed)?.digest) {
-      const patch = await readFile(join(candidateDirectory, "revisions", lastPublicValidDigest + ".patch"), "utf8");
-      if (sha256(patch) !== lastPublicValidDigest) throw new Error("Public-valid checkpoint hash mismatch");
+    if (rollbackEnabled && lastPublicValid && lastPublicValid.digest !== (partial ?? committed)?.digest) {
+      const patch = await readFile(join(candidateDirectory, "revisions", lastPublicValid.digest + ".patch"), "utf8");
+      if (sha256(patch) !== lastPublicValid.digest) throw new Error("Public-valid checkpoint hash mismatch");
       const last = JSON.parse(await readFile(join(candidateDirectory, "last-public-valid.json"), "utf8")) as {
         candidateSha256: string; changedFiles: string[];
       };
-      if (last.candidateSha256 !== lastPublicValidDigest) throw new Error("Public-valid checkpoint identity mismatch");
+      if (last.candidateSha256 !== lastPublicValid.digest) throw new Error("Public-valid checkpoint identity mismatch");
       await atomicWrite(join(candidateDirectory, "change.patch"), patch);
-      context.store.event("repository_checkpoint_exported", { candidateSha256: lastPublicValidDigest, reason: "budget_exhausted", historical: true });
-      throw new BudgetExhausted(message, { candidateSha256: lastPublicValidDigest, changedFiles: last.changedFiles, verification: "pass" });
+      context.store.event("repository_checkpoint_exported", { candidateSha256: lastPublicValid.digest, reason: "budget_exhausted", historical: true });
+      throw new BudgetExhausted(message, { candidateSha256: lastPublicValid.digest, changedFiles: last.changedFiles, verification: "pass" });
     }
     const candidate = partial ?? committed;
     if (candidate?.files.length) {

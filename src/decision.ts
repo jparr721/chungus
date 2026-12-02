@@ -77,7 +77,7 @@ function classifierScores(reply: ClassifierResult, candidates: readonly Decision
 
 function chatScores(reply: AssistantMessage, candidates: readonly DecisionCandidate[]): DecisionScores | undefined {
   if (reply.stopReason !== "stop" || !Array.isArray(reply.content)) return;
-  const text = reply.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("").trim();
+  const text = replyText(reply).trim();
   try { return exactScores(JSON.parse(text) as unknown, candidates); }
   catch { return; }
 }
@@ -134,6 +134,11 @@ export function describeUsage(usage?: Usage, catalog?: ModelCost, price?: PriceR
 export function redactCredentials(text: string): string {
   return text.replace(/\b(sk|pk|rk)-[A-Za-z0-9_*.-]+/g, "$1-[redacted]")
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [redacted]").slice(0, 500);
+}
+
+/** An assistant message's text parts, untrimmed. */
+export function replyText(message: AssistantMessage): string {
+  return message.content.flatMap((content) => content.type === "text" ? [content.text] : []).join("");
 }
 
 export function describePiReply(message: AssistantMessage, catalogCost?: ModelCost, price?: PriceRates): Record<string, unknown> {

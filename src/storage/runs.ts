@@ -73,6 +73,17 @@ export function json(value: unknown): string {
   return JSON.stringify(value, null, 2) + "\n";
 }
 
+/** Saved replies are numbered with at least this many digits, so a folder listing shows them in order. */
+const REPLY_SEQUENCE_DIGITS = 6;
+
+/** A name as part of a file name that is valid on macOS, Linux and Windows: each character other than A-Z,
+ * a-z, 0-9, ".", "_" and "-" becomes its UTF-8 bytes in percent-encoding. `worker:1` becomes `worker%3A1`,
+ * and decodeURIComponent gives the name back. */
+function fileSafe(name: string): string {
+  return name.replace(/[^A-Za-z0-9._-]/gu, (character) =>
+    [...Buffer.from(character, "utf8")].map((byte) => `%${byte.toString(16).toUpperCase().padStart(2, "0")}`).join(""));
+}
+
 function runPath(output: string, id: string): string {
   if (!/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(id)) throw new Error("Invalid run ID");
   return resolve(output, id);
@@ -84,6 +95,7 @@ export class RunStore {
   readonly directory: string;
   readonly attempt: string;
   status: RunStatus;
+  #replies = 0;
 
   private constructor(directory: string, id: string, mode: Mode) {
     this.directory = directory;
@@ -169,6 +181,19 @@ export class RunStore {
 
   get cancelRequested(): boolean {
     return existsSync(join(this.directory, "cancel"));
+  }
+
+  /** Save a model reply's text as `replies/<sequence>-<role>.txt` in the run directory, numbered in the order
+   * replies arrive, and return that path relative to the run directory. A failure says which file. */
+  async reply(role: string, text: string): Promise<string> {
+    const path = `replies/${String(++this.#replies).padStart(REPLY_SEQUENCE_DIGITS, "0")}-${fileSafe(role)}.txt`;
+    try {
+      await mkdir(join(this.directory, "replies"), { recursive: true, mode: 0o700 });
+      await atomicWrite(join(this.directory, path), text);
+    } catch (error) {
+      throw new Error(`Could not save the ${role} reply to ${path}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return path;
   }
 
   /** Where the attempt's content-addressed store keeps the artifact with this SHA-256 (the ledger's store). */

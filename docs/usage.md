@@ -103,11 +103,11 @@ The experimental `--mode pi-task-driven` uses a validated dependency graph and c
 
 Ledger snapshots and retained observations preserve exact content in `attempts/initial/artifacts/ledger`, addressed by SHA-256. Candidate events record their parent digest, and `candidate/last-public-valid.json` references the latest changed patch with passing public checks. Task-driven rollback restores, hash-checks and re-verifies that workspace checkpoint after a regression, reopening later task reports; the outcome remains incomplete. Every mode can submit its last settled candidate when a budget expires; task-driven and budgeted single-role modes may retain an earlier public-valid checkpoint when rollback is enabled. Submitted artifacts have an explicit digest verified before grading; infrastructure-error or cancelled runs are not graded from incidental files. Without configured checks, candidates are unverified, not public-valid.
 
-Use `/chungus-cancel` to stop a run. The status, inspection and cancellation commands accept `RUN_ID --output DIR` for runs in a custom output directory. Repository artifacts default to `~/.cache/chungus/runs` and stay outside the source checkout. Repository checks run in a local OCI sandbox using a preloaded image pinned by digest.
+Use `/chungus-cancel` to stop a run. The status, inspection and cancellation commands accept `RUN_ID --output DIR` for runs in a custom output directory. Repository artifacts default to `~/.cache/chungus/runs` and stay outside the source checkout. Repository checks run directly in the project folder, the way Pi's shell runs commands. Candidates, rollback and the patch cover only the files Chungus's roles write or remove; files a check writes stay in the folder as the check left them.
 
 ## Configure an experiment
 
-Start with [configs/research.json](../configs/research.json), which uses the host's selected model, deterministic policies and no auxiliary model calls. Supply your repository's actual paths, named public checks and OCI image; the example deliberately has no checks. Use an explicit configuration path outside the target checkout, so the source remains clean.
+Start with [configs/research.json](../configs/research.json), which uses the host's selected model, deterministic policies and no auxiliary model calls. Supply your repository's actual paths and named public checks; the example deliberately has no checks. Use an explicit configuration path outside the target checkout, so the source remains clean.
 
 ```text
 /chungus --mode pi-task-driven --config /path/to/research.json --live --allow-private-repo -- Fix the task
@@ -131,7 +131,7 @@ Start with [configs/research.json](../configs/research.json), which uses the hos
 | `timeoutMs`, `repo.roleTimeoutMs`, `repo.checks[].timeoutMs` | Optional wall-clock deadlines. Unset means none: a run, role or check continues until it finishes |
 | `repo.maxToolCallsPerRole`, `repo.maxToolCallsPerSlot` | Optional tool-call budgets. Unset means none |
 
-Repository workspaces have no file-count, file-size or tree-size limits, and keep symlinks and submodules as read-only entries. The check sandbox isolates programs (no network, read-only image, unprivileged user, no capabilities) but sets no process, file, memory, storage or CPU limits.
+Repository workspaces have no file-count, file-size or tree-size limits, and keep symlinks and submodules as read-only entries. Checks run with your environment and set no process, file, memory, storage or CPU limits; files a check leaves in the folder stay there.
 
 The `research` policies apply to task-driven modes, except rollback also applies to budgeted single-role controls. Tool-observation compaction and the explicit recall tool apply to repository agents; raw-code roles use handoff selection and automatic retrieval. The implementation logic lives in `src/pi/task-driven.ts`, `src/context.ts`, and `src/decision.ts`; configure those policies independently before changing code. For model-guided context selection, for example, set these fields within the research config (replace the provider and ID with an available Pi **classifier** model):
 
