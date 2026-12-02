@@ -1615,6 +1615,13 @@ export async function loadConfig(path: string | undefined, mode?: Mode): Promise
 
 `src/application.ts:46` becomes `const loaded = await loadConfig(configuredPath, mode);`. Make `writingRoles` in `repository.ts` read `modeRoles`, so the role lists exist once: it keeps its own subset (the writers) and asserts each one is in `modeRoles[mode]`.
 
+**Amendment (implementation):** an empty object is not a setting the mode ignores when it sits on the way to a setting the mode reads. `{"repo": {}}` for pi-gvs5h, `{"research": {}}` for pi-single-budgeted and `{"roles": {}}` are accepted, as `parseConfig` accepted them. An empty object at path P is read when P is a prefix of a pattern's fixed parts, or a wide pattern's fixed parts are a prefix of P. The role check runs only when the path reaches a role name. `{"research": {}}` for pi-standard is still refused, because that mode reads nothing under `research`.
+
+**Amendments (Task 11 review):**
+- **Role instances.** A key with an instance (`role:x`) is accepted only for the instances the mode creates: `worker:<number>` in pi-gvs5h (`src/gvs5h/prompts.ts`) and pi-task-driven (`src/pi/task-driven.ts`), and `standard:repair-<n>`/`standard:review-<n>` in pi-single-budgeted (`src/pi/repository.ts`). pi-standard creates none. `src/modes.ts` holds that table next to `modeRoles`. Any other instance is refused at its key, for example `Setting roles.standard:review-2 is not used by mode pi-standard`.
+- **Parse first.** `loadConfig` runs `parseConfig` before the refusal, so an unknown setting gets "Unknown config field" and a bad value gets its value error, never "not used by mode".
+- **One rule, one place.** `checkReplySettings` no longer special-cases pi-task-driven's `standard` without entry routing (added in Task 9's review). For any user, `launch` refuses `roles.standard` first, so that rule decided nothing.
+
 **Step 4: Run and confirm it passes**
 
 Run: `node --experimental-strip-types --test tests/modes.test.ts tests/application.test.ts` → PASS.
@@ -1785,6 +1792,7 @@ The owner, 2026-12-02: when something is still unsure after reading the paper an
 1. **Validate the failed plain-check line?** It is listed under "Unvalidated model-facing wording". Settling it needs a paid paired test, which the owner must approve. Meanwhile the plan's line is in place, marked unvalidated.
 2. **The wording draft's other questions** (`f5f16f5`): domain words, the `### CODE` slot, "write a FRESH solution" with no rollback, and the cut-off line. Meanwhile pi-gvs5h stays verbatim.
 3. **pi-task-driven's default system prompt for tool-less writers.** Without a `systemPrompt` setting, a tool-less worker gets pi-task-driven's default host prompt ("…Return the requested JSON object without a code fence."), which contradicts `TOOL_LESS_WORK`'s fenced program. Two directions: change the default prompt for tool-less writers, or leave it and rely on `configs/lcb-task-driven-raw.json`. Either way it is model-facing wording. Meanwhile that settings file gives consistent prompts.
+4. **`repo.maxToolCallsPerSlot` is a whole-run total under a name that says otherwise.** It has been there since the first commit (`3751137`). "Slot" is defined nowhere (SPEC.md and PLAN.md never use the word). The counter is set once per run and counts every role's tool calls (`src/pi/repository.ts:175, 273-281`). Two directions: rename it to what it does (settings files that set it would then be refused as unknown), or keep the name. Meanwhile the docs describe what it does: one budget for all of a run's roles together (Task 12 review).
 
 ## Open questions for the owner (all answered; see "Owner decisions")
 

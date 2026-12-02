@@ -42,7 +42,7 @@ export async function launch(args: readonly string[], environment: {
   const mode = parseMode(values.mode ?? environment.defaultMode);
   const fromCwd = (path?: string) => path ? resolve(environment.cwd, path) : undefined;
   const configuredPath = fromCwd(values.config ?? environment.defaultConfig);
-  const loaded = await loadConfig(configuredPath);
+  const loaded = await loadConfig(configuredPath, mode);
   const output = fromCwd(values.output ?? (loaded.output !== "runs" ? loaded.output : undefined));
   const config = { ...loaded, output: output ?? "runs" };
   const pi = environment.pi ? resolvePiSession(environment.pi, loaded.models?.default) : undefined;

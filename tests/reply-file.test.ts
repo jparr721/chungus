@@ -155,10 +155,8 @@ test("a blank program changes nothing, and cannot erase a program", async () => 
   assert.match(erased.patch, /\+value=GOOD/);
 });
 
-test("pi-task-driven: replyFile for a tool-less standard role is refused unless entry routing can run that role", async () => {
+test("pi-task-driven: with entry routing, a tool-less standard role writes its reply to replyFile", async () => {
   const settings = { replyFile: "src/value.txt", roles: { standard: { tools: false } } };
-  await assert.rejects(fixture.run("pi-task-driven", { settings }, []),
-    /replyFile is not used by mode pi-task-driven while every writing role has tools/);
   const routing = research({ scheduler: { entryRouting: true }, decision: judge });
   const run = await fixture.run("pi-task-driven", { settings, research: routing,
     score: (purpose, { id }) => purpose === "entry_route" && id === "standard" ? 0.9 : 0.1 }, [say("```\nvalue=GOOD\n```")]);
