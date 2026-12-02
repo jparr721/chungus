@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
@@ -27,7 +28,7 @@ async function withUserConfig(t: TestContext, files: Readonly<Record<string, str
 
 test("files Pi's find and grep skip are not listed but stay readable, and a role's edits to them are part of the version", async t => {
   await withUserConfig(t, { ".config/git/ignore": "*.global\n" });
-  const { source, store, git } = await project(t, { ".gitignore": "build/\n*.tmp\n", "src/value.txt": "original\n" });
+  const { root, source, store, git } = await project(t, { ".gitignore": "build/\n*.tmp\n", "src/value.txt": "original\n" });
   await writeFiles(source, { "build/out.js": "line 1\nline 2\nline 3\n", "src/scratch.tmp": "scratch\n", "excluded.dat": "excluded\n",
     "notes.global": "global\n", "src/new.txt": "untracked\n" });
   await writeFile(join(source, ".git", "info", "exclude"), "excluded.dat\n", { flag: "a" });
@@ -46,11 +47,17 @@ test("files Pi's find and grep skip are not listed but stay readable, and a role
   await workspace.write("src/value.txt", "edited\n");
   // A check writes an ignored file of its own.
   await writeFiles(source, { "build/check.log": "check output\n" });
+  // The patch is measured from the folder as found, which, as Git records it, has no ignored files: the edited file is
+  // added whole, the removed one is left out, and the patch applies to a fresh clone of the original commit.
   const patch = await workspace.patch();
-  assert.deepEqual(patch.files, ["build/next.js", "build/out.js", "notes.global", "src/value.txt"]);
-  assert.match(patch.text, /^ line 1\n-line 2\n\+line two\n line 3\n/m, "the patch shows only the role's change to a file it found");
-  assert.match(patch.text, /^deleted file mode 100644\n[^\n]*\n--- a\/notes\.global\n\+\+\+ \/dev\/null\n@@ -1 \+0,0 @@\n-global\n/m);
+  assert.deepEqual(patch.files, ["build/next.js", "build/out.js", "src/value.txt"]);
+  assert.match(patch.text, /^new file mode 100644\n[^\n]*\n--- \/dev\/null\n\+\+\+ b\/build\/out\.js\n@@ -0,0 \+1,3 @@\n\+line 1\n\+line two\n\+line 3\n/m);
   assert.match(patch.text, /^new file mode 100644\n[^\n]*\n--- \/dev\/null\n\+\+\+ b\/build\/next\.js\n@@ -0,0 \+1 @@\n\+rebuilt\n/m);
+  const clone = join(root, "clone");
+  git("clone", "--quiet", source, clone);
+  await writeFile(join(root, "role.patch"), patch.text);
+  execFileSync("git", ["-C", clone, "apply", "--", join(root, "role.patch")]);
+  for (const file of patch.files) assert.equal(await readFile(join(clone, file), "utf8"), await readFile(join(source, file), "utf8"), file);
 
   await workspace.restoreCheckpoint(start.version);
   const restored = await workspace.patch();

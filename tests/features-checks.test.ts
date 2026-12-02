@@ -93,9 +93,9 @@ test("rollback returns to the exact version the checks passed, even when every c
   const candidates = single.of("repository_candidate");
   assert.deepEqual(candidates.map(({ role }) => role), ["standard", "standard:review-2", "standard:repair-3", "rollback"]);
   assert.equal(candidates[3]!.candidateSha256, candidates[0]!.candidateSha256);
-  // The baseline check formatted value.txt before the role's first edit, so that is the file the patch starts from.
-  assert.match(single.patch, /^-value=BASE\n-# formatted\n\+value=GOOD\n/m);
-  assert.doesNotMatch(single.patch, /^\+# formatted/m, "the patch is the version the checks passed, before the formatter ran");
+  // The baseline check formatted value.txt before the role's first edit; the patch is still measured from the file as found.
+  assert.match(single.patch, /^-value=BASE\n\+value=GOOD\n/m);
+  assert.doesNotMatch(single.patch, /formatted/, "the patch is the version the checks passed, before the formatter ran");
   assert.equal(await value(), "value=GOOD\n# formatted\n", "the rollback's own check run formatted the file again");
 
   const run = await fixture.run("pi-task-driven", { checks: true, checkFormats: true,
@@ -103,8 +103,8 @@ test("rollback returns to the exact version the checks passed, even when every c
   assert.equal(run.summary.termination, "rolled_back", JSON.stringify(run.summary));
   assert.equal(run.summary.verification, "pass");
   assert.equal(run.of("repository_candidate_restored").length, 1);
-  assert.match(run.patch, /^-value=BASE\n-# formatted\n\+value=GOOD\n/m);
-  assert.doesNotMatch(run.patch, /^\+# formatted/m);
+  assert.match(run.patch, /^-value=BASE\n\+value=GOOD\n/m);
+  assert.doesNotMatch(run.patch, /formatted/);
   assert.equal(await value(), "value=GOOD\n# formatted\n");
 });
 

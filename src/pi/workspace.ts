@@ -45,7 +45,8 @@ export interface RepositoryWorkspace {
   /** Put the paths written or removed through this workspace back as `version`, one a patch was taken from, has them;
    * nothing else in the folder changes. */
   restoreCheckpoint(version: Version): Promise<void>;
-  /** The diff from the folder as Chungus found it to the current version, which it names so rollback can return to it. */
+  /** The diff from the folder as Chungus found it to the current version's changes: each path written or removed through
+   * this workspace that differs from its base. It names the version so rollback can return to it. */
   patch(): Promise<{ readonly text: string; readonly digest: string; readonly files: readonly string[]; readonly version: Version }>;
 }
 
@@ -336,8 +337,9 @@ type VersionRecord = ReturnType<typeof versionRecord>;
  * reports and caches a check writes, stay in the folder and are never part of a version, rolled back or in the patch.
  * A check that rewrites a file Chungus changed (a formatter, say) does change that file's next version. Like Claude
  * Code, Chungus keeps each path as it was just before its first edit, file or nothing, whatever wrote it (an ignored
- * file, or a check): that is the path's base in the starting version, so the patch shows only Chungus's changes and
- * rollback never undoes a check's.
+ * file, or a check): that is the path's base in the starting version rollback works from, so rollback never undoes a
+ * check's change. The patch is measured from the folder as found instead, so it applies to the original checkout: a
+ * changed path shows everything since the folder was found, and a path back at its base is left out.
  *
  * What Chungus sees follows Pi's own tools. Like Pi's read, any file in the folder can be read, ignored files and
  * .git included. Like Pi's find and grep, listings leave out what .gitignore files, the repository's info/exclude
@@ -433,12 +435,17 @@ export async function openRepository(
     return built;
   }
 
+  /** The row of each path written or removed through this workspace as the folder has it now. */
+  async function changedRows(): Promise<Map<string, string>> {
+    const rows = new Map<string, string>();
+    for (const path of changed.keys()) rows.set(path, await folderRow(path));
+    return rows;
+  }
+
   /** The current version: the start, with each path written or removed through this workspace as the folder has it now.
    * Whatever else changed the folder, such as a check writing reports, is left out. */
-  async function current(): Promise<string> {
-    const rows: string[] = [];
-    for (const path of changed) rows.push(await folderRow(path));
-    return overlay(start, rows);
+  async function current(rows?: ReadonlyMap<string, string>): Promise<string> {
+    return overlay(start, [...(rows ?? await changedRows()).values()]);
   }
 
   /** A version's tree with the bases recorded since it was taken, so that, measured against the start as it is now, it
@@ -457,7 +464,7 @@ export async function openRepository(
       start = based;
       bases.push(row);
     }
-    changed.add(name);
+    changed.set(name, row);
   }
 
   async function difference(from: string, to: string): Promise<Change[]> {
@@ -597,12 +604,15 @@ export async function openRepository(
     return next;
   }
 
-  /** The starting version: the folder as found, with the base of each path recorded since (see edit). */
+  /** The folder as Chungus found it, which every patch is measured from, so a patch applies to the original checkout. */
+  let original: string;
+  /** The starting version rollback works from: the folder as found, with the base of each path recorded since (see edit). */
   let start: string;
-  /** The index row of each base, in the order they were recorded. */
+  /** The index row of each base that changed the start, in the order they were recorded. */
   const bases: string[] = [];
-  /** Every path written or removed through this workspace: the only paths in which versions differ from the start. */
-  const changed = new Set<string>();
+  /** Every path written or removed through this workspace, with its base row: the only paths in which versions differ
+   * from the start. */
+  const changed = new Map<string, string>();
   try {
     await git(dirname(gitDir), ["init", "--quiet", "--bare", "--template=",
       "--object-format=" + (actual.base.length === 64 ? "sha256" : "sha1"), "--", gitDir]);
@@ -635,7 +645,7 @@ export async function openRepository(
       tracked = gitPathRows(await record.run(["check-ignore", "--no-index", "-z", "--stdin"],
         { input: Buffer.from(committed.join("\0") + "\0"), accept: [1] }));
     }
-    start = (await snapshot()).tree;
+    original = start = (await snapshot()).tree;
   } catch (error) {
     await rm(gitDir, { recursive: true, force: true });
     throw error;
@@ -702,20 +712,24 @@ export async function openRepository(
     },
     async patch() {
       return serial(async () => {
-        const tree = await current();
-        const changes = await difference(start, tree);
+        const rows = await changedRows();
+        const version = { tree: await current(rows), bases: bases.length };
+        // Measured from the folder as found: each changed path the role left different from its base, as it is now. A path
+        // back at its base holds only what something else did, which no patch includes.
+        const tree = await overlay(original, [...rows].flatMap(([path, row]) => row === changed.get(path) ? [] : [row]));
+        const changes = await difference(original, tree);
         const files = changes.map(({ path }) => path).sort();
-        if (!files.length) return { text: "", digest: createHash("sha256").digest("hex"), files, version: { tree, bases: bases.length } };
+        if (!files.length) return { text: "", digest: createHash("sha256").digest("hex"), files, version };
         const binaryPaths: string[] = [];
         for (const { path, from, to, fromOid, toOid } of changes) {
           if ((regularMode(from) && await binaryBlob(fromOid)) || (regularMode(to) && await binaryBlob(toOid))) binaryPaths.push(path);
         }
         await writeFile(join(gitDir, "info", "attributes"),
           RECORD_ATTRIBUTES + binaryPaths.map((path) => attributePattern(path) + " -diff\n").join(""));
-        const bytes = await record.run(["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", start, tree]);
+        const bytes = await record.run(["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", original, tree]);
         const proof = join(gitDir, "proof-index");
         try {
-          await record.run(["read-tree", start], { index: proof });
+          await record.run(["read-tree", original], { index: proof });
           await record.run(["apply", "--cached", "--binary", "--whitespace=nowarn", "-"], { input: bytes, index: proof });
           if (text(await record.run(["write-tree"], { index: proof })).trim() !== tree) {
             throw new Error("The exported patch did not reproduce the candidate tree");
@@ -723,7 +737,7 @@ export async function openRepository(
         } finally {
           await rm(proof, { force: true });
         }
-        return { text: text(bytes), digest: createHash("sha256").update(bytes).digest("hex"), files, version: { tree, bases: bases.length } };
+        return { text: text(bytes), digest: createHash("sha256").update(bytes).digest("hex"), files, version };
       });
     },
   };

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -319,7 +319,7 @@ test("a version holds only the paths Chungus wrote or removed, but a file it cha
   }
 });
 
-test("a file a check wrote is the base for a role's first edit: the patch shows only that edit, and rollback restores it", async t => {
+test("a file a check wrote is the base a role's first edit rolls back to, and the patch measures it from the folder as found", async t => {
   const { source, store } = await project(t, { "src/value.txt": "original\n" });
   const workspace = await openRepository(await resolveRepository(source), store, { allowedPaths: ["src"], protectedPaths: [] });
   await workspace.write("src/value.txt", "valid\n");
@@ -330,21 +330,22 @@ test("a file a check wrote is the base for a role's first edit: the patch shows 
   await workspace.write("src/snapshot.txt", "recorded by a check\nedited by the role\n");
   const edited = await workspace.patch();
   assert.deepEqual(edited.files, ["src/snapshot.txt", "src/value.txt"]);
-  assert.match(edited.text, /^ recorded by a check\n-second line\n\+edited by the role\n/m);
+  assert.match(edited.text, /^new file mode 100644\n[^\n]*\n--- \/dev\/null\n\+\+\+ b\/src\/snapshot\.txt\n@@ -0,0 \+1,2 @@\n\+recorded by a check\n\+edited by the role\n/m,
+    "the folder as found had no such file");
   await workspace.restoreCheckpoint(valid.version);
   const restored = await workspace.patch();
   assert.deepEqual([restored.text, restored.digest], [valid.text, valid.digest], "a version from before the first edit keeps its digest");
   assert.equal(await readFile(join(source, "src", "snapshot.txt"), "utf8"), "recorded by a check\nsecond line\n");
 
   await workspace.remove("src/snapshot.txt");
-  assert.match((await workspace.patch()).text, /^deleted file mode 100644\n/m);
+  assert.equal((await workspace.patch()).digest, valid.digest, "the folder as found had no such file, so removing it is not in the patch");
   await workspace.restoreCheckpoint(valid.version);
   assert.equal(await readFile(join(source, "src", "snapshot.txt"), "utf8"), "recorded by a check\nsecond line\n", "never deleted");
   assert.equal((await workspace.patch()).digest, valid.digest);
 });
 
-test("a role's first edit of a file a check changed or deleted starts from the check's result, so rollback never undoes the check", async t => {
-  const { source, store } = await project(t, { "src/value.txt": "original\n", "src/config.txt": "setting=1\nother=1\n", "src/gone.txt": "start\n" });
+test("after a check changed or deleted a file, a role's patch is measured from the folder as found, and rollback keeps the check's result", async t => {
+  const { root, source, store } = await project(t, { "src/value.txt": "original\n", "src/config.txt": "setting=1\nother=1\n", "src/gone.txt": "start\n" });
   const workspace = await openRepository(await resolveRepository(source), store, { allowedPaths: ["src"], protectedPaths: [] });
   await workspace.write("src/value.txt", "valid\n");
   const valid = await workspace.patch();
@@ -357,15 +358,40 @@ test("a role's first edit of a file a check changed or deleted starts from the c
   await workspace.write("src/gone.txt", "recreated by the role\n");
   const edited = await workspace.patch();
   assert.deepEqual(edited.files, ["src/config.txt", "src/gone.txt", "src/value.txt"]);
-  assert.match(edited.text, /^ setting=2\n-other=1\n\+other=2\n/m, "only the role's change, measured from the check's content");
-  assert.match(edited.text, /^new file mode 100644\n[^\n]*\n--- \/dev\/null\n\+\+\+ b\/src\/gone\.txt\n/m,
-    "the file was absent when the role first wrote it");
+  assert.match(edited.text, /^-setting=1\n-other=1\n\+setting=2\n\+other=2\n/m, "the check's earlier change and the role's, from the file as found");
+  assert.match(edited.text, /^-start\n\+recreated by the role\n/m, "from the file as found, before the check deleted it");
+  // The patch applies cleanly to a fresh clone of the original commit and gives the folder's files.
+  const clone = join(root, "clone");
+  gitIn(root)("clone", "--quiet", source, clone);
+  await writeFile(join(root, "edited.patch"), edited.text);
+  gitIn(clone)("apply", "--", join(root, "edited.patch"));
+  for (const file of edited.files) assert.equal(await readFile(join(clone, file), "utf8"), await readFile(join(source, file), "utf8"), file);
 
   await workspace.restoreCheckpoint(valid.version);
   const restored = await workspace.patch();
-  assert.deepEqual([restored.text, restored.digest], [valid.text, valid.digest]);
+  assert.deepEqual([restored.text, restored.digest], [valid.text, valid.digest], "a version from before the first edits keeps its patch and digest");
   assert.equal(await readFile(join(source, "src", "config.txt"), "utf8"), "setting=2\nother=1\n", "the check's change stays");
-  await assert.rejects(readFile(join(source, "src", "gone.txt")), { code: "ENOENT" }, "the role's file goes, and the starting content is not resurrected");
+  await assert.rejects(readFile(join(source, "src", "gone.txt")), { code: "ENOENT" }, "the role's file goes, and the content as found is not resurrected");
+});
+
+test("starting from uncommitted work, the patch applies to the folder as found, even when a check changed the file before the role", async t => {
+  const { root, source, store } = await project(t, { "src/value.txt": "committed\n" });
+  await writeFile(join(source, "src", "value.txt"), "uncommitted\nsecond\n");
+  const found = join(root, "as-found");
+  await cp(source, found, { recursive: true });
+  const workspace = await openRepository(await resolveRepository(source), store, { allowedPaths: ["src"], protectedPaths: [] });
+  const start = await workspace.patch();
+  await writeFile(join(source, "src", "value.txt"), "uncommitted\nsecond\nfrom a check\n");
+  await workspace.write("src/value.txt", "role\nsecond\nfrom a check\n");
+  const patch = await workspace.patch();
+  await writeFile(join(root, "role.patch"), patch.text);
+  gitIn(found)("apply", "--", join(root, "role.patch"));
+  assert.equal(await readFile(join(found, "src", "value.txt"), "utf8"), "role\nsecond\nfrom a check\n");
+
+  await workspace.restoreCheckpoint(start.version);
+  assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "uncommitted\nsecond\nfrom a check\n", "rollback keeps the check's change");
+  const restored = await workspace.patch();
+  assert.deepEqual([restored.text, restored.digest, restored.files], [start.text, start.digest, []]);
 });
 
 test("a role's edit where a check put a file in place of a directory, or the reverse, fails with a plain error", async t => {
