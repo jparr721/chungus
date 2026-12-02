@@ -15,7 +15,7 @@ async function optional(file) {
   try { return await read(file); } catch (e) { if (e.code === "ENOENT") return null; throw e; }
 }
 
-/** One trial (or interrupted attempt) as the page shows it. An errored trial counts as Harbor graded it. */
+/** One trial (or an attempt moved aside before it ran again) as the page shows it. An errored trial counts as Harbor graded it. */
 export function measurement(row, source = "final") {
   const u = row.usage ?? {};
   const value = v => known(v) ? v : null;
@@ -36,7 +36,8 @@ export function summarizeSlots(slots) {
   const settled = slots.map(s => s.effective).filter(Boolean);
   const all = slots.flatMap(s => s.records);
   return { planned: slots.length, settled: settled.length, solved: count(settled, r => r.outcome === "solved"),
-    modelFailures: count(settled, r => r.outcome === "model failure"), harnessErrors: count(settled, r => r.outcome === "harness error"),
+    modelFailures: count(settled, r => r.outcome === "model failure"), harnessFailures: count(settled, r => r.outcome === "harness failure"),
+    providerFailures: count(settled, r => r.outcome === "provider failure"),
     settledUsd: total(settled, "usd"), allUsd: total(all, "usd"), allRecords: all.length,
     partial: count(settled, r => !r.complete), partialAll: count(all, r => !r.complete),
     priced: count(settled, r => known(r.usd)), pricedAll: count(all, r => known(r.usd)),
@@ -49,18 +50,18 @@ const slotKey = (task, setup, attempt) => JSON.stringify([task, setup, attempt])
 
 async function loadRun(dir, root, plan) {
   const controls = JSON.parse(await optional(join(dir, "controls.json")) ?? "{}");
-  const recorded = JSON.parse(await optional(join(dir, "trials.json")) ?? '{"trials":[],"interrupted":[]}');
+  const recorded = JSON.parse(await optional(join(dir, "trials.json")) ?? '{"trials":[],"archived":[]}');
   const tasks = plan.tasks.filter(t => controls[t.id]?.eligible === true);
   const finals = new Map(recorded.trials.map(r => [slotKey(r.task, r.setup, r.attempt), measurement(r)]));
-  const interrupted = new Map();
-  for (const r of recorded.interrupted) {
+  const archived = new Map();
+  for (const r of recorded.archived) {
     const key = slotKey(r.task, r.setup, r.attempt);
-    interrupted.set(key, [...interrupted.get(key) ?? [], measurement(r, "interrupted")]);
+    archived.set(key, [...archived.get(key) ?? [], measurement(r, r.reason)]);
   }
   const slots = [];
   for (const task of tasks) for (const setup of plan.setups) for (let attempt = 1; attempt <= plan.attempts; attempt++) {
     const key = slotKey(task.id, setup.id, attempt), effective = finals.get(key) ?? null;
-    slots.push({ task: task.id, setup: setup.id, attempt, effective, records: [...interrupted.get(key) ?? [], ...effective ? [effective] : []] });
+    slots.push({ task: task.id, setup: setup.id, attempt, effective, records: [...archived.get(key) ?? [], ...effective ? [effective] : []] });
   }
   const comparison = [plan.dataset, plan.revision, plan.piVersion, plan.model, plan.thinking, plan.taskTimeLimits];
   return { version: plan.version, preparedAt: (await stat(join(dir, "plan.json"))).mtime.toISOString(), directory: relative(root, dir),
@@ -79,8 +80,12 @@ export async function collectHistory(root) {
     const path = join(root, dir.name), text = await optional(join(path, "plan.json"));
     if (!text) continue;
     const plan = JSON.parse(text);
-    if (plan.schemaVersion !== 2) skipped.push({ directory: dir.name, reason: "not prepared by harbor_benchmark.py (plan schema 2)" });
-    else runs.push(await loadRun(path, root, plan));
+    if (plan.schemaVersion !== 3) {
+      const reason = Number.isInteger(plan.schemaVersion) && plan.schemaVersion < 3
+        ? `prepared before failures were classified three ways (plan schema ${plan.schemaVersion}); see snapshots/2026-12-01`
+        : "not prepared by this version of harbor_benchmark.py";
+      skipped.push({ directory: dir.name, reason });
+    } else runs.push(await loadRun(path, root, plan));
   }
   if (!runs.length) throw new Error("No benchmark runs prepared by harbor_benchmark.py in " + root);
   runs.sort((a, b) => a.preparedAt.localeCompare(b.preparedAt) || a.directory.localeCompare(b.directory));
