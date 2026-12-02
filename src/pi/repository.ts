@@ -56,7 +56,7 @@ const exactPrompts: Readonly<Record<Mode, boolean>> = {
 };
 
 /** The writing roles that take turns on one solution, so they all have tools or none has: pi-gvs5h's, as in the paper, and
- * pi-task-driven's scheduled ones, as task-driven-raw ran them. pi-task-driven's routed standard role works alone. */
+ * pi-task-driven's scheduled ones (configs/lcb-task-driven-raw.json). pi-task-driven's routed standard role works alone. */
 const sameTools: Partial<Readonly<Record<Mode, readonly string[]>>> = {
   "pi-gvs5h": writingRoles["pi-gvs5h"], "pi-task-driven": ["worker", "finalizer"],
 };
@@ -445,9 +445,9 @@ async function runRepository(mode: Mode, context: RunContext, source: Repository
         checks: evidence.map((check) => ({ id: check.id, status: check.status, exitCode: check.exitCode,
           ...(check.status === "pass" ? {} : { output: bounded(check.output, OUTPUT_LIMIT) }), ...sampleView(check) })) });
       if (termination !== "routed_standard") {
-        // Writing roles without tools return the whole current program, which becomes replyFile (task-driven-raw's protocol).
-        // checkReplySettings guarantees replyFile for them, and that worker and finalizer agree. As in task-driven-raw, the
-        // program is written only once the scheduler has accepted the reply's metadata, in check().
+        // Writing roles without tools return the whole current program, which becomes replyFile (configs/lcb-task-driven-raw.json).
+        // checkReplySettings guarantees replyFile for them, and that worker and finalizer agree. The program is written only
+        // once the scheduler has accepted the reply's metadata, in check().
         let program: string | undefined;
         // Task-driven scheduling ends on its own once every task is reported done or has used its bounded retries.
         const result = await runTaskDriven(task, config.maxRounds ?? Infinity, candidate(), context.signal, {

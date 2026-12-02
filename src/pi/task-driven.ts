@@ -45,7 +45,7 @@ interface TaskDrivenPorts {
   candidateText?(): Promise<string>;
 }
 
-/** The work instruction for a writing role without tools: it returns the whole program (task-driven-raw's protocol). */
+/** The work instruction for a writing role without tools: it returns the whole program (configs/lcb-task-driven-raw.json). */
 export const TOOL_LESS_WORK = 'No tools. Return the metadata JSON object first, with no "code" field, then the entire current Python program in a separate ```python fenced code block. If blocked, preserve the prior program.';
 
 /** A tool-less writing role's reply: metadata JSON, then one complete fenced program. Source bytes stay outside JSON: a final
