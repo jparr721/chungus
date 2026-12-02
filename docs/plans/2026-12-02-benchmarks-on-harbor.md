@@ -1906,7 +1906,7 @@ git commit -m "livecodebench: shipped settings for LCB-100 (standalone Pi and th
 
 **Step 1: `docs/usage.md`**
 
-The TOC has one line, "Run a benchmark (SWE-rebench or LiveCodeBench)". Replace lines 23-88 with one section, "## Benchmarks". It covers:
+The TOC has one line, "Run a benchmark (SWE-rebench or LiveCodeBench)". It replaces only the two benchmark lines. Keep the lines one-plugin Task 12 wrote: "Fix a bug in your own repository", "How Chungus changes your folder", "Configure an experiment" and "Run the paper's LiveCodeBench setup". Replace lines 23-88 with one section, "## Benchmarks". It covers:
 - `/chungus benchmark full [--settings FILE] [--parallel N] [--version LABEL]`;
 - `/chungus benchmark controls [--settings FILE]`: prepares a run and runs only the no-model controls; `resume` continues it;
 - `/chungus benchmark resume [DIR | --settings FILE] [--parallel N]`;
