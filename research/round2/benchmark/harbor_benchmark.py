@@ -283,6 +283,8 @@ def trial_config(output, plan, task, setup, attempt):
         kwargs.update(package_root=str(ROOT), mode=setup["mode"],
                       settings_file=None if setup["settingsFile"] is None else str(output / setup["settingsFile"]),
                       decision_key_env=plan["decisionKeyEnv"] if setup["decisionModel"] else None)
+    if setup["agent"] == "pi":
+        kwargs.update(answer_file=task["answerFile"])
     # Harbor reads the key named keyEnv from the live phase's environment and passes it only to the agent's run.
     # An explicit host list replaces Harbor's own guess at the model host. Installing the agent is Harbor's step,
     # not a limit the task declares, so it is never cut off.

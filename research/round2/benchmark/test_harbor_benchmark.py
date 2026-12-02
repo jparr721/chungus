@@ -268,6 +268,18 @@ class TrialConfigTest(unittest.TestCase):
             self.assertEqual(decided.agent.kwargs["decision_key_env"], "RANKER_KEY")
             self.assertNotIn("mode", pi.agent.kwargs)
 
+    def test_standalone_pi_gets_the_task_s_answer_file_and_chungus_does_not(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = plan_fixture(root)
+            for answer_file in ("solution.py", None):
+                task = {**plan["tasks"][0], "answerFile": answer_file}
+                pi, plain, decided = (trial_config(root, plan, task, setup, 1) for setup in plan["setups"])
+                with self.subTest(answer_file=answer_file):
+                    self.assertEqual(pi.agent.kwargs["answer_file"], answer_file)
+                    self.assertNotIn("answer_file", plain.agent.kwargs, "Chungus writes its answer through its own settings")
+                    self.assertNotIn("answer_file", decided.agent.kwargs)
+
     def test_time_limits_are_lifted_unless_the_settings_turn_on_the_tasks_own(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
