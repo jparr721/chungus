@@ -26,6 +26,8 @@ class DefaultsTest(unittest.TestCase):
         self.assertEqual(settings["cohort"], str(here / "swe-rebench-control-cohort.json"))
         self.assertEqual(settings["releaseInventory"], str(here / "swe-rebench-2026-07-r4-provenance.json"))
         self.assertEqual(settings["release"], str(Path.home() / ".cache/chungus/benchmarks/swe-rebench-07-2026"))
+        self.assertEqual(settings["runs"], str(Path.home() / ".cache/chungus/benchmarks/swe-rebench-runs"))
+        self.assertEqual((settings["review"], settings["cutoffs"]), (None, {}))
         self.assertEqual(settings["setups"], [
             {"id": "pi", "agent": "pi"}, {"mode": "pi-standard"}, {"mode": "pi-gvs5h"}, {"mode": "pi-task-driven"},
             {"mode": "pi-single-budgeted"}, {"settingsFolder": str(here / "settings"), "modes": ["pi-task-driven"]}])
@@ -34,12 +36,15 @@ class DefaultsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             own = write(root / "mine/benchmark.json", {"attempts": 1, "parallel": 2, "tasks": ["a"],
-                                                       "cohort": "cohort.json", "taskTimeLimits": True})
+                                                       "cohort": "cohort.json", "taskTimeLimits": True, "runs": "runs",
+                                                       "review": "reviewed", "cutoffs": {"acme/coder": "2026-05-18"}})
             settings = load_settings(own)
         defaults = load_settings()
         self.assertEqual((settings["attempts"], settings["parallel"], settings["tasks"], settings["taskTimeLimits"]),
                          (1, 2, ["a"], True))
         self.assertEqual(settings["cohort"], str(root / "mine/cohort.json"))
+        self.assertEqual((settings["runs"], settings["review"]), (str(root / "mine/runs"), str(root / "mine/reviewed")))
+        self.assertEqual(settings["cutoffs"], {"acme/coder": "2026-05-18"})
         self.assertEqual(settings["setups"], defaults["setups"])
         self.assertEqual(settings["file"], str(own))
         self.assertRegex(settings["sha256"], r"^[0-9a-f]{64}$")
@@ -50,7 +55,10 @@ class DefaultsTest(unittest.TestCase):
                  ({"setupHosts": ["not a host"]}, "setupHosts"),
                  ({"prices": {"acme/ranker": {"input": 1, "output": 2}}}, "cacheRead"),
                  ({"prices": {"ranker": {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1}}}, "provider/id"),
-                 ({"prices": {"acme/ranker": {"input": -1, "output": 1, "cacheRead": 1, "cacheWrite": 1}}}, "price")]
+                 ({"prices": {"acme/ranker": {"input": -1, "output": 1, "cacheRead": 1, "cacheWrite": 1}}}, "price"),
+                 ({"runs": ""}, "runs"), ({"review": 3}, "review"), ({"cutoffs": []}, "cutoffs"),
+                 ({"cutoffs": {"coder": "2026-05-18"}}, "provider/id"), ({"cutoffs": {"acme/coder": "May 2026"}}, "cutoff"),
+                 ({"cutoffs": {"acme/coder": "2026-02-30"}}, "cutoff")]
         with tempfile.TemporaryDirectory() as directory:
             for value, message in cases:
                 with self.subTest(value=value), self.assertRaisesRegex(ValueError, message):
@@ -65,9 +73,10 @@ class SetupsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             setups = resolve_setups(self.settings(Path(directory), [{"id": "pi", "agent": "pi"}, {"mode": "pi-gvs5h"}]))
         self.assertEqual(setups, [
-            {"id": "pi", "agent": "pi", "mode": None, "settings": None, "settingsSha256": None, "decisionModel": None},
+            {"id": "pi", "agent": "pi", "mode": None, "settings": None, "settingsSha256": None, "decisionModel": None,
+             "decisionMode": None},
             {"id": "pi-gvs5h", "agent": "chungus", "mode": "pi-gvs5h", "settings": None, "settingsSha256": None,
-             "decisionModel": None}])
+             "decisionModel": None, "decisionMode": None}])
 
     def test_each_settings_file_in_a_folder_runs_in_every_mode_the_setup_lists(self):
         # The files are ordinary Chungus settings, exactly what a user writes; the benchmark's own setup says
@@ -79,11 +88,12 @@ class SetupsTest(unittest.TestCase):
             (root / "variants/README.md").write_text("not a settings file")
             setups = resolve_setups(self.settings(root, [
                 {"settingsFolder": "variants", "modes": ["pi-task-driven", "pi-single-budgeted"]}]))
-            self.assertEqual([(s["id"], s["mode"], Path(s["settings"]).name, s["decisionModel"]) for s in setups], [
-                ("pi-task-driven_entry", "pi-task-driven", "entry.json", "acme/ranker"),
-                ("pi-single-budgeted_entry", "pi-single-budgeted", "entry.json", "acme/ranker"),
-                ("pi-task-driven_full", "pi-task-driven", "full.json", None),
-                ("pi-single-budgeted_full", "pi-single-budgeted", "full.json", None)])
+            self.assertEqual([(s["id"], s["mode"], Path(s["settings"]).name, s["decisionModel"], s["decisionMode"])
+                              for s in setups], [
+                ("pi-task-driven_entry", "pi-task-driven", "entry.json", "acme/ranker", "native-classifier"),
+                ("pi-single-budgeted_entry", "pi-single-budgeted", "entry.json", "acme/ranker", "native-classifier"),
+                ("pi-task-driven_full", "pi-task-driven", "full.json", None, None),
+                ("pi-single-budgeted_full", "pi-single-budgeted", "full.json", None, None)])
             self.assertTrue(all(s["agent"] == "chungus" and len(s["settingsSha256"]) == 64 for s in setups))
 
     def test_a_settings_folder_setup_must_list_its_modes(self):

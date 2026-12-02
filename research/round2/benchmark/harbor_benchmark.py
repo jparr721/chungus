@@ -10,7 +10,7 @@ Phases:
            --key-env NAME [--decision-key-env NAME] [--version LABEL]
   controls --output DIR [--parallel N]          the official controls (no model calls)
   live     --output DIR --confirm-live [--parallel N]
-  resume   --output DIR                         what a live run would still do; changes nothing
+  resume   --output DIR                         what a live run would still do, and the frozen selection; changes nothing
   report   --output DIR                         rewrite summary.json, trials.json and report.html
   cleanup  --output DIR                         remove this run's leftover Docker containers and networks
 
@@ -141,12 +141,16 @@ def cohort_tasks(scope, selected):
 
 
 def describe_setups(settings_path=None):
-    """What a settings file would run, without preparing anything. The extension derives model hosts from this."""
+    """What a settings file would run, without preparing anything. The Pi commands read every benchmark setting they
+    use from this: model hosts from the decision models, the release, where runs go, and the readiness review's
+    folder and training cutoffs."""
     settings = load_settings(settings_path)
     setups = resolve_setups(settings)
     tasks = cohort_tasks(json.loads(Path(settings["cohort"]).read_text()), settings["tasks"])
-    return {"settings": settings["file"], "setups": [{key: setup[key] for key in ("id", "agent", "mode", "settings", "decisionModel")}
-                                                      for setup in setups],
+    return {"settings": settings["file"], "release": settings["release"], "runs": settings["runs"],
+            "review": settings["review"], "cutoffs": settings["cutoffs"],
+            "setups": [{key: setup[key] for key in ("id", "agent", "mode", "settings", "decisionModel", "decisionMode")}
+                       for setup in setups],
             "decisionModels": sorted({s["decisionModel"] for s in setups if s["decisionModel"]}),
             "tasks": len(tasks), "attempts": settings["attempts"], "parallel": settings["parallel"],
             "trials": len(tasks) * len(setups) * settings["attempts"]}
@@ -684,9 +688,11 @@ def read_controls(output, plan):
 
 
 def resume_plan(output):
+    """What live would still run, the frozen selection, and the variables live reads the keys from."""
     plan = load_plan(output)
     validate_frozen_inputs(output, plan)
-    result = {"version": plan["version"], "parallel": plan["parallel"]}
+    result = {"version": plan["version"], "parallel": plan["parallel"], "model": plan["model"], "thinking": plan["thinking"],
+              "keyEnv": plan["keyEnv"], "decisionKeyEnv": plan["decisionKeyEnv"], "decisionModels": plan["decisionModels"]}
     if (output / "controls.json").is_file():
         eligible = {task for task, entry in read_controls(output, plan).items() if entry["eligible"]}
     else:
