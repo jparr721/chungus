@@ -227,6 +227,8 @@ export interface DecisionModel {
 
 /** What the runner says a benchmark settings file runs (`harbor_benchmark.py setups`). */
 export interface BenchmarkDescription {
+  /** The benchmark kind the settings name, such as swe-rebench. */
+  readonly benchmark: string;
   /** The file the runner read: the user's, or its own defaults. */
   readonly settings: string;
   readonly release: string;
@@ -268,13 +270,13 @@ export function benchmarkDescription(value: string): BenchmarkDescription {
   }) : [];
   const cutoffs = row.cutoffs && typeof row.cutoffs === "object" && !Array.isArray(row.cutoffs) ? row.cutoffs as Record<string, unknown> : undefined;
   const counts = [row.tasks, row.attempts, row.parallel, row.trials];
-  if (!text(row.settings) || !text(row.release) || !text(row.runs) || !(row.review === null || text(row.review)) ||
+  if (!text(row.benchmark) || !text(row.settings) || !text(row.release) || !text(row.runs) || !(row.review === null || text(row.review)) ||
       !cutoffs || !Object.entries(cutoffs).every(([model, day]) => modelName.test(model) && text(day)) ||
       !setups.length || setups.some(setup => setup === undefined) || !counts.every(positive) ||
       row.trials !== (row.tasks as number) * setups.length * (row.attempts as number))
     throw new Error("The benchmark runner did not describe the benchmark settings. Nothing started.");
   const [tasks, attempts, parallel, trials] = counts as number[];
-  return { settings: row.settings as string, release: row.release as string, runs: row.runs as string,
+  return { benchmark: row.benchmark as string, settings: row.settings as string, release: row.release as string, runs: row.runs as string,
     review: row.review as string | null, cutoffs: cutoffs as Record<string, string>,
     setups: setups as { id: string; decisionModel: DecisionModel | null }[],
     tasks: tasks!, attempts: attempts!, parallel: parallel!, trials: trials! };
@@ -410,6 +412,8 @@ export async function resolveHarborSelection(registry: SelectionRegistry, model:
 /** What preparation froze (`harbor_benchmark.py prepare`). */
 export interface HarborBenchmarkPlan {
   readonly tasks: number; readonly setups: number; readonly attempts: number; readonly parallel: number; readonly trials: number;
+  /** The official no-model controls: the nop control for every task, and the oracle for each task with a reference solution. */
+  readonly controls: number;
 }
 /** What a run would still do and its frozen selection (`harbor_benchmark.py resume`). */
 export interface HarborBenchmarkResume {
@@ -431,11 +435,12 @@ type BenchmarkPhaseRunner = (phase: "prepare" | "controls" | "live" | "resume" |
 /** The trial count the user confirms must be exactly what preparation froze. */
 function benchmarkPlan(value: string): HarborBenchmarkPlan {
   const plan = reply(value);
-  const counts = [plan.tasks, plan.setups, plan.attempts, plan.parallel, plan.trials];
-  if (!counts.every(positive) || plan.trials !== (plan.tasks as number) * (plan.setups as number) * (plan.attempts as number))
+  const counts = [plan.tasks, plan.setups, plan.attempts, plan.parallel, plan.trials, plan.controls];
+  if (!counts.every(positive) || plan.trials !== (plan.tasks as number) * (plan.setups as number) * (plan.attempts as number) ||
+      (plan.controls as number) < (plan.tasks as number) || (plan.controls as number) > 2 * (plan.tasks as number))
     throw new Error("Benchmark preparation did not report a valid plan. No paid attempts started.");
-  const [tasks, setups, attempts, parallel, trials] = counts as number[];
-  return { tasks: tasks!, setups: setups!, attempts: attempts!, parallel: parallel!, trials: trials! };
+  const [tasks, setups, attempts, parallel, trials, controls] = counts as number[];
+  return { tasks: tasks!, setups: setups!, attempts: attempts!, parallel: parallel!, trials: trials!, controls: controls! };
 }
 
 function resumePlan(value: string): HarborBenchmarkResume {
@@ -527,7 +532,7 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
     if (!await options.confirm({ ...plan, parallel })) return "declined";
     signal.throwIfAborted();
     keys = options.selection.keys;
-    onStage(`Running the official controls: ${plan.tasks} tasks × 2 = ${plan.tasks * 2} no-model trials`);
+    onStage(`Running the official controls: ${plan.controls} no-model trials on ${plan.tasks} tasks`);
     await runTrials("controls", [...output, "--parallel", String(parallel)], env);
     if (options.controlsOnly) return "controls";
     onStage("Controls finished. Starting the paid benchmark trials.");
