@@ -30,7 +30,7 @@ test("Chungus edits the project folder itself and records versions in a hidden G
   assert.equal(workspace.base, git("rev-parse", "HEAD").trim());
   const { version, ...empty } = await workspace.patch();
   assert.deepEqual(empty, { text: "", digest: sha256(""), files: [] });
-  assert.equal(version, execFileSync("git", ["--git-dir", store, "write-tree"], { encoding: "utf8" }).trim(),
+  assert.deepEqual(version, { tree: execFileSync("git", ["--git-dir", store, "write-tree"], { encoding: "utf8" }).trim(), bases: 0 },
     "the starting version is the folder as found, recorded in the run store");
   await assert.rejects(workspace.write("tests/fixture.txt", "modified\n"), /protected/);
   await assert.rejects(workspace.write("other.txt", "outside the allowed paths\n"), /write policy/);
@@ -107,7 +107,7 @@ test("rollback restores the folder's files to the recorded version, including de
   await workspace.write("src/switch.txt", "file again\n");
   await workspace.remove("src/tool.bin");
   await workspace.write("src/later/added.txt", "added after the checkpoint\n");
-  await workspace.write("src/scratch.log", "ignored, so never part of a version\n");
+  await workspace.write("src/scratch.log", "ignored, but written by the role\n");
   assert.notEqual((await workspace.patch()).digest, valid.digest);
 
   await workspace.restoreCheckpoint(valid.version);
@@ -119,7 +119,7 @@ test("rollback restores the folder's files to the recorded version, including de
   assert.ok((await stat(join(source, "src", "tool.bin"))).mode & 0o100);
   await assert.rejects(readFile(join(source, "src", "deleted.txt")), { code: "ENOENT" });
   await assert.rejects(lstat(join(source, "src", "later")), { code: "ENOENT" }, "a file added after the checkpoint goes, with its directory");
-  assert.equal(await readFile(join(source, "src", "scratch.log"), "utf8"), "ignored, so never part of a version\n");
+  await assert.rejects(readFile(join(source, "src", "scratch.log")), { code: "ENOENT" }, "an ignored file the role created goes too");
   assert.equal(await readFile(join(source, "tests", "fixture.txt"), "utf8"), "expected\n");
 
   await workspace.write("src/value.txt", "later checkpoint\n");
@@ -317,6 +317,30 @@ test("a version holds only the paths Chungus wrote or removed, but a file it cha
     ["reports/run-2.txt", "second run\n"], ["src/other.txt", "edited by a check\n"]]) {
     assert.equal(await readFile(join(source, path!), "utf8"), contents, `rollback leaves ${path} as the check wrote it`);
   }
+});
+
+test("a file a check wrote is the base for a role's first edit: the patch shows only that edit, and rollback restores it", async t => {
+  const { source, store } = await project(t, { "src/value.txt": "original\n" });
+  const workspace = await openRepository(await resolveRepository(source), store, { allowedPaths: ["src"], protectedPaths: [] });
+  await workspace.write("src/value.txt", "valid\n");
+  const valid = await workspace.patch();
+  await writeFiles(source, { "src/snapshot.txt": "recorded by a check\nsecond line\n" });
+  assert.equal((await workspace.patch()).digest, valid.digest, "the check's file is not part of a version");
+
+  await workspace.write("src/snapshot.txt", "recorded by a check\nedited by the role\n");
+  const edited = await workspace.patch();
+  assert.deepEqual(edited.files, ["src/snapshot.txt", "src/value.txt"]);
+  assert.match(edited.text, /^ recorded by a check\n-second line\n\+edited by the role\n/m);
+  await workspace.restoreCheckpoint(valid.version);
+  const restored = await workspace.patch();
+  assert.deepEqual([restored.text, restored.digest], [valid.text, valid.digest], "a version from before the first edit keeps its digest");
+  assert.equal(await readFile(join(source, "src", "snapshot.txt"), "utf8"), "recorded by a check\nsecond line\n");
+
+  await workspace.remove("src/snapshot.txt");
+  assert.match((await workspace.patch()).text, /^deleted file mode 100644\n/m);
+  await workspace.restoreCheckpoint(valid.version);
+  assert.equal(await readFile(join(source, "src", "snapshot.txt"), "utf8"), "recorded by a check\nsecond line\n", "never deleted");
+  assert.equal((await workspace.patch()).digest, valid.digest);
 });
 
 test("rollback to a checkpoint taken at the start returns the folder to how Chungus found it, uncommitted work included", async t => {
