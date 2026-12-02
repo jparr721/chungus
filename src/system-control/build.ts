@@ -47,8 +47,6 @@ export interface BuildMapOptions {
   readonly repo: string;
   readonly repository: string;
   readonly commit: string;
-  readonly tree?: string;
-  readonly include?: (path: string) => boolean;
   readonly cache: string;
   readonly categories?: readonly FileCategory[];
   readonly recovery?: ProviderRecovery;
@@ -295,7 +293,7 @@ export async function buildMap(host: PiSession, run: RunContext, options: BuildM
   run.signal.throwIfAborted();
   const cacheDir = join(cache, "batches");
   await assertOutside(cacheDir, await realpath(repo), "System Control batch cache must be outside the checkout");
-  const files = await trackedFiles(repo, commit, options);
+  const files = await trackedFiles(repo, commit);
   const { entries, usage, batchReceipts } = await describeMapFiles(host, run, files, blobs => readBlobs(repo, blobs),
     cacheDir, "system-control:build", categories, recovery);
   const linked = linkEntries(entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
