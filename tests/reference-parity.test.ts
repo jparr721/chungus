@@ -4,11 +4,12 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { runReference } from "../src/reference/index.ts";
-import type { PublicSample, ReferenceCheckpoint, ReferenceReply, SampleResult } from "../src/reference/index.ts";
+import type { ReferenceCheckpoint } from "../src/reference/index.ts";
 import { classify, readText, runGvs5h } from "../src/reference/loop.ts";
 import type { Gvs5hReason } from "../src/reference/loop.ts";
 import { crop, extractPython, extractSubmission, parseBullets, parseSections, sampleFeedback } from "../src/reference/parse.ts";
 import { buildCodePrompt } from "../src/reference/prompts.ts";
+import { oracle } from "./lcb-folder.ts";
 
 /** The paper's in-memory solution file: a reply's CODE replaces it, and the candidate changed when the code differs. */
 function memoryFile() {
@@ -24,42 +25,8 @@ function memoryFile() {
   };
 }
 
-// Fixture produced by reference/upstream-oracle.py from the upstream Python source
-// pinned in reference/manifest.json, with scripted model replies. Never edit by hand.
-interface OracleRequest { role: string; model: string; temperature: number; messages: { role: string; content: string }[] }
-interface OracleVerification { candidate: string; cases: PublicSample[]; result: SampleResult; feedback: string }
-interface OracleCase {
-  id: string;
-  mode: "single" | "gvs5h-v2";
-  model: string;
-  maxRounds: number;
-  strictFormat: "auto" | "0" | "1";
-  task: { questionContent: string; starterCode: string; publicSamples: PublicSample[] };
-  replies: (ReferenceReply & { role: string })[];
-  expected: {
-    requests: OracleRequest[];
-    ledger: Record<string, string>;
-    raw: string;
-    submission: string;
-    finishReason: string | null;
-    truncatedCalls: number;
-    nCalls: number;
-    benchmarkStatus: string;
-    transitions: { symbol: string; after: Record<string, string> }[];
-    verifications: OracleVerification[];
-    logs: string[];
-  };
-}
-interface Oracle {
-  sourceCommit: string;
-  sourceSha256: Record<string, string>;
-  defaults: Record<string, unknown>;
-  cases: OracleCase[];
-}
-
 const readJson = (path: string): unknown => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
 const manifest = readJson("../reference/manifest.json") as { gvs5h: { commit: string; sha256: Record<string, string> } };
-const oracle = readJson("../reference/fixtures/upstream-oracle.json") as Oracle;
 
 const transitionPhases = new Map([
   ["_primary_plan", "primary_plan"],
@@ -227,52 +194,7 @@ test("gvs5h-v2 calls the verifier with the candidate and every public sample, ev
   assert.equal(result.reason, "done");
 });
 
-for (const fixture of oracle.cases.filter(({ mode }) => mode === "single")) {
-  test("upstream GVS5H parity / " + fixture.id, async () => {
-    const { expected, mode, model, maxRounds, strictFormat, task } = fixture;
-    const checkpoints: ReferenceCheckpoint[] = [];
-    const replies = fixture.replies.values();
-    const requests = expected.requests.values();
-    const result = await runReference({
-      mode, model, maxRounds, strictFormat,
-      questionContent: task.questionContent,
-      starterCode: task.starterCode,
-      publicSamples: task.publicSamples,
-    }, {
-      async generate(request) {
-        const reply = replies.next().value;
-        const expectedRequest = requests.next().value;
-        assert.ok(reply, "unexpected generation");
-        assert.ok(expectedRequest, "unexpected request");
-        assert.deepEqual({ ...request, model }, expectedRequest);
-        assert.equal(reply.role, request.role);
-        return reply;
-      },
-      async verify() {
-        assert.fail("the single baseline never verifies");
-      },
-      checkpoint(checkpoint) {
-        checkpoints.push(checkpoint);
-      },
-    });
-    assert.equal(replies.next().done, true, "unused replies");
-    assert.equal(requests.next().done, true, "missing requests");
-    assert.deepEqual(expected.verifications, []);
-    assert.equal(result.raw, expected.raw);
-    assert.equal(result.submission, expected.submission);
-    assert.equal(result.candidate, expected.submission);
-    assert.deepEqual(result.ledger, expected.ledger);
-    assert.equal(result.finishReason, expected.finishReason);
-    assert.equal(result.truncatedCalls, expected.truncatedCalls);
-    assert.equal(result.nCalls, expected.nCalls);
-    assert.equal(result.statusClass, expected.benchmarkStatus);
-    assert.equal(result.rounds, 0);
-    assert.equal(result.verification, null);
-    assert.equal(result.reason, "single");
-    assert.deepEqual(checkpoints.map(({ phase }) => phase), ["init", "single", "complete"]);
-    assert.deepEqual(checkpoints.at(-1)?.ledger, expected.ledger);
-  });
-}
+// The single baseline's cases run through pi-standard, from the paper's settings file (tests/paper-parity-pi.test.ts).
 
 test("uses the upstream section, bullet, worker-code and grader extraction rules", () => {
   assert.deepEqual(

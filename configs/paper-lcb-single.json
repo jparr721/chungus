@@ -1,0 +1,9 @@
+{
+  "replyFile": "solution.py",
+  "roles": {
+    "standard": {
+      "tools": false,
+      "systemPrompt": "You are an elite competitive programmer. Solve the given problem in Python. Think carefully about algorithmic complexity and edge cases. Output EXACTLY ONE complete, self-contained Python program inside a single ```python ...``` fenced block, and nothing else after it."
+    }
+  }
+}
