@@ -2,6 +2,8 @@
 
 **Branch:** `TJ/init` | **Implementation base:** [main at 3751137](https://github.com/jparr721/chungus/commit/375113783615da7108181fe998aa6539a0bca528) | **Status:** implementation in progress.
 
+> **Note (2026-12-02).** This plan is historical; [docs/usage.md](docs/usage.md) describes Chungus as it is. Chungus now has four modes: `pi-standard`, `pi-gvs5h`, `pi-task-driven` and `pi-single-budgeted`. The `single`, `gvs5h-v2`, `task-driven-raw` and `single-budgeted` modes and `src/reference/` were removed: `single` is `pi-standard` with `configs/paper-lcb-single.json`, `gvs5h-v2` is `pi-gvs5h` with `configs/paper-lcb-gvs5h.json`, and `task-driven-raw` is `pi-task-driven` with `configs/lcb-task-driven-raw.json`. Checks run as local processes in the project folder, not in containers.
+
 Build on the native Pi plugin already implemented on main. The objective is the same: investigate whether improved orchestration makes DeepSeek demonstrably better, then whether decision-model-assisted orchestration and context management improve the total cost–performance frontier. [RESEARCH.md](RESEARCH.md) contains all 18 research questions. [SPEC.md](SPEC.md) defines the original GVS5H reference requirements. The [earlier architectural plan](https://github.com/jparr721/chungus/blob/89dccd34220653357b6d2775203640405b47be26/PLAN.md) and [review findings](PLAN_REVIEW.md) retain the detailed research background; this plan supersedes the earlier greenfield implementation instructions.
 
 ## 0. Engineering constraints
