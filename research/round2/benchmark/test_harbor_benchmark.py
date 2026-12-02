@@ -44,125 +44,29 @@ def write_control_fixture(root, plan):
 
 
 class RunnerTest(unittest.TestCase):
-    def test_verifier_zero_after_chungus_abort_does_not_hide_the_failure(self):
-        from harbor_benchmark import retry_candidates
+    def test_there_is_no_retry_phase(self):
+        import harbor_benchmark
+        self.assertNotIn("prepare-retry", harbor_benchmark.PHASES)
+        for name in ("prepare_retry", "retry_candidates", "confirmed_fault", "network_allocation_failed"):
+            self.assertFalse(hasattr(harbor_benchmark, name), name)
+
+    def test_an_errored_trial_is_settled_and_counts_as_harbor_graded_it(self):
+        from harbor_benchmark import collect, harbor_grade
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             plan = plan_fixture(root)
-            task, condition = plan["tasks"][0], plan["conditions"][2]
-            task.update(taskChecksum="a"*64, taskName=task["id"], repository="fixture/repo")
-            condition["systemControl"] = {"builder": "openai/gpt-6-luna"}
-            config = trial_config(root, plan, task, condition, 2)
+            items = list(work_items(root, plan, ["task-0"]))
+            config = trial_config(root, plan, *items[0])
             trial = config.trials_dir / config.trial_name
-            agent = trial / "agent"
-            agent.mkdir(parents=True)
-            events = [{"type": "inference_start", "id": "i", "role": "system-control:build"},
-                      {"type": "inference_end", "id": "i", "transportFailure": False}, {"type": "run_end", "state": "infra_error"}]
-            (agent / "chungus-events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
-            result = {"finished_at": "2026-12-01", "trial_name": config.trial_name, "task_checksum": task["taskChecksum"],
-                      "task_name": task["taskName"], "agent_info": {"name": "chungus-pi-diagnostic"}, "reward_valid": True,
-                      "verifier_result": {"rewards": {"reward": 0.0}}, "exception_info": {"exception_type": "NonZeroAgentExitCodeError",
-                      "exception_message": "Chungus did not settle a diagnostic attempt (infra_error: System Control batch [x.go]: symbols must be a nonempty string)"}}
-            receipt = trial / "result.json"
-            receipt.write_text(json.dumps(result))
-            controls = {t["id"]: {"eligible": t == task} for t in plan["tasks"]}
-            self.assertEqual([(i["task"], i["condition"], i["attempt"]) for i in retry_candidates(root, plan, controls)],
-                             [(task["id"], condition["id"], 2)])
-            for change in ({"exception_info": None}, {"finished_at": None}, {"verifier_result": {"rewards": {"reward": 1.0}}}):
-                receipt.write_text(json.dumps({**result, **change}))
-                self.assertEqual(retry_candidates(root, plan, controls), [])
-
-    def test_only_confirmed_chungus_faults_qualify_for_a_retry(self):
-        from harbor_benchmark import confirmed_fault
-        prefix = "Chungus did not settle a diagnostic attempt (infra_error: "
-        map_failure = "System Control batch [file.go]: system-control:build returned invalid JSON"
-        overflow = 'Decision model request failed: System One API error (400): {"detail":{"error_type":"max_tokens_exceeded"}}'
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "events.jsonl"
-            def evidence(role, detail, state="infra_error"):
-                events = [{"type": "inference_start", "id": "i", "role": role},
-                          {"type": "inference_end", "id": "i", "errorMessage": detail},
-                          {"type": "run_end", "state": state}]
-                path.write_text("".join(json.dumps(e) + "\n" for e in events))
-            def classify(message, error_type="NonZeroAgentExitCodeError"):
-                return confirmed_fault({"exception_type": error_type, "exception_message": prefix + message + ")"}, path)
-            evidence("system-control:build", None)
-            self.assertEqual(classify(map_failure), "map-description")
-            self.assertIsNone(classify(map_failure, "RuntimeError"))
-            self.assertIsNone(classify("unrelated provider or Docker failure"))
-            self.assertIsNone(confirmed_fault(None, path))
-            evidence("system-control:build", None, "completed")
-            self.assertIsNone(classify(map_failure))
-            evidence("decision:file_relevance", overflow.removeprefix("Decision model request failed: "))
-            self.assertEqual(classify(overflow, "UnknownApiError"), "jev-request-size")
-            self.assertIsNone(classify(map_failure))
-            path.unlink()
-            self.assertIsNone(classify(map_failure))
-
-    def test_retry_queue_preserves_exact_attempt_and_never_expands_on_resume(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            plan = plan_fixture(root)
-            plan["retrySource"] = {"directory": "/original"}
-            item = {"task": "task-0", "condition": "entry", "attempt": 2, "reason": "map-description",
-                    "sourceReceiptSha256": "a" * 64}
-            (root / "retry-trials.json").write_text(json.dumps([item]))
-            pending = list(work_items(root, plan, {"task-0", "task-1"}))
-            self.assertEqual([(t["id"], c["id"], a) for t, c, a in pending], [("task-0", "entry", 2)])
-            cfg = trial_config(root, plan, *pending[0])
-            trial = cfg.trials_dir / cfg.trial_name
             trial.mkdir(parents=True)
-            (trial / "result.json").write_text(json.dumps({"exception_info": None}))
-            self.assertEqual(list(work_items(root, plan, {"task-0", "task-1"})), [])
-            (root / "retry-trials.json").unlink()
-            with self.assertRaises((ValueError, FileNotFoundError)):
-                list(work_items(root, plan, {"task-0"}))
-
-    def test_retry_rescan_keeps_receipts_and_requires_confirmation_for_new_faults(self):
-        from harbor_benchmark import collect, DECISION_MODEL, prepare_retry, run_live
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            source, child = root / "source", root / "retry"
-            source.mkdir()
-            original = {**plan_fixture(source), "piVersion": PI_VERSION, "model": MODEL, "decisionModel": DECISION_MODEL,
-                        "thinking": "medium", "implementationSha256": "old", "parallel": 2}
-            (source / "plan.json").write_text(json.dumps(original))
-            write_control_fixture(source, original)
-            by_attempt = [{"task": "task-0", "condition": "entry", "attempt": a, "reason": "map-description",
-                           "sourceReceiptSha256": str(a)*64} for a in (1, 2)]
-            approved = by_attempt[:1]
-            with mock.patch("harbor_benchmark.implementation_identity", return_value="fixed"), \
-                 mock.patch("harbor_benchmark.retry_candidates", side_effect=lambda *_: approved):
-                first = prepare_retry(source, child)
-                self.assertEqual((first["selected"], first["remaining"]), (1, 1))
-                plan = json.loads((child / "plan.json").read_text())
-                self.assertNotEqual(plan["runNamespace"], original["runNamespace"])
-                self.assertEqual(plan["retrySource"]["implementationSha256"], "old")
-                item, = work_items(child, plan, {"task-0"})
-                cfg = trial_config(child, plan, *item)
-                trial = cfg.trials_dir / cfg.trial_name
-                trial.mkdir(parents=True)
-                (trial / "result.json").write_text('{"exception_info":null}')
-                approved.append(by_attempt[1])
-                latest = prepare_retry(source, child)
-                self.assertEqual((latest["selected"], latest["remaining"]), (2, 1))
-                self.assertEqual([a for _, _, a in work_items(child, plan, {"task-0"})], [2])
-                with mock.patch("harbor_benchmark.require_docker"), mock.patch.dict(os.environ, {"OPENAI_API_KEY":"fixture","TYPESAFE_API_KEY":"fixture"}), \
-                     mock.patch("harbor_benchmark.run_trials") as run:
-                    with self.assertRaisesRegex(ValueError, "selection changed"):
-                        asyncio.run(run_live(child, 2, first["selectionSha256"]))
-                    run.assert_not_called()
-                def receipt(cfg, *_):
-                    if cfg.trials_dir.is_relative_to(source):
-                        return 1 if "__native-pi-1__" in cfg.trial_name else 0
-                    return 1 if (cfg.trials_dir / cfg.trial_name / "result.json").exists() else None
-                with mock.patch("harbor_benchmark.receipt", side_effect=receipt), mock.patch("harbor_benchmark.trial_row",
-                          side_effect=lambda t,c,a,r: dict(task=t["id"], condition=c["id"], attempt=a, reward=r)):
-                    rows = collect(child, plan)
-                scores = {(r["task"],r["condition"],r["attempt"]): r["reward"] for r in rows}
-                self.assertEqual(len(rows), len(scores))
-                self.assertEqual([scores["task-0", c, a] for c,a in [("native-pi",1),("entry",1),("entry",2)]], [1,1,0])
-                self.assertFalse((source / "trials").exists())
+            for message in ("Chungus did not settle (infra_error: System Control batch)",
+                            "Docker compose command failed: all predefined address pools have been fully subnetted"):
+                result = {"exception_info": {"exception_type": "NonZeroAgentExitCodeError", "exception_message": message},
+                          "reward_valid": True, "verifier_result": {"rewards": {"reward": 0.0}}}
+                (trial / "result.json").write_text(json.dumps(result))
+                self.assertEqual(list(work_items(root, plan, ["task-0"])), items[1:], "an errored trial is never re-run")
+                self.assertEqual(harbor_grade(result), 0)
+            self.assertIsNone(harbor_grade({"exception_info": {"exception_type": "AgentSetupTimeoutError"}, "verifier_result": None}))
 
     def test_cleanup_removes_only_container_and_network_ids_from_the_run(self):
         from harbor_benchmark import cleanup_trial_projects
@@ -187,14 +91,14 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(removed, [["rm", "-f", "own-container"], ["network", "rm", "own-network"]])
 
     def test_capacity_probe_removes_allocated_networks_when_the_pool_runs_out(self):
-        from harbor_benchmark import DOCKER_POOL_EXHAUSTED, require_trial_networks
+        from harbor_benchmark import require_trial_networks
 
         commands = []
 
         def run(args, **_kwargs):
             commands.append(args)
             if len(commands) == 3:
-                raise subprocess.CalledProcessError(1, args, stderr=DOCKER_POOL_EXHAUSTED)
+                raise subprocess.CalledProcessError(1, args, stderr="no address pool left")
 
         with mock.patch("harbor_benchmark.subprocess.run", side_effect=run):
             with self.assertRaisesRegex(RuntimeError, "only 2 of 3 trial networks"):
@@ -243,36 +147,6 @@ class RunnerTest(unittest.TestCase):
                 self.assertTrue(controls["task-0"]["eligible"])
                 self.assertFalse(controls["task-1"]["eligible"])
                 self.assertEqual(probe.call_args_list, [mock.call(2), mock.call(1)])
-
-    def test_network_exhaustion_pauses_queued_trials_and_leaves_the_failure_pending(self):
-        from harbor_benchmark import run_trials
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            plan = plan_fixture(root)
-            items = list(work_items(root, plan, ["task-0"]))
-            configs = [(trial_config(root, plan, *item), item) for item in items]
-            result = {"environment_setup": {"started_at": "fixture"}, "agent_execution": None,
-                      "exception_info": {"exception_type": "RuntimeError", "exception_message":
-                                         "Docker compose command failed: all predefined address pools have been fully subnetted"}}
-
-            async def create(config):
-                async def run():
-                    path = config.trials_dir / config.trial_name
-                    path.mkdir(parents=True)
-                    (path / "result.json").write_text(json.dumps(result))
-                return SimpleNamespace(run=run)
-
-            with mock.patch("harbor_benchmark.Trial.create", side_effect=create) as trials:
-                with self.assertRaisesRegex(RuntimeError, "Docker.*subnet"):
-                    asyncio.run(run_trials(configs, 1, lambda _config, _item: None))
-                self.assertEqual(trials.call_count, 1)
-            self.assertEqual(list(work_items(root, plan, ["task-0"])), items)
-            first = configs[0][0]
-            path = first.trials_dir / first.trial_name / "result.json"
-            result["agent_execution"] = {"started_at": "fixture"}
-            path.write_text(json.dumps(result))
-            self.assertEqual(list(work_items(root, plan, ["task-0"])), items[1:])
 
     def test_trial_configs_match_the_condition(self):
         with tempfile.TemporaryDirectory() as directory:
