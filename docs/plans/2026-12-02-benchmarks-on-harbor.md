@@ -14,6 +14,8 @@
   - its environment holds the LiveCodeBench folder that Chungus works in;
   - its separate verifier grades `solution.py` with the official evaluator on the full hidden tests.
 - The paper's two arms are ordinary settings files (`configs/paper-lcb-single.json`, `configs/paper-lcb-gvs5h.json`).
+- Every agent gets the paper's problem prompt word for word, and every agent's answer is the last fenced code block of its final reply. Chungus does this through its own `replyFile` setting. For standalone Pi, the benchmark's Pi adapter writes that block to `solution.py` after Pi finishes (Task 9). Nothing in Chungus changes for it.
+- Chungus's checks run in the project folder, as on a user's machine (one-plugin Task 4). In a trial that folder is the task container, so a LiveCodeBench task needs no Docker inside its container.
 - The runner classifies each trial from two records:
   - Harbor's receipt (`result.json`);
   - the agent's own final record (Chungus's `status.json` state, or standalone Pi's JSON event stream).
@@ -24,14 +26,18 @@
 - Python 3.13 inside Harbor 0.27.0's uv tool environment (`~/.local/share/uv/tools/harbor/bin/python`), tested with `unittest`.
 - TypeScript on Node (`--experimental-strip-types`), tested with `node:test`.
 - Pi 1.7.0.
-- Docker, used by Harbor only. Nothing in this plan runs Docker or a model; tests use fixtures and mocks.
+- Docker, used by Harbor only. Chungus's checks need no Docker. Nothing in this plan runs Docker or a model; tests use fixtures and mocks.
 
-**Baseline:** `b30e579` on `TJ/one-chungus-bench`. That is `9d52f70` plus the two plan documents, so every code line reference below is the same at `9d52f70`, the one-plugin plan's baseline. Tasks scheduled after one-plugin tasks say what state they assume.
+**Baseline:** `6ddb343` on `TJ/one-chungus-bench`: `b30e579` (`9d52f70` plus the two plan documents) with `TJ/one-chungus-core` merged in (one-plugin Tasks 1, 2, 3, 5 and 6). Every code line reference below is at `6ddb343`.
+- The benchmark files (`research/`, `extensions/`, `src/cli.ts`, `src/run.ts`, `package.json`) have not changed since `9d52f70`.
+- `src/usage.ts`, `src/pi/session.ts`, `src/pi/repository.ts`, `src/config.ts` and `src/run-raw.ts` changed with core, and the references below are their lines at `6ddb343`.
+- Tasks scheduled after later one-plugin tasks say what state they assume.
 
 **Commands:**
 - TypeScript: `npm test`, `npm run typecheck`, `npm run build`. One file: `node --experimental-strip-types --test tests/X.test.ts`.
 - Python: `cd research/round2/benchmark && ~/.local/share/uv/tools/harbor/bin/python -B -m unittest discover -p 'test_*.py'`. One file: `... -m unittest test_outcomes -v`.
 - Every commit leaves all of these green.
+- **A new worktree** has no `node_modules`. Copy it from an existing Chungus worktree with `cp -R <worktree>/node_modules .`; this needs no network.
 
 ---
 
@@ -52,7 +58,6 @@
    - `models/task/verifier_mode.py:15-140`: a `tests/Dockerfile` makes the verifier a separate, bundled image. The image then owns `/tests/test.sh`, so nothing is uploaded (`verifier/verifier.py:126-133`).
    - `trial/artifact_handler.py:178-199`: a declared artifact such as `/workspace/solution.py` is recreated at the same path in a separate verifier.
    - `verifier/verifier.py:198-310`: the verifier runs `test.sh` and reads `/logs/verifier/reward.txt` or `reward.json`.
-   - `models/trial/config.py:237-239`: a trial's `EnvironmentConfig.mounts` apply "for the agent environment only". `ServiceVolumeConfig` (48-55) takes `{"type": "bind", "source", "target"}`.
 2. **Harbor still grades after most agent errors.**
    - `trial/single_step.py:74-92`: an agent exception is recorded, and the verifier still runs when the exception's policy has `should_grade`.
    - `models/trial/error_policy.py:37-106`: `NonZeroAgentExitCodeError` has `should_grade=True, has_valid_reward=True`. The `Api*Error` group has `should_grade=True, has_valid_reward=False`. `AgentAuthenticationError` has `should_grade=False`.
@@ -71,13 +76,14 @@
    - `RunState` is defined at `src/storage/runs.ts:9`. `RunStore.finish` (157-164) writes it to `status.json`, and the state is chosen at `src/run.ts:172-175`.
    - `harbor_agent.py` copies `status.json` to the trial's `agent/chungus-status.json` (27-28) and sets `agent_result.metadata.chungus.state` (191-203).
 6. **When a Chungus failure is transient, the retries ran out.**
-   - In `src/pi/session.ts:269-283`, the loop leaves on a transient failure only after `recovery.maxRetries`.
+   - In `src/pi/session.ts:292-308`, the loop leaves on a transient failure only after `recovery.maxRetries` (`++failures > recovery.maxRetries`, line 299). The throw that follows is at 311-316.
    - `withRecovery` (`src/provider-recovery.ts:32-41`) returns a transient failure only when `failures >= maxRetries`.
 7. **Chungus reads one settings file:** `--config`, else `$CHUNGUS_CONFIG`, else `DIR/.chungus.json` (`src/application.ts:15-17`). `harbor_agent.py:170-174` passes `--config` whenever the setup has a settings file.
-8. **Chungus checks need an OCI runtime.**
-   - Checks run only through `runOci`, with `docker` as the default runtime (`src/verification/oci.ts:223`) and `--pull=never` (157-159).
-   - They need `sandbox.image` (`src/config.ts:89, 257-260`).
-   - A Harbor task container has neither unless the task gives it one.
+8. **Chungus's checks run in the project folder, so inside a trial they run in the task container.**
+   - One-plugin Task 4 (done on `TJ/one-chungus-core-t4`, not yet merged into core) adds `runCheck` in `src/verification/repository.ts`. It spawns each check's `argv` with no shell, in the checkout, with the process's own environment, as Pi's shell tool does.
+   - On that branch, `src/pi/repository.ts:60` refuses the `sandbox` setting in every `pi-*` mode, and one-plugin Task 10 removes the setting. So a task's settings carry no container setting at all.
+   - In a Harbor trial, Chungus runs in the task container (`harbor_agent.py:176-177`), so a LiveCodeBench sample check runs `python3 solution.py` there, under the agent phase's `no-network` policy. The container needs `python3`, and no Docker of its own.
+   - At `6ddb343` checks still need a container (`src/pi/repository.ts:98-99`), so Task 8's task folders work only after one-plugin Task 4 reaches this branch (merge point M1 in the order table).
 9. **A trial is settled once its receipt exists** and is not `CancelledError` (`harbor_benchmark.py:288-304`). Before a rerun, the old folder is renamed `*.interrupted-<uuid>` (307-311).
 10. **The LiveCodeBench pins already exist as data.**
     - `reference/manifest.json` → `liveCodeBench` pins the repository, the revision `0fe84c39…`, `test5.jsonl` and `test6.jsonl` (sha256 and bytes), the ordered IDs file `lcb100_hardest_v6.json` and the expected counts (100 / 73 stdin / 27 functional).
@@ -85,8 +91,8 @@
 11. **`lcb_grade.py` was never built or run** (`research/round2/benchmark/README.md:124`). The smoke path graded three sampled hidden tests with its own harness (`prepare_lcb_smoke.py:224-238`). It never used the full hidden tests.
 12. **The paper's port runs only stdin public samples** (`src/verification/public-samples.ts:77`). A functional (LeetCode) problem has no checks (one-plugin plan, Risk 11).
 13. **The two keys the variant files carry are unread by the modes they run in.**
-    - `singleReview` is read only by `pi-single-budgeted` (`src/pi/repository.ts:313`, `!== false`, so `true` is the default) and the raw modes.
-    - `publicSamplePolicy` is read only by `gvs5h-v2`, the raw modes and best-of-N (`src/run-reference.ts:68,121`, `src/run-raw.ts:301`, `src/run-best-of-n.ts:48`).
+    - `singleReview` is read only by `pi-single-budgeted` (`src/pi/repository.ts:373`, `!== false`, so `true` is the default) and the raw modes (`src/run-raw.ts:205`).
+    - `publicSamplePolicy` is read only by `gvs5h-v2`, the raw modes and best-of-N (`src/run-reference.ts:68,121`, `src/run-raw.ts:302`, `src/run-best-of-n.ts:48`).
 
 ## Decisions this plan makes (the owner can veto any of them)
 
@@ -94,7 +100,9 @@
 - **A provider failure that still solved is `solved`.** Harbor's grade 1 wins over everything else. A provider failure is rerun only when it did not solve.
 - **A Chungus `budget_exhausted` run graded 0 is a model failure.** The run ended normally inside the limits its settings set, and a user would see the same thing.
 - **For a Chungus trial, Chungus's recorded state decides, not the class Harbor guessed from its output.** Harbor's regex can only see Chungus's exit-2 text (Fact 3), so the runner does not use Harbor's exception class for Chungus trials. Other Harbor exceptions still make a harness failure when there is no grade.
-- **(Overridden by the owner's answers below.) Standalone Pi is not in the LiveCodeBench default setups.** The paper's problem prompt asks for a code block in the reply, not a file, so standalone Pi would always score 0. Anyone who wants it can add `{"id": "pi", "agent": "pi"}` to the settings.
+- **For standalone Pi, a reply that ended in an error is a harness failure, as it is for Chungus.** Pi in JSON mode exits 0 even when its last reply failed (Fact 4), so Harbor records no error. The runner reads Pi's event stream instead:
+  - a final reply that ended `error` or `aborted` is a harness failure (or a provider failure, when its retries ran out);
+  - so is a log with no assistant reply at all, just as a Chungus trial without `status.json` is.
 - **Plan `schemaVersion` becomes 3.** Old runs cannot be resumed (the implementation fingerprint changes anyway). `benchmark-history.mjs` lists schema-2 runs as skipped. Their pages stay in `snapshots/2026-12-01/`.
 - **Every image a LiveCodeBench task uses is named in its settings file and must be pinned by digest.** `prepare` refuses a tag-only image.
 - **Nothing in the dataset path is capped.** The shards are pinned by SHA-256, so `decode_private` and `tree_digest` read without size limits. This matches the earlier lifting of workspace limits (`b354481`).
@@ -109,12 +117,13 @@ research/round2/benchmark/
   swe_rebench.py           (renamed from inspect_swe_rebench.py, Task 4) release check, cohort, offline task packages
   livecodebench.py         (new, Tasks 3 and 8) dataset reader, Harbor task builder
   livecodebench/           (new, Task 8) task templates: environment.Dockerfile, verifier.Dockerfile, test.sh, grade.py (from lcb_grade.py)
-  harbor_agent.py          NativePi, ChungusPi (merges the task's .chungus.json, Task 9)
+  harbor_agent.py          NativePi (writes its final reply's last code block to the task's answer file, Task 9),
+                           ChungusPi (merges the task's .chungus.json and keeps Chungus's saved replies, Task 9)
   benchmark_settings.py    settings per benchmark kind
   benchmark_usage.py
   benchmark-history.mjs/.html
   harbor-benchmark.json    SWE-rebench defaults ("benchmark": "swe-rebench")
-  livecodebench.json       (new, Task 10) LiveCodeBench defaults: LCB-100, the paper's two arms
+  livecodebench.json       (new, Task 10) LiveCodeBench defaults: LCB-100, standalone Pi and the paper's two arms
   livecodebench-smoke.json (new, Task 10) the five smoke problems with their reference programs
   lcb-smoke-cohort.json, lcb-smoke-references.json   (new, Task 10; from lcb-smoke.json)
   lcb100_hardest_v6.json, swe-rebench-*.json, settings/ (18 files), snapshots/
@@ -154,25 +163,38 @@ extensions/ deleted: benchmark-view.ts; native-benchmark.ts keeps only the runne
 
 ## Order and parallelism
 
-Both plans run on one branch, in this order. A task marked parallel may be dispatched together with the others in its wave, because their files do not overlap.
+The work is on two branches:
+- **`TJ/one-chungus-core`** holds the one-plugin plan. Each of its tasks is built on its own branch (`TJ/one-chungus-core-tN`) and merged into core.
+- **`TJ/one-chungus-bench`** holds this plan. It already contains core with one-plugin Tasks 1, 2, 3, 5 and 6 (merged at `6ddb343`), so Wave B1 starts on top of them.
 
-| Step | Plan | Tasks | Parallel? | Needs |
+The two branches meet at the merge points M1-M4 below. Before each wave that needs one-plugin work, core is merged into the benchmark branch. Once, before one-plugin Task 10, the benchmark branch is merged into core, because that task's gate needs this plan's deletions.
+
+**Parallel tasks.** Each task in a parallel wave runs in its own git worktree under `~/.config/superpowers/worktrees/chungus/<name>`, on its own branch from `TJ/one-chungus-bench`. It is merged back into `TJ/one-chungus-bench` when it passes review. Every task commits only the paths its commit step names; no task runs `git add -A` over a whole folder.
+
+| Step | Branch | Work | Parallel? | Needs |
 |---|---|---|---|---|
-| 1 | this, wave B1 | 1, 2, 3 | Yes, all three. They may also run alongside one-plugin wave A1 (disjoint files). | nothing |
-| 2 | this, wave B2 | 4 | No | 2 (`harbor_benchmark.py`), 3 (`extensions/*`, `package.json`) |
-| 3 | this, wave B3 | 5, then 6 | No (both edit `harbor_benchmark.py`, `benchmark_settings.py`, `extensions/index.ts`) | 4 |
-| 4 | one-plugin | Tasks 1-9 (its waves A1-A4) | per its table | — |
-| 4a | this, wave B4 | 7 | Run it right after one-plugin Task 2 (both edit `src/pi/session.ts`). It is parallel with one-plugin A2. | one-plugin 2 |
-| 5 | one-plugin | Task 10 | — | Its Step 0 gate is clean once this plan's Tasks 1 and 3 are in. Only `extensions/index.ts:390` (`gvs5h-v2` help line) remains, and one-plugin Task 12 rewrites it. |
-| 6 | this, wave B5 | 8 | No | one-plugin 10 (`dist/src/gvs5h/protocol.json` exists), this plan's 6 |
-| 7 | this, wave B6 | 9, 10 | Yes, both | 8 |
-| 8 | one-plugin | Tasks 11, 12 | per its table | Task 11's gate (`grep -ln singleReview …`) is clean after this plan's Task 1. Task 11's per-mode refusal must accept `replyFile`, `roles`, `repo` and `sandbox` for `pi-standard` and `pi-gvs5h` (the LiveCodeBench arms). |
-| 9 | this, wave B7 | 11, 12 | Yes, both | one-plugin 12 (docs text), one-plugin 11 (`src/application.ts`) |
+| 0 | bench | Merge core (one-plugin 1, 2, 3, 5, 6) into bench | — | Done at `6ddb343` |
+| 1 | bench | Wave B1: Tasks 1, 2, 3 | Yes, all three, each in its own worktree | step 0 |
+| 2 | bench | Wave B2: Task 4 | No | 2 (`harbor_benchmark.py`), 3 (`extensions/*`, `package.json`) |
+| 3 | bench | Wave B3: Task 5, then Task 6 | No (both edit `harbor_benchmark.py`, `benchmark_settings.py`, `extensions/index.ts`) | 4 |
+| 4 | core | One-plugin Task 4 (done, on `TJ/one-chungus-core-t4`) and Task 2c (saved replies, `TJ/one-chungus-core-t2c`) merge into core. Then one-plugin Tasks 7, 8, 9 | per its table | Runs alongside steps 1-3; no shared files |
+| 5 | bench | **M1:** merge core (with one-plugin 2c and 4) into bench. Then Wave B4: Task 7 | No | one-plugin 2c, which also edits `src/pi/session.ts` and `src/storage/runs.ts` |
+| 6 | core | **M2:** merge bench (Waves B1-B4) into core. Then one-plugin Task 10 | No | one-plugin Phase A (Tasks 1-9 and 2c); steps 1-5 |
+| 7 | bench | **M3:** merge core (one-plugin 10) into bench. Then Wave B5: Task 8 | No | one-plugin 10 (`dist/src/gvs5h/protocol.json`), one-plugin 4 (checks in the folder), this plan's 6 |
+| 8 | bench | Wave B6: Tasks 9, 10 | Yes, both, each in its own worktree | 8 |
+| 9 | core | One-plugin Tasks 11, 12 | per its table | Task 11's gate (`grep -ln singleReview …`) is clean: this plan's Task 1 reached core at M2 |
+| 10 | bench | **M4:** merge core (one-plugin 11, 12) into bench. Then Wave B7: Tasks 11, 12 | Yes, both, each in its own worktree | one-plugin 12 (docs text), one-plugin 11 (`src/application.ts`) |
+
+**One-plugin Task 10's Step 0 gate** (run on core after M2):
+- Once this plan's Tasks 1 and 3 are in, the only hit left is the `gvs5h-v2` help line in `extensions/index.ts` (line 390 at `6ddb343`), which one-plugin Task 12 rewrites.
+- The gate's own path list names `src/benchmark.ts` and `tests/benchmark*.ts`, which Task 3 deletes. grep prints an error for each missing path, and the gate stops on any output. Drop those two paths from the gate. This is an edit to the one-plugin plan.
 
 **Why this order:**
-- One-plugin Phase B is gated on this plan, and the gate needs only the deletions and the settings files (steps 1-3).
-- The LiveCodeBench builder reads the paper's prompt templates from the built `protocol.json`, which first exists under that name after one-plugin Task 10. Building it later avoids a rename in the middle.
-- The provider-failure state is the "Task 2 adds this" part of the owner's decision in the one-plugin plan (one-plugin lines 1779-1781). That plan's Task 2 text does not include it, so this plan's Task 7 adds it right after.
+- One-plugin Phase B is gated on this plan, and the gate needs only the deletions and the settings files (steps 1-3). Those reach core at M2.
+- The LiveCodeBench builder reads the paper's prompt templates from the built `protocol.json`, which first exists under that name after one-plugin Task 10 (M3). Building it later avoids a rename in the middle.
+- A LiveCodeBench task's checks need one-plugin Task 4, which runs them in the project folder (Fact 8). It reaches this branch at M1.
+- The provider-failure state is the one-plugin plan's owner decision; that plan's "Amendment: temperature and saved replies" says this plan's Task 7 builds it. Task 7 edits the same files as one-plugin Task 2c, so it runs after M1.
+- One-plugin Task 11's per-mode refusal must accept the merged LiveCodeBench settings: `replyFile`, `roles` and `repo` for `pi-standard` and `pi-gvs5h`. Its planned `modeSettings` does (`repo.*` and `roles.*` are shared, and both modes list `replyFile`).
 
 **The provider-failure contract between the two plans:**
 - Chungus writes `status.json` `state: "provider_error"` when a model call's retries ran out on a transient provider error (Task 7).
@@ -190,14 +212,15 @@ This changes no behaviour (Fact 13). The files run with `pi-task-driven` (`harbo
 
 **Files:**
 - Modify: `research/round2/benchmark/settings/*.json` (18 files; lines 2-3 of each)
-- Modify: `tests/variant-settings.test.ts:27`
-- Modify: `research/round2/benchmark/settings/README.md:1-23` and the `early-stop.json` row
+- Modify: `tests/variant-settings.test.ts:26-27`
+- Modify: `research/round2/benchmark/settings/README.md`: lines 1-25, 29, 38 (the table header), 54 (the `early-stop.json` row), 77-80, 84-85 and 92-103
 
 **Step 1: Write the failing test**
 
-In `tests/variant-settings.test.ts`, replace line 27 with the line below. It does not name the two removed keys, so one-plugin Task 10's gate grep stays clean.
+In `tests/variant-settings.test.ts`, replace lines 26-27 with the lines below. They do not name the two removed keys, so one-plugin Task 10's gate grep stays clean. The comment drops "sandbox": `pi-*` modes refuse that setting once one-plugin Task 4 is in.
 
 ```ts
+    // The repository, models and budgets come from the user's own setup.
     assert.deepEqual(Object.keys(raw), ["research"], name);
 ```
 
@@ -218,16 +241,23 @@ Check that each file's `research` block is byte-identical apart from the two rem
 
 **Step 4: Rewrite the README's stale parts**
 
-In `settings/README.md`, rewrite lines 1-23:
+In `settings/README.md`, rewrite lines 1-25:
 - These are the research variants as ordinary Chungus settings files.
 - Pass one with `/chungus --mode pi-task-driven --config research/round2/benchmark/settings/selected.json -- TASK`. There is no `--live` or `--allow-private-repo`; neither flag exists (`grep -n "live" src/application.ts src/cli.ts` is empty).
 - `tests/variant-settings.test.ts` loads every file through `loadConfig`.
 - The benchmark runs them through `{"settingsFolder": "settings", "modes": ["pi-task-driven"]}` in `harbor-benchmark.json`.
 - Drop every mention of `study.mjs`, `buildStudies`, `CONDITION_SETTINGS` and "equals what study.mjs generates".
+- "What the files leave out" (18-20) becomes: **`repo` and `models`** come from your own setup. Two variants only do something when your repository has checks (see "Needs checks"); checks are specific to a repository, so they are not written here. Drop `sandbox` and "their sandbox image": checks run in the project folder, and `pi-*` modes refuse a `sandbox` setting.
+- Delete lines 24-25. A repository run no longer needs a `repo` section: with none, Chungus uses its default policy (`src/pi/repository.ts:94`, `config.repo ?? defaultRepoPolicy`).
 
 Elsewhere in the README:
-- Rename the table column "study.mjs id" to "Original id". Keep its values, which are the ids the variants were first published under.
-- In the `early-stop.json` row, replace "Harbor runs reject it (`src/harbor-diagnostic.ts:115`)" with "It never fires without checks". The file `harbor-diagnostic.ts` no longer exists.
+- Line 29: drop "after the planned default change"; no settings file already means "edit any file, no checks".
+- Line 38: rename the table column "study.mjs id" to "Original id". Keep its values, which are the ids the variants were first published under.
+- Line 54, the `early-stop.json` row: replace "Harbor runs reject it (`src/harbor-diagnostic.ts:115`)" with "It never fires without checks". The file `harbor-diagnostic.ts` no longer exists.
+- Lines 77-80: delete the `singleReview` and `publicSamplePolicy` sentences. The paragraph keeps the other values that match the defaults (`observationChars` 1000, `recentObservations` 2, `retrievalLimit` 3, `managerRetries` 1).
+- Lines 84-85 (`manager-cheap`): replace "`study.mjs` generates it only when given a `managerModel`" with "it needs a manager model".
+- Lines 92-93: drop "and a stand-in OCI runtime", so the sentence ends "through Pi's faux provider and a scripted local decision model". One-plugin Task 4 replaces that stand-in with real local check processes.
+- Lines 98-103 cite `src/pi/repository.ts:95, 155-156, 323, 354`, which already moved with one-plugin Task 6. Name what they cite (the decision model's construction, the rollback and scheduler settings, the context and effort handling for `standard`) instead of line numbers.
 - Do not change the variant list.
 
 **Step 5: Run the tests**
@@ -237,10 +267,12 @@ Expected: PASS. The README test still finds a row for every file.
 
 Run the Python suite (command above). Expected: PASS. `test_benchmark_settings.py` uses its own fixture files.
 
+Then: `grep -nE "singleReview|publicSamplePolicy|study\.mjs|sandbox|OCI" research/round2/benchmark/settings/README.md` prints nothing.
+
 **Step 6: Commit**
 
 ```bash
-git add research/round2/benchmark/settings tests/variant-settings.test.ts
+git add research/round2/benchmark/settings/*.json research/round2/benchmark/settings/README.md tests/variant-settings.test.ts
 git commit -m "settings: the 18 variant files carry only their research block"
 ```
 
@@ -251,11 +283,12 @@ git commit -m "settings: the 18 variant files carry only their research block"
 **Parallel group:** B1. **Depends on:** nothing. It reads the `provider_error` state that Task 7 writes. Its tests use fixtures.
 
 **Files:**
-- Create: `research/round2/benchmark/outcomes.py` (`harbor_grade` and `reward` move here from `harbor_benchmark.py:336-356`)
+- Create: `research/round2/benchmark/outcomes.py` (`harbor_grade` and `reward`, renamed `control_reward`, move here from `harbor_benchmark.py:336-356`)
 - Create: `research/round2/benchmark/test_outcomes.py`
 - Modify: `research/round2/benchmark/benchmark_usage.py:22-29` (rename `_json_lines` → `json_lines`; update its three callers)
 - Modify: `research/round2/benchmark/harbor_benchmark.py`:
   - the module docstring, 17-20;
+  - `RUNNER_FILES`, 56-57 (add `outcomes.py`, so the fingerprint covers it until Task 4 replaces the list);
   - `settled`, 302-304;
   - `archive_pending_attempt`, 307-311;
   - `work_items`, 314-323;
@@ -263,28 +296,32 @@ git commit -m "settings: the 18 variant files carry only their research block"
   - `trial_row`, 382-400;
   - `interrupted_rows`, 403-414;
   - `run_trials`, 463-479;
-  - `run_controls`, 508-509;
+  - `run_controls`, 491 and 498;
   - `setup_summary`, 559-585;
   - `write_report`, 626-673;
   - `run_live`, 714-746;
-  - the plan's `schemaVersion`, 199 and 222;
+  - the plan's `schemaVersion`, 204 and 222;
 - Modify: `research/round2/benchmark/test_harbor_benchmark.py`:
   - imports, 15-17;
+  - `plan_fixture`'s `schemaVersion`, 72;
   - `NoRetryTest`, 113-134;
-  - `OutcomeTest`, 136-143;
-  - `ReportTest`, 330-367;
-  - the resume test, 466-503;
-  - `plan_fixture`, 63;
-- Modify: `research/round2/benchmark/benchmark-history.mjs`, `benchmark-history.html` (lines 15, 18, 24, 91, 100, 125, 141), `benchmark-history.test.mjs`
+  - `OutcomeTest`, 136-143 (deleted);
+  - `DerivedPackageTest.test_a_control_grade_requires_a_clean_verifier_result`, 157-162 (moves to `test_outcomes.py`);
+  - `ReportTest`, 313-378;
+  - the resume test, 466-501;
+  - a new `RunTrialsTest`;
+- Modify: `research/round2/benchmark/benchmark-history.mjs`, `benchmark-history.html` (lines 15, 18, 24, 87, 91, 100, 120, 125, 141), `benchmark-history.test.mjs`
+- Not here: `package.json` `files` gains `outcomes.py` in Task 3, which edits `package.json` anyway. Two parallel tasks never edit one file.
 
 **Step 1: Write the failing tests** (`test_outcomes.py`)
 
 ```python
 """How a trial ended, from Harbor's receipt and the agent's own records. No Docker, no model."""
 import json
+from types import SimpleNamespace
 import unittest
 
-from outcomes import outcome, pi_provider_failure, provider_failed
+from outcomes import control_reward, outcome, pi_provider_failure, pi_reply_failed, provider_failed
 
 
 def receipt(reward=None, error=None, state=None):
@@ -341,12 +378,35 @@ class PiOutcomeTest(unittest.TestCase):
     def test_standalone_pi_outcomes(self):
         self.assertEqual(outcome(receipt(1), "pi", None), "solved")
         self.assertEqual(outcome(receipt(0), "pi", pi_log(REPLY)), "model failure")
-        self.assertEqual(outcome(receipt(0, "AgentTimeoutError"), "pi", None), "harness failure")
-        self.assertEqual(outcome(receipt(None), "pi", None), "harness failure")
+        self.assertEqual(outcome(receipt(0, "AgentTimeoutError"), "pi", pi_log(REPLY)), "harness failure")
+        self.assertEqual(outcome(receipt(None), "pi", pi_log(REPLY)), "harness failure")
+
+    def test_a_failed_last_reply_is_a_harness_failure_although_pi_exited_0(self):
+        # Pi in JSON mode exits 0 after an error reply, so Harbor records no error (Fact 4). A 401, a 400, a context
+        # overflow, or an error whose retries stopped early is a harness failure, as it is for Chungus (infra_error).
+        early = pi_log(START, ERROR, exhausted(1))
+        aborted = pi_log(REPLY, {"type": "message_end", "message": {"role": "assistant", "stopReason": "aborted"}})
+        for log in (pi_log(ERROR), early, aborted, pi_log("installer noise only"), "", None):
+            with self.subTest(log=log):
+                self.assertTrue(pi_reply_failed(log))
+                self.assertEqual(outcome(receipt(0), "pi", log), "harness failure")
+        self.assertFalse(pi_reply_failed(pi_log(START, ERROR, {"type": "auto_retry_end", "success": True, "attempt": 1}, REPLY)))
 
     def test_controls_are_never_provider_failures(self):
         self.assertFalse(provider_failed(receipt(0, None, "provider_error"), "nop", None))
+
+
+class ControlRewardTest(unittest.TestCase):
+    # Moved from test_harbor_benchmark.py (DerivedPackageTest), with reward renamed control_reward.
+    def test_a_control_grade_requires_a_clean_verifier_result(self):
+        result = SimpleNamespace(reward_valid=True, exception_info=None, verifier_result=SimpleNamespace(rewards={"reward": 0}))
+        self.assertEqual(control_reward(result), 0)
+        result.exception_info = object()
+        self.assertIsNone(control_reward(result))
+        self.assertIsNone(control_reward(None))
 ```
+
+`pi_log("installer noise only")` adds a JSON string, not an event, so the log has no assistant reply at all.
 
 **Step 2: Run them and confirm they fail**
 
@@ -362,9 +422,10 @@ Expected: FAIL with `ModuleNotFoundError: No module named 'outcomes'`.
 - provider failure: the model provider kept failing until the agent's retries ran out. Chungus records this as its
   run state `provider_error`; standalone Pi writes it to its JSON event stream (`pi.txt`). Resume runs these again.
 - model failure: the agent ended normally and Harbor graded the result 0. For Chungus this is the run state
-  `completed` or `budget_exhausted`; for standalone Pi, Harbor recorded no error.
-- harness failure: everything else, so that every trial counts. Harbor recorded an error or gave no grade, or
-  Chungus ended `infra_error`, `unsupported` or `cancelled`, or left no state.
+  `completed` or `budget_exhausted`; for standalone Pi, Harbor recorded no error and Pi's last reply ended normally.
+- harness failure: everything else, so that every trial counts. Harbor recorded an error or gave no grade;
+  Chungus ended `infra_error`, `unsupported` or `cancelled`, or left no state; or standalone Pi's last reply ended
+  in an error (a 401, a 400, a context overflow, retries that stopped early) or was aborted, or Pi recorded no reply.
 """
 from benchmark_usage import json_lines
 
@@ -373,6 +434,8 @@ FINISHED_STATES = ("completed", "budget_exhausted")
 PROVIDER_STATE = "provider_error"
 # Pi's finalError when the user stops a retry series (pi-coding-agent core/agent-session.js, _finishCancelledRetry).
 RETRY_CANCELLED = "Retry cancelled"
+# Stop reasons of a Pi reply that did not end normally.
+FAILED_REPLY = ("error", "aborted")
 
 
 def harbor_grade(saved):
@@ -412,6 +475,16 @@ def pi_provider_failure(log):
     return spent and failed
 
 
+def pi_reply_failed(log):
+    """True when standalone Pi recorded no reply, or its last reply ended in an error or was aborted. Pi in JSON mode
+    exits 0 either way, so Harbor's receipt cannot tell."""
+    last = None
+    for event in json_lines(log):
+        if event.get("type") == "message_end" and (event.get("message") or {}).get("role") == "assistant":
+            last = event["message"]
+    return last is None or last.get("stopReason") in FAILED_REPLY
+
+
 def provider_failed(saved, agent, pi_log=None):
     if agent == "chungus":
         return chungus_state(saved) == PROVIDER_STATE
@@ -430,6 +503,8 @@ def outcome(saved, agent, pi_log=None):
         return "harness failure"
     if agent == "chungus":
         return "model failure" if chungus_state(saved) in FINISHED_STATES else "harness failure"
+    if agent == "pi" and pi_reply_failed(pi_log):
+        return "harness failure"
     return "harness failure" if saved.get("exception_info") else "model failure"
 ```
 
@@ -440,7 +515,10 @@ Expected: PASS.
 
 **Step 5: Write the failing runner tests** (`test_harbor_benchmark.py`)
 
-1. Change the imports so `harbor_grade` comes from `outcomes`, and drop `outcome` and `reward` from the `harbor_benchmark` import. Delete `OutcomeTest`, which `test_outcomes.py` now covers.
+1. Imports and moved tests:
+   - `harbor_grade` comes from `outcomes`; drop `outcome` and `reward` from the `harbor_benchmark` import.
+   - Delete `OutcomeTest`, which `test_outcomes.py` now covers.
+   - Delete `DerivedPackageTest.test_a_control_grade_requires_a_clean_verifier_result` (157-162), which calls `reward`. It moved to `test_outcomes.py` as `ControlRewardTest`.
 2. Rename `NoRetryTest.test_an_errored_trial_is_settled_and_counts_as_harbor_graded_it` to `test_an_errored_trial_is_settled_unless_it_failed_on_the_provider`. Keep its two `NonZeroAgentExitCodeError` cases, which stay settled. Add a Chungus `provider_error` case:
 
 ```python
@@ -451,18 +529,27 @@ Expected: PASS.
             self.assertIn(chungus_item, list(work_items(root, plan, ["task-0"])), "a provider failure runs again")
 ```
 
-3. In `test_resume_counts_and_reschedules_only_interrupted_trials`, give `check_pending` a `**_` parameter, because `run_trials` gains `keep_starting`. Add a fourth directory whose receipt is a Chungus `provider_error`. Assert:
-   - `remaining` grows by one;
-   - the folder is archived as `*.provider-failure-*`, not `*.interrupted-*`.
-4. Add `test_live_stops_starting_trials_after_a_provider_failure`. Call `run_live` with `run_trials` mocked to call `done` for a provider-failed item and then return. Assert:
+3. Rename `test_resume_counts_and_reschedules_only_interrupted_trials` to `test_resume_reschedules_interrupted_and_provider_failed_trials_failed_first`, and give `check_pending` a `**_` parameter, because `run_trials` gains `keep_starting`.
+   - `task-0` has exactly six items (3 setups × 2 attempts). `items[3]` is `(task-0, pi-task-driven, attempt 2)`, a Chungus setup, and it is already pending because it has no folder.
+   - Add a fourth directory for `items[3]` whose `result.json` is `{"agent_result": {"metadata": {"chungus": {"state": "provider_error"}}}}`, with a `log` file like the others.
+   - `resume_plan(root)["remaining"]` stays 5: `items[3]` was pending before and still is.
+   - In `check_pending`, the items are `[items[3], items[1], items[2], items[4], items[5]]`: resume runs the provider-failed trial first, then the rest in their usual order.
+   - After archiving there are exactly one `trials/*/*.provider-failure-*/log` and two `trials/*/*.interrupted-*/log`.
+4. Add `test_live_stops_starting_trials_after_a_provider_failure`. Patch `harbor_benchmark.trial_row` to return a row whose `outcome` is "provider failure", and mock `run_trials` to call `done` for one item and then return. Assert:
    - `run_live` raises `RuntimeError` matching `failed on the model provider.*Resume`;
    - `write_report` was still called;
-   - `keep_starting()` is `False` after the failure.
-5. In `ReportTest`:
+   - the `keep_starting` that `run_live` passed returns `False` after the failure.
+
+   A second case mocks `run_trials` to call `done` the same way and then raise `TrialsNotRun("1 trial(s) could not run; …")`. The one `RuntimeError` from `run_live` names both problems: the provider failure first, then the trials that could not run.
+5. Add `RunTrialsTest.test_no_trial_starts_once_keep_starting_is_false`. It checks `run_trials` itself, which the live tests above mock:
+   - Patch `harbor_benchmark.Trial.create` with an async fake that records its config and returns an object whose `async run()` does nothing.
+   - Call `run_trials` with three `(config, item)` pairs, `parallel=1`, an `on_done` that appends the item to a list, and `keep_starting=lambda: not finished`, where `finished` is that list.
+   - Assert that `Trial.create` was called exactly once, with the first config, and that `run_trials` returned the two later items, which stay pending for resume.
+6. In `ReportTest`:
    - The archived-spend test writes one `*.interrupted-0123` and one `*.provider-failure-4567` folder. Expect `written["archived"]` with a `reason` per row, and `summary["setups"]["pi"]["rerunAttempts"] == {"interrupted": 1, "provider failure": 1}`.
-   - The summary test uses the new labels and expects the keys `harnessFailures` and `providerFailures`.
+   - The summary test uses the new labels and expects the keys `harnessFailures`, `harnessFailureTypes` (still `{"E": 1}`) and `providerFailures`. Its `row()` helper (354-358) has no `chungusState` or `reward`, so `failure_reason` reads both with `row.get`.
    - Expect `solveRate == solved / trials`, where the trials include provider failures.
-6. `plan_fixture` writes `"schemaVersion": 3`.
+7. `plan_fixture` writes `"schemaVersion": 3` (line 72).
 
 Run: `... -m unittest test_harbor_benchmark -v`
 Expected: FAIL on the new and changed tests.
@@ -501,29 +588,44 @@ def archive_pending_attempt(config, agent):
 ```
 
 Then make these changes:
+- `RUNNER_FILES` (56-57) adds `"outcomes.py"`.
 - `work_items` calls `settled(trial_config(...), setup["agent"])`.
-- `run_controls` calls `archive_pending_attempt(config, name)`, and its `receipt`/`reward` uses become `control_reward`.
+- `run_controls` calls `archive_pending_attempt(config, name)`, and its two `reward(receipt(...))` calls (491, 498) become `control_reward(receipt(...))`.
 - `run_live` calls `archive_pending_attempt(config, item[1]["agent"])`.
 - `trial_row` computes `"outcome": outcome(saved, setup["agent"], agent_log(config, setup["agent"]))`.
 - `interrupted_rows` becomes `archived_rows`, which loops over `ARCHIVES` and adds `"reason": reason` to each row.
 
-`run_trials` gains a stop condition. Every trial already queued but not yet started is skipped and stays pending for resume:
+`run_trials` gains a stop condition. Every trial already queued but not yet started is skipped, stays pending for resume, and is returned. Trials that could not run raise `TrialsNotRun`, so `run_live` can tell that error from any other:
 
 ```python
+class TrialsNotRun(RuntimeError):
+    """Harbor could not run some trials; the settled ones are kept."""
+
+
 async def run_trials(configs, parallel, on_done, keep_starting=lambda: True):
+    """Run each (config, item) through Harbor, `parallel` at a time. Returns the items never started because
+    keep_starting() turned false; they stay pending for resume."""
     gate = asyncio.Semaphore(parallel)
-    failures = []
+    failures, skipped = [], []
 
     async def one(config, item):
         async with gate:
             if not keep_starting():
-                return  # left pending; resume runs it
+                skipped.append(item)
+                return
             ...  # unchanged body
+    await asyncio.gather(*(one(config, item) for config, item in configs))
+    if failures:
+        raise TrialsNotRun(f"{len(failures)} trial(s) could not run; see the lines above. Settled trials are kept.")
+    return skipped
 ```
 
-In `run_live`:
+In `run_live`, a provider-failed trial runs first, and after a provider failure no further trial starts:
 
 ```python
+    items = list(work_items(output, plan, eligible))
+    # Resume runs a trial that failed on the provider first, then the rest in their usual order (a stable sort).
+    items.sort(key=lambda item: trial_outcome(trial_config(output, plan, *item), item[1]["agent"]) != "provider failure")
     provider_failures = []
 
     def done(config, item):
@@ -532,17 +634,32 @@ In `run_live`:
             provider_failures.append(row)
         detail = f" ({failure_reason(row)})" if row["outcome"] == "harness failure" else ""
         ...
+    ...  # pending, cleanup, networks, record_phase and archive_pending_attempt as before
+    not_run = None
     try:
         await run_trials(pending, parallel, done, keep_starting=lambda: not provider_failures)
+    except TrialsNotRun as error:
+        not_run = str(error)
     finally:
         summary = write_report(output, plan, collect(output, plan), controls)
+    problems = []
     if provider_failures:
         first = provider_failures[0]
-        raise RuntimeError(f"{first['task']} {first['setup']} attempt {first['attempt']} failed on the model provider; "
-                           "no further trials were started. Resume to run it again and continue.")
+        problems.append(f"{first['task']} {first['setup']} attempt {first['attempt']} failed on the model provider; "
+                        "no further trials were started. Resume to run it again and continue.")
+    if not_run:
+        problems.append(not_run)
+    if problems:
+        raise RuntimeError(" ".join(problems))  # one message, so neither problem hides the other
 ```
 
-`failure_reason(row)` is `row["chungusState"]` when that is set and not in `FINISHED_STATES`. Otherwise it is `row["error"] or "no grade"`.
+The sort runs before `archive_pending_attempt`, while the failed attempt's receipt is still in place.
+
+`failure_reason(row)` says why a harness failure happened, from the row only:
+- `row.get("chungusState")` when it is set and not in `FINISHED_STATES`;
+- else `row.get("error")` (Harbor's exception class) when set;
+- else "no grade" when `row.get("reward")` is None;
+- else "no usable final reply or state" (standalone Pi's last reply failed, or Chungus left no `status.json`).
 
 `setup_summary` counts every outcome:
 
@@ -577,10 +694,11 @@ In `benchmark-history.mjs`:
 - `summarizeSlots` returns `harnessFailures` and `providerFailures` in place of `harnessErrors`.
 
 In `benchmark-history.html`:
-- Use the four labels in lines 15, 24, 91, 100, 141.
+- Use the four labels in lines 15, 24, 87 (the `lists` keys: "Harness failure" and a new "Provider failure"), 91, 100 and 141.
 - Add a "?" mark for provider failure.
-- Add a Provider failures column in 125.
+- Line 120's header "Harness errors" becomes "Harness failures", followed by a new "Provider failures" header; line 125 fills both columns.
 - Line 18 says "attempts interrupted or failed on the provider before they ran again".
+- Afterwards `grep -niE "harness ?errors?" benchmark-history.html benchmark-history.mjs` prints nothing.
 
 Update `benchmark-history.test.mjs` to the new labels and schema. Its `doesNotMatch(/retr(y|ies)/)` check must still pass, so word the new text with "run again", not "retry".
 
@@ -593,7 +711,7 @@ Expected: PASS.
 
 ```bash
 git add research/round2/benchmark/{outcomes.py,test_outcomes.py,benchmark_usage.py,harbor_benchmark.py,test_harbor_benchmark.py,benchmark-history.mjs,benchmark-history.html,benchmark-history.test.mjs}
-git commit -m "benchmark: classify every trial as solved, model, harness or provider failure; resume reruns provider failures"
+git commit -m "benchmark: classify every trial as solved, model, harness or provider failure; resume reruns provider failures first"
 ```
 
 ---
@@ -608,18 +726,21 @@ git commit -m "benchmark: classify every trial as solved, model, harness or prov
 - Delete: `src/benchmark.ts`, `src/benchmark-telemetry.ts`, `extensions/benchmark-view.ts`, `tests/benchmark.test.ts`, `tests/benchmark-progress.test.ts`, `tests/benchmark-view.test.ts`
 - Delete in `research/round2/benchmark/`: `run.ts`, `prepare.ts`, `prepare.test.ts`, `study.mjs`, `study.test.mjs`, `evidence.mjs`, `evidence.test.mjs`, `analyze.mjs`, `analyze.test.mjs`, `native-study.test.ts`, `lcb-oci.ts`, `swe-grader.ts`, `prepare_lcb_smoke.py`, `test_prepare_lcb_smoke.py`, `RUN_STUDY.md`
 - Modify: `src/cli.ts` (remove the `benchmark` command: imports at 10, `graderId` 15, help lines 18 and 26, `implementationFingerprint` 47-61, the `benchmark` branches at 67-83 and 112-126)
-- Modify: `src/usage.ts` (delete `accountInferenceEvents` from 70, `DispatchObservations` 7-14 and `UsageMetric` 15-20, if `npm run typecheck` shows no other user), `tests/usage.test.ts:13-38`
+- Modify: `src/run.ts:45` (the `waitForRun` comment says "propagate benchmark cancellation"; it becomes "propagate cancellation")
+- Modify: `src/usage.ts`: delete `accountInferenceEvents` (72-147), `observedText` (65-67), `DispatchObservations` (9-15) and `UsageMetric` (17-21), and the `baseRole` import (line 1), which only `accountInferenceEvents` uses. Keep `tokenMetrics`, `TokenMetric`, `asRecord`, `normalizeUsage`, `priceTokens` and the price types. Also `tests/usage.test.ts:3` (import) and `:13-38` (the `accountInferenceEvents` case).
 - Modify: `extensions/index.ts`:
   - imports, 8-17;
   - `dependencies`, 35-41;
   - the smoke state `activeBenchmark` and `recentBenchmark`;
   - line 67 (`candidateFilename`);
-  - 296-375 (the `livecodebench` refusal and the smoke command);
+  - 296-299 (the `livecodebench` refusal) and 304-375 (the smoke command); the usage notice at 300-303 stays and becomes unconditional;
+  - the `chungus-benchmark` command description at 404;
   - the status, inspect, cancel and shutdown handlers, 405-442;
 - Modify: `extensions/native-benchmark.ts` (delete 12-13, 16-18, 22-49, 225-347; keep `benchmarkRoot` 37-42)
-- Modify: `tests/native-benchmark.test.ts` (imports 9-16, 18-22; delete the tests at 36, 80, 207 and 225)
-- Modify: `package.json:14-15, 24` (`dist/research/round2/benchmark`, `prepare_lcb_smoke.py`, `study.mjs`), `tsconfig.build.json:4`
-- Modify: `research/round2/benchmark/README.md` (delete sections 1-4, lines 1-191; Task 11 writes the new top)
+- Modify: `tests/native-benchmark.test.ts` (imports 9-16; delete the constants at 18-21 and the `preparedFixture` helper at 57-79; delete the tests at 36, 80, 207 and 225; drop `startBenchmark:` from the tests at 165, 265 and 320)
+- Modify: `package.json:14-15, 24` (`dist/research/round2/benchmark`, `prepare_lcb_smoke.py`, `study.mjs`) and add `outcomes.py` and `livecodebench.py`; `tsconfig.build.json:4`
+- Modify: `research/round2/benchmark/README.md` (delete sections 1-4 and "Offline verification", lines 1-191; Task 11 writes the new top)
+- Modify: `research/round2/capability/PROTOCOL.md:89-94` (item 3 names the deleted `runBenchmark`; mark it historical)
 
 **Step 1: Move the dataset reader, test first**
 
@@ -627,7 +748,15 @@ Create `test_livecodebench.py` with the two tests from `test_prepare_lcb_smoke.p
 - `test_private_data_only_encoding` (64-73);
 - `test_pinned_cache_validates_digest_before_reusing` (102-120).
 
-Change them to call the new signatures below. Run: `... -m unittest test_livecodebench -v`. Expected: FAIL (no module).
+Change them to call the new signatures below:
+- Both used the smoke cohort: `COHORT = smoke.load_cohort()` (line 22) reads `lcb-smoke.json`, and `fixture_bytes()` and `fixture_cohort()` (29-41) build a shard and re-pin it from that cohort. Rewrite these helpers as plain pins. `fixture_bytes()` builds two rows with fixed IDs, and the pin is `{"sha256": sha(payload), "bytes": len(payload)}` with a fixed repository, revision and shard name. Nothing reads `lcb-smoke.json`.
+- `test_private_data_only_encoding` drops the `maxUnpackedPrivateBytes` limit, as `decode_private` does.
+
+Add two tests for behaviour that is new here:
+- `test_a_download_must_have_the_pinned_byte_count`: with `urllib.request.urlopen` patched to return the payload, `download_shard` accepts exactly `pin["bytes"]` bytes. It refuses one byte more and one byte fewer, even with a matching SHA-256 pin, and leaves no file behind.
+- `test_without_fetch_a_missing_shard_is_refused`: `cached_shard(..., fetch=False)` on an empty cache raises `ValueError` matching "Download the dataset first", and never calls `download_shard`.
+
+Run: `... -m unittest test_livecodebench -v`. Expected: FAIL (no module).
 
 Create `livecodebench.py` with these functions, generalised from the smoke cohort's dict to explicit pins:
 - `shard_url(repository, revision, shard)`, from 115-117;
@@ -656,9 +785,12 @@ cd research/round2/benchmark && git rm run.ts prepare.ts prepare.test.ts study.m
 - `run` becomes the only command.
 - The help text keeps the `run` usage only.
 
+`src/run.ts:45`: the comment reads "Await the acknowledged run and propagate cancellation to it."
+
 `src/usage.ts` and `tests/usage.test.ts`:
-- Delete the now-unused exports.
-- Delete the `accountInferenceEvents` test case.
+- Delete what the Files list names. Before deleting each export, check it has no other user with `grep -rn "<name>" src extensions tests research`. `npm run typecheck` cannot show this: `noUnusedLocals` does not flag an unused export.
+- Delete the `baseRole` import too. `noUnusedLocals` does flag an unused import, so typecheck fails if it stays.
+- Delete the `accountInferenceEvents` test case and its import.
 
 `extensions/index.ts`:
 - Remove the deleted imports.
@@ -678,7 +810,8 @@ cd research/round2/benchmark && git rm run.ts prepare.ts prepare.test.ts study.m
       const message = checkpoint ? `Chungus exhausted its budget. Frozen candidate in ${join(result.directory, "attempts", "initial", "candidate")}`
 ```
 
-- Delete the `livecodebench` refusal and the smoke command (296-375). An unknown benchmark word falls through to the usage notice at 300-303. That notice now lists only the SWE commands; Task 4 renames them.
+- Delete the `livecodebench` refusal (296-299) and the smoke command (304-375). Keep the usage notice (300-303) and make it unconditional: drop its `if (raw.trim() !== "livecodebench smoke")` test, so every unknown benchmark word reaches it. Drop its last sentence, "LiveCodeBench smoke is diagnostic only." It then lists only the SWE commands; Task 4 renames them.
+- The `chungus-benchmark` command description (404), "Run a reviewed benchmark diagnostic or inspect readiness", becomes "Run, resume or review a benchmark".
 
 `extensions/native-benchmark.ts`:
 - Delete `LCB_SMOKE`, `expectedModes`, `expectedIds`, `dataRevision`, `expectedDataset`, `NativeBenchmarkHandle`, `PreparePaths`, `benchmarkAssets`, `runSmokePreparation`, `obj`, `exactHash`, `validatePreparedSmoke`, `fingerprint`, `startNativeSmokeBenchmark`.
@@ -687,14 +820,20 @@ cd research/round2/benchmark && git rm run.ts prepare.ts prepare.test.ts study.m
 
 `tests/native-benchmark.test.ts`:
 - Delete the tests at 36 (assets), 80 (preflight), 207 and 225 (smoke).
-- Delete the LCB constants at 18-22.
-- Delete the `prepare` import.
+- Delete the LCB constants at 18-21 (`dataset`, `revision`, `ids`, `image`) and the `preparedFixture` helper (57-79), which only the deleted tests use. Keep `json` (line 22): the tests at 131, 440 and 760-773 use it.
+- Delete the `prepare` import and the deleted names in the imports at 9-16.
+- The tests at 165, 265 and 320 also pass `startBenchmark:` to `chungus(...)`. Remove that property there too: `dependencies` no longer has it, and typecheck refuses the excess property.
 
 `package.json` and `tsconfig.build.json`:
-- Delete `"dist/research/round2/benchmark"`, `"research/round2/benchmark/prepare_lcb_smoke.py"` and `"research/round2/benchmark/study.mjs"` from `files`. Add `"research/round2/benchmark/livecodebench.py"`.
+- Delete `"dist/research/round2/benchmark"`, `"research/round2/benchmark/prepare_lcb_smoke.py"` and `"research/round2/benchmark/study.mjs"` (lines 14, 15 and 24) from `files`.
+- Add `"research/round2/benchmark/livecodebench.py"` and `"research/round2/benchmark/outcomes.py"`. Task 2 creates `outcomes.py` in parallel; this task adds it so that only one B1 task edits `package.json`.
 - `tsconfig.build.json` `include` becomes `["extensions/**/*.ts", "src/cli.ts"]`.
 
 `research/round2/benchmark/README.md`: delete lines 1-191, which describe the deleted runner. Start the file at "## Full Harbor benchmark" under a new `# Benchmarks` heading. Task 11 finishes it.
+
+`research/round2/capability/PROTOCOL.md`: this is the protocol of an earlier, finished experiment. Item 3 (89-94) recommends a grader adapter on the `runBenchmark` API. Keep the item as written and add one line after it: "(Historical: `runBenchmark` was deleted on 2026-12-02. Benchmarks now run on the Harbor runner, where each task's own verifier grades.)"
+
+**Files with no caller for a while.** After this task, `lcb_grade.py`, `lcb-smoke.json`, the reader functions in `livecodebench.py` and `expectedBaseCommit` (`src/application.ts`, `src/pi/repository.ts`) have no caller. Tasks 8, 10 and 12 give them one or delete them. This is acceptable only because all of them land on this branch before it merges; the branch is not merged between these tasks.
 
 **Step 4: Check that nothing still points at the deleted path**
 
@@ -703,7 +842,11 @@ grep -rnE "benchmark\.ts|benchmark-telemetry|benchmark-view|prepare_lcb_smoke|lc
   src extensions tests research package.json tsconfig*.json docs/usage.md README.md | grep -v snapshots/
 ```
 
-Expected: the only matches are in `docs/usage.md`, which Task 11 rewrites. Note them in the commit message.
+Expected: exactly these matches, each left for a later task or kept on purpose. Note them in the commit message.
+- `docs/usage.md:176` (`runBenchmark`): Task 11 rewrites it.
+- `research/round2/benchmark/lcb-smoke.json:2` (its description names `prepare_lcb_smoke.py`): Task 10 deletes the file.
+- `research/round2/capability/PROTOCOL.md:90` (`runBenchmark`): the historical item, marked above.
+- Until Task 1 merges: `research/round2/benchmark/settings/README.md` lines 3, 12, 38 and 84 (`study.mjs`). Task 1 rewrites them.
 
 **Step 5: Run everything**
 
@@ -712,8 +855,14 @@ Expected: PASS. `ls dist/research` fails, because nothing compiles there any mor
 
 **Step 6: Commit**
 
+The `git rm` in Step 2 already staged the deletions. Stage the rest by name:
+
 ```bash
-git add -A src extensions tests research package.json tsconfig.build.json
+git add src/cli.ts src/run.ts src/usage.ts extensions/index.ts extensions/native-benchmark.ts \
+  tests/native-benchmark.test.ts tests/usage.test.ts \
+  research/round2/benchmark/{livecodebench.py,test_livecodebench.py,README.md} research/round2/capability/PROTOCOL.md \
+  package.json tsconfig.build.json
+git status --short   # only the paths above and the Step 2 deletions
 git commit -m "benchmark: delete the second LiveCodeBench path; keep its pinned dataset reader in livecodebench.py"
 ```
 
@@ -838,7 +987,7 @@ In `runHarborBenchmarkPhases`, add `controlsOnly?: true` to the fresh-start vari
 
 The result type becomes `"declined" | "controls" | "finished"`. In `launchHarborBenchmark`, a `"controls"` outcome returns `{ report: join(directory, "controls.json") }`.
 
-In `extensions/index.ts`, the router uses generic command words (Open question 7, option (a)):
+In `extensions/index.ts`, the router uses generic command words (Q7, answered (a)):
 
 ```ts
     const [word = "", rest = ""] = raw.trim().split(/\s+(.*)/s);
@@ -862,7 +1011,7 @@ Also in `extensions/index.ts`:
 
 Delete `auditSweRebenchControls` (`swe-rebench-review.ts:366-417`) and its cases in `tests/swe-rebench-review.test.ts`.
 
-In `package.json`: replace `inspect_swe_rebench.py` with `swe_rebench.py`, delete `run_swe_rebench_controls.py`, and add `release_files.py` and `outcomes.py`.
+In `package.json` (16-17): replace `inspect_swe_rebench.py` with `swe_rebench.py`, delete `run_swe_rebench_controls.py`, and add `release_files.py`. (`outcomes.py` was added in Task 3.)
 
 **Step 5: Run everything**
 
@@ -877,8 +1026,12 @@ prints nothing.
 
 **Step 6: Commit**
 
+The `git mv` and `git rm` in Step 2 already staged the rename and the deletion. Stage the rest by name:
+
 ```bash
-git add -A research/round2/benchmark extensions tests package.json
+git add research/round2/benchmark/{release_files.py,swe_rebench.py,harbor_benchmark.py,test_release_inventory.py,test_harbor_benchmark.py,swe-rebench-review.ts} \
+  extensions/index.ts extensions/native-benchmark.ts tests/native-benchmark.test.ts tests/swe-rebench-review.test.ts package.json
+git add research/round2/benchmark/test_harbor_agent.py   # only if Step 1 changed its imports
 git commit -m "benchmark: one SWE-rebench module, one controls run (prepare + controls, resumable), one implementation fingerprint"
 ```
 
@@ -890,20 +1043,24 @@ git commit -m "benchmark: one SWE-rebench module, one controls run (prepare + co
 
 **Group:** B3 (before Task 6). **Depends on:** Task 4.
 
-**Files:**
+**Scope change (review):** the task entry no longer has `agentMounts`; it existed only to mount a Docker socket, which the checks-in-the-folder decision removed. It gains `answerFile`, which Task 9's standalone Pi adapter reads. This task also makes the runner's own wording kind-neutral.
+
+**Files:** (line numbers as at `6ddb343`; Tasks 2 and 4 move some of them)
 - Modify: `research/round2/benchmark/benchmark_settings.py`:
   - the docstring, 1-7;
   - `DEFAULTS` and `KEYS`, 14-16;
   - `load_settings`, 116-131;
-  - `_apply`, 56-71;
+  - `_apply`, 59-71;
 - Modify: `research/round2/benchmark/harbor-benchmark.json` (add `"benchmark": "swe-rebench"`)
 - Modify: `research/round2/benchmark/swe_rebench.py` (add the source interface below)
 - Modify: `research/round2/benchmark/harbor_benchmark.py`:
-  - `cohort_tasks`, 130-139;
-  - `describe_setups`, 142-156;
+  - the module docstring, 1 and 17-18 ("The Harbor SWE-rebench benchmark", "the reference fix scores 1");
+  - `cohort_tasks`, 132-140;
+  - `describe_setups`, 143-156;
   - `prepare`, 159-217;
-- Modify: `test_benchmark_settings.py`, `test_harbor_benchmark.py` (`PrepareTest`, 231+)
-- Modify: `extensions/native-benchmark.ts` (`BenchmarkDescription` 385-397, `benchmarkDescription` 415-437 gain `benchmark`), `extensions/index.ts` (confirm titles), `tests/native-benchmark.test.ts` (`described()` 23-27, contract tests 757 and 777)
+  - the report's `<title>` and `<h1>`, 653 and 657 ("SWE-rebench benchmark");
+- Modify: `test_benchmark_settings.py`, `test_harbor_benchmark.py` (`PrepareTest`, 231+; `ReportTest`)
+- Modify: `extensions/native-benchmark.ts` (`BenchmarkDescription` 385-397, `benchmarkDescription` 415-437 gain `benchmark`), `extensions/index.ts` (confirm titles), `tests/native-benchmark.test.ts` (`described()` 24-28, contract tests 757 and 777)
 
 **The source interface.** Each kind's module exposes four functions. The runner calls only these.
 
@@ -924,8 +1081,11 @@ A plan task entry always has these keys:
 ```text
 id, baseCommit, instructionSha256, agentTimeoutSec, taskName, taskChecksum, taskTreeSha256, package,
 reference (bool: the task has a solution/ for the oracle control),
-agentMounts (list of Harbor ServiceVolumeConfig for Chungus setups; [] for SWE-rebench)
+answerFile (the workspace file that holds an agent's answer, written from its final reply; null for SWE-rebench,
+            where the answer is the checkout itself)
 ```
+
+`answerFile` has no reader until Task 9, which passes it to standalone Pi. That is acceptable only because both tasks land on this branch before it merges.
 
 **Step 1: Write the failing tests**
 
@@ -942,10 +1102,14 @@ In `test_benchmark_settings.py`:
                 load_settings(path)
 ```
 
+In `test_harbor_benchmark.py`, `plan_fixture`'s task entries gain `"reference": True` and `"answerFile": None`, so they have every key a prepared plan has.
+
 In `PrepareTest`, assert that a prepared plan has:
 - `plan["benchmark"] == "swe-rebench"`;
 - `plan["source"] == {"dataset": ..., "revision": ..., "release": ..., "inventory": {...}, "cohort": {...}}`;
-- `reference: True` and `agentMounts: []` on each task entry.
+- `reference: True` and `answerFile: None` on each task entry.
+
+In `ReportTest`, assert that `report.html`'s `<title>` and `<h1>` name the plan's benchmark (`swe-rebench` for the fixture) and that the file does not contain "SWE-rebench benchmark".
 
 Run: Python suite. Expected: FAIL.
 
@@ -986,7 +1150,9 @@ In `harbor_benchmark.py`:
 - `describe_setups` returns `"benchmark": settings["benchmark"]` and `len(source.cohort_ids(settings))` as `tasks`. It no longer returns `review` or `cutoffs`; the review reads them itself.
 - `prepare` calls `source = SOURCES[loaded["benchmark"]]`, `found = source.load(loaded, fetch=True)` and `source.package(...)` per row.
 - The plan records `"benchmark"`, plus `"source"` with the dataset, revision, release path and the inventory and cohort paths and hashes.
-- `trial_config` adds `mounts=task["agentMounts"] or None` to `EnvironmentConfig` only when `setup["agent"] == "chungus"`. Standalone Pi never gets a mount.
+- The task entries gain `"reference": True` and `"answerFile": None`.
+- The module docstring opens "The Harbor benchmark: every cohort task x every setup x attempts, each graded by the task's own verifier", and the controls sentence says "the untouched task scores 0 and its reference solution scores 1".
+- `write_report` titles the page `{plan['benchmark']} benchmark`, in `<title>` and `<h1>`.
 
 In the extension:
 - `BenchmarkDescription` gains `benchmark: string`, and loses `review` and `cutoffs`.
@@ -1000,7 +1166,8 @@ Python suite, then `npm test && npm run typecheck`. Expected: PASS.
 **Step 4: Commit**
 
 ```bash
-git add -A research/round2/benchmark extensions tests
+git add research/round2/benchmark/{benchmark_settings.py,harbor-benchmark.json,swe_rebench.py,harbor_benchmark.py,test_benchmark_settings.py,test_harbor_benchmark.py} \
+  extensions/native-benchmark.ts extensions/index.ts tests/native-benchmark.test.ts
 git commit -m "benchmark: a settings file names its benchmark kind; the runner reads tasks through that kind's module"
 ```
 
@@ -1019,7 +1186,7 @@ This review does only what the runner does not already do. The table below shows
 | Cohort task hashes against the release | `validate_source`, through `load`. |
 | Training cutoff and date eligibility (88-126, 241-242, 274) | `review` here: from `published()` and the settings' `cutoffs`. A missing cutoff is a note, not a refusal. |
 | The fixed date window `2026-05-15`..`2026-07-01` (274) | Gone. Publication dates are inventory data. |
-| `review.json` dispositions and exclusion reasons (202-296) | Gone (Open question 8). |
+| `review.json` dispositions and exclusion reasons (202-296) | Gone (Q8, answered (a)). |
 | Study budget tiers and the 10,000-attempt limit (297-321) | Gone. The settings give attempts and parallelism. |
 | Control receipts nop 0 and oracle 1 (333-364) | `read_controls` on a prepared run, when `--output` is given. |
 | Workspace metadata audit (128-200) | Gone. It accepted every tree. |
@@ -1121,15 +1288,18 @@ Remove `swe-rebench-workspace-audit.json` from `package.json`.
 Python suite, then `npm test && npm run typecheck && npm run build`. Expected: PASS. Then:
 
 ```bash
-grep -rnE "2026-07-r4|SWEREBENCH_|111|bde5dbaa|0005e459|2026-05-15|2026-07-01|0\.27\.0" extensions src research/round2/benchmark/*.py research/round2/benchmark/*.mjs
+grep -rnE "2026-07-r4|SWEREBENCH_|111 tasks|= 111\b|bde5dbaa|0005e459|2026-05-15|2026-07-01|0\.27\.0" extensions src research/round2/benchmark/*.py research/round2/benchmark/*.mjs
 ```
 
-prints nothing outside test fixtures.
+prints nothing outside test fixtures. The task count is matched as "111 tasks" or "= 111", not as a bare `111`, which also matches unrelated text such as the report's CSS colour `#111`.
 
 **Step 6: Commit**
 
+The `git rm` in Step 4 already staged the deletions. Stage the rest by name:
+
 ```bash
-git add -A research/round2/benchmark extensions tests package.json
+git add research/round2/benchmark/{harbor_benchmark.py,benchmark_settings.py,test_harbor_benchmark.py} \
+  extensions/native-benchmark.ts extensions/index.ts tests/native-benchmark.test.ts package.json
 git commit -m "benchmark: the readiness review is a runner phase that reads only data; delete the hard-coded review"
 ```
 
@@ -1139,14 +1309,14 @@ git commit -m "benchmark: the readiness review is a runner phase that reads only
 
 ### Task 7: Chungus records a provider failure as `provider_error`
 
-**Group:** B4. Run it right after one-plugin Task 2, which edits `src/pi/session.ts`. **Depends on:** one-plugin Task 2. If that task already records provider failures, skip to Step 4 and check the tests below.
+**Group:** B4. **Depends on:** one-plugin Task 2c (saved replies), merged into core and then into this branch at M1. Task 2c also edits `src/pi/session.ts` and `src/storage/runs.ts`, so this task starts from its version of both. One-plugin Task 2 (merged at `6ddb343`) does not record provider failures; this task adds that.
 
-This implements Open question 5, option (a): a provider failure is a *retryable* error whose retries ran out. By Fact 6, a transient failure at the end of a call means its retries ran out. A non-retryable error stays `infra_error`, which is a harness failure: an invalid key (401), a bad request (400) or a context overflow.
+This implements Q5, answered (a): a provider failure is a *retryable* error whose retries ran out. By Fact 6, a transient failure at the end of a call means its retries ran out. A non-retryable error stays `infra_error`, which is a harness failure: an invalid key (401), a bad request (400) or a context overflow.
 
 **Files:**
 - Modify: `src/storage/runs.ts:9` (add `"provider_error"`)
 - Modify: `src/run.ts:23` (add `ProviderFailure`) and `:172-175`
-- Modify: `src/pi/session.ts:~285-290` (the `throw` after the retry loop; the line moves with one-plugin Task 2)
+- Modify: `src/pi/session.ts` (the `throw` after the retry loop: lines 311-316 at `6ddb343`; one-plugin Task 2c moves it down, so find it with `grep -n "did not settle" src/pi/session.ts`)
 - Modify: `src/decision.ts:224, 315-317`
 - Modify: `tests/pi.integration.test.ts:132`, `tests/decision.test.ts:529`, `tests/run.test.ts`
 
@@ -1170,7 +1340,8 @@ export type RunState = "running" | "completed" | "cancelled" | "budget_exhausted
 `src/run.ts`:
 
 ```ts
-/** The model provider kept failing with a retryable error until the retries ran out. A benchmark reruns such a run. */
+/** A model call failed after its retries ran out on a temporary provider error (throttling, overload, a 5xx or a
+ * dropped connection). A 401, a 400 or a context overflow is not one: retrying cannot fix those. */
 export class ProviderFailure extends Error {}
 ...
         : error instanceof UnsupportedRun ? "unsupported"
@@ -1178,15 +1349,18 @@ export class ProviderFailure extends Error {}
         : "infra_error";
 ```
 
-`src/pi/session.ts`: where the role throws "Pi role did not settle with a usable response", throw `ProviderFailure` when the final reply is transient (its retries are spent). The message is unchanged:
+`src/pi/session.ts`: where the role throws "Pi role did not settle with a usable response", throw `ProviderFailure` when the final reply is transient (its retries are spent, Fact 6). Import `ProviderFailure` from `../run.ts`. The message is unchanged, including the `(stopReason: …)` part that one-plugin Task 2 added:
 
 ```ts
+        const reason = reply?.role === "assistant" ? ` (stopReason: ${reply.stopReason})` : "";
         const detail = reply?.role === "assistant" && reply.errorMessage ? `: ${redactCredentials(reply.errorMessage)}` : "";
         const spent = reply?.role === "assistant" && isTransientFailure(reply, selected.model.contextWindow);
-        throw new (spent ? ProviderFailure : Error)(`Pi role did not settle with a usable response${detail}`);
+        throw new (spent ? ProviderFailure : Error)(`Pi role did not settle with a usable response${reason}${detail}`);
 ```
 
-`src/decision.ts`: `ask` returns a transient failure only once its retries are spent:
+Nothing in `src/` mentions a benchmark: the state describes what happened, and the benchmark runner decides what to do with it.
+
+`src/decision.ts` (224 and 315-317): `ask` returns a transient failure only once its retries are spent (`withRecovery`, `src/provider-recovery.ts:32-41`):
 
 ```ts
       if (outcome.kind === "failed") throw providerFailure(outcome.errorMessage,
@@ -1220,15 +1394,18 @@ git commit -m "run: a provider failure that exhausted its retries ends the run a
 
 **Group:** B5. **Depends on:**
 - Task 6;
-- one-plugin Task 10 (`src/gvs5h/protocol.json`, built to `dist/src/gvs5h/protocol.json`);
-- one-plugin Task 1 (`repo.checks[].stdin/stdout/ignoreExitCode`).
+- one-plugin Task 10 (`src/gvs5h/protocol.json`, built to `dist/src/gvs5h/protocol.json`), here since M3;
+- one-plugin Task 4 (checks run in the project folder), here since M1;
+- one-plugin Task 1 (`repo.checks[].stdin/stdout/ignoreExitCode`), here since `6ddb343`.
+
+**Scope change (review):** the task folders carry no container for checks. Sample checks run in the task container as local processes (Fact 8), so there is no Docker CLI in the image, no Docker socket mount and no check image. Q4 was answered (a), so the paper's corrected grader is built here unconditionally. The task entry also sets `answerFile`.
 
 **Files:**
 - Modify: `research/round2/benchmark/livecodebench.py` (add `cohort_ids`, `load`, `package`, `published`, `problem_prompt`, `sample_checks`)
 - Create: `research/round2/benchmark/livecodebench/environment.Dockerfile`, `livecodebench/verifier.Dockerfile`, `livecodebench/test.sh`
 - Move: `research/round2/benchmark/lcb_grade.py` → `research/round2/benchmark/livecodebench/grade.py` (`git mv`, then edit)
 - Modify: `research/round2/benchmark/benchmark_settings.py` (`DEFAULTS["livecodebench"]`, `KIND_KEYS["livecodebench"]`)
-- Modify: `research/round2/benchmark/harbor_benchmark.py` (`SOURCES`; `runner_sources()` adds `livecodebench/*`; controls skip the oracle when `reference` is false)
+- Modify: `research/round2/benchmark/harbor_benchmark.py` (`SOURCES`; `runner_sources()` adds `livecodebench/*`; controls skip the oracle when `reference` is false; the docstring's controls sentence)
 - Modify: `reference/manifest.json` (add the empty `liveCodeBench.evaluator` block below; the owner fills it, see "Steps that cost money or need Docker" 3)
 - Modify: `research/round2/benchmark/test_livecodebench.py`
 
@@ -1245,8 +1422,7 @@ git commit -m "run: a provider failure that exhausted its retries ends the run a
       [environment] network_mode = "allowlist"; allowed_hosts = <setupHosts>
       artifacts = ["/workspace/solution.py"]
   instruction.md            problem_prompt(row): the paper's buildCodePrompt, rendered from protocol.json
-  environment/Dockerfile    FROM <images.task>; COPY --from=<images.dockerCli> /usr/local/bin/docker /usr/local/bin/docker
-                            (only when the task has checks); COPY workspace /workspace; WORKDIR /workspace
+  environment/Dockerfile    FROM <images.task>; COPY workspace /workspace; WORKDIR /workspace
   environment/workspace/    task.md (= instruction.md), solution.py (empty), .chungus.json, .git (one commit)
   tests/Dockerfile          FROM <images.verifier>; COPY evaluator/ /grader/; RUN pip install --no-deps --require-hashes
                             -r /grader/requirements.txt; COPY hidden.json grade.py test.sh /tests/
@@ -1254,17 +1430,24 @@ git commit -m "run: a provider failure that exhausted its retries ends the run a
   solution/solve.sh         only with a reference program: writes it to /workspace/solution.py
 ```
 
-`.chungus.json` (Fact 7, Open question 2 (a)) holds only the problem's own facts:
+**What the task image must contain.** `images.task` is the image Chungus, standalone Pi and the sample checks all run in:
+- `python3`, the interpreter every sample check runs (`["python3", "solution.py"]`);
+- `git`: the agents' checkout check (`harbor_agent.py:72-81`) and Chungus's workspace need the one-commit `.git`;
+- what Harbor's Pi install needs: `bash`, `curl` and CA certificates for its nvm and npm install (`agents/installed/pi.py:247-265`), and `stdbuf` and `tee` (coreutils) for its run command (556-557). Without `curl`, Harbor would install it through the system package manager, whose hosts are not in `setupHosts`.
+
+The default `python:3.12-bookworm` has all of these. Its Python matches the verifier's `python:3.12-slim-bookworm`. Approval step 1 checks a pinned image before it is used.
+
+`.chungus.json` (Fact 7, Q2 (a)) holds only the problem's own facts:
 
 ```json
 { "repo": { "allowedPaths": ["solution.py"], "checks": [ { "id": "sample-1", "argv": ["python3", "solution.py"],
-  "stdin": "…", "stdout": "…", "ignoreExitCode": true, "timeoutMs": <sampleCheckTimeoutMs> } ] },
-  "sandbox": { "image": "<images.checks>" } }
+  "stdin": "…", "stdout": "…", "ignoreExitCode": true, "timeoutMs": <sampleCheckTimeoutMs> } ] } }
 ```
 
 - The checks come from the public samples whose `testtype` contains "stdin", the paper's rule (Fact 12).
-- A problem with no stdin sample gets `{"repo": {"allowedPaths": ["solution.py"]}}` and no sandbox. Its `agentMounts` is `[]`.
-- A problem with checks gets `agentMounts = [{"type": "bind", "source": <dockerSocket>, "target": "/var/run/docker.sock"}]` (Open question 1 (a)).
+- A problem with no stdin sample gets `{"repo": {"allowedPaths": ["solution.py"]}}`.
+- The file has nothing but `repo`. Chungus runs each check as a local process in `/workspace`, inside the task container (Fact 8).
+- The task entry's `answerFile` is `"solution.py"`.
 
 The `.git` commit is made with `git -c user.name=livecodebench -c user.email=livecodebench@invalid commit` and `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE` set to `2000-01-01T00:00:00Z`. That makes `baseCommit` reproducible. `TaskChecks` checks it at run time (`harbor_agent.py:72-81`).
 
@@ -1287,6 +1470,7 @@ Tests:
 1. `test_problem_prompt_is_the_paper_s`:
    - For each oracle case in `reference/fixtures/upstream-oracle.json` with `mode == "single"`, `problem_prompt(case["task"])` equals the user message of `case["expected"]["requests"][0]`.
    - This pins the Python renderer to the paper. It reads the templates (`user.codeQuestion`, `user.codeStarter`, `user.codeStdin`, `prompts.formatStarter`, `prompts.formatStdin`) from `dist/src/gvs5h/protocol.json`. Run `npm run build` first. It fills `{name}` placeholders in one pass and leaves unknown ones as written, like one-plugin Task 3's `fill`.
+   - **Why two renderers exist.** `problem_prompt` is the only renderer the product uses: the benchmark writes its output as `instruction.md` and `task.md`, and nothing in `src/` renders a problem after one-plugin Task 10. One-plugin Task 10 keeps the TypeScript `buildCodePrompt` only as a test helper in `tests/lcb-folder.ts`. The parity tests need it there to turn each of the 29 oracle cases into its problem text, and `npm test` must not need Harbor's Python. Both renderers are pinned to the same oracle requests (this test and the one-plugin parity tests), so neither can drift from the paper without a failing test. This is how this plan meets one-plugin Task 10's "moves to benchmark preparation".
 2. `test_a_task_folder_is_a_valid_harbor_task`:
    - `package` writes the folder.
    - `Task(folder)` loads.
@@ -1295,8 +1479,10 @@ Tests:
    - `git -C environment/workspace rev-parse HEAD` equals `entry["baseCommit"]`, and repeating the build gives the same commit.
    - `solution.py` is empty.
 3. `test_checks_come_from_stdin_samples_only`:
-   - The stdin problem's `.chungus.json` has one check per stdin sample, plus a sandbox and the socket mount.
-   - The functional problem has no checks, no sandbox and no mount.
+   - The stdin problem's `.chungus.json` is `{"repo": {...}}` and nothing else. It has one check per stdin sample, each `["python3", "solution.py"]` with that sample's stdin and stdout, `ignoreExitCode: true` and the settings' `sampleCheckTimeoutMs`.
+   - The functional problem's `.chungus.json` is exactly `{"repo": {"allowedPaths": ["solution.py"]}}`.
+   - `environment/Dockerfile` is exactly the three lines `FROM <images.task>`, `COPY workspace /workspace`, `WORKDIR /workspace`.
+   - Both task entries have `answerFile: "solution.py"`.
 4. `test_hidden_tests_are_every_official_test_and_stay_out_of_the_workspace`:
    - `hidden.json` has public + private inputs in order, with `fn_name`.
    - No file under `environment/` contains a private output.
@@ -1331,7 +1517,7 @@ Run: the Python suite. Expected: FAIL.
   - `instructionSha256` is `sha(task.instruction.encode())`;
   - `agentTimeoutSec` is `task.config.agent.timeout_sec`;
   - `taskTreeSha256` is `tree_digest(destination)`;
-  - `reference` and `agentMounts` are as above.
+  - `reference` is as above, and `answerFile` is `"solution.py"`.
 - `published(found)` returns `{row["question_id"]: [row["contest_date"][:10]]}`.
 
 `livecodebench/grade.py` is moved from `lcb_grade.py` and keeps its evaluator call and pass rule:
@@ -1374,7 +1560,11 @@ if __name__ == "__main__":
     main()
 ```
 
-If Open question 4 is answered (a), the paper's corrected grader: read `patched_grader/rescore.py` at the pinned commit. Make `grade.py` call the same function with the same arguments, and copy `patched_grader/` into `tests/evaluator/`. Add a test that pins the import line `grade.py` uses to the one `rescore.py` uses; the fixture evaluator is a copy of the pinned files.
+Q4 was answered (a): grade with the paper's corrected grader.
+- Read `patched_grader/rescore.py` at the pinned commit, and make `grade.py` call the same function with the same arguments. The `evaluate_generations_by_problem` call above is a placeholder until then.
+- Copy `patched_grader/` into `tests/evaluator/`.
+- Add a test that pins the import line `grade.py` uses to the one `rescore.py` uses. The fixture evaluator is a copy of the pinned files.
+- Until the owner's network step (approval step 3) has fetched `rescore.py`, the evaluator pins in `reference/manifest.json` are empty and `prepare` refuses (below).
 
 `livecodebench/test.sh`:
 
@@ -1387,17 +1577,18 @@ PYTHONPATH=/grader python3 -B /tests/grade.py
 In `benchmark_settings.py`, the defaults file `livecodebench.json` arrives in Task 10. Until then the kind is accepted only with an explicit settings file. Code it as `DEFAULTS["livecodebench"] = HERE / "livecodebench.json"`, with the existence check deferred to `load_settings`. The new keys are:
 
 ```python
-KIND_KEYS["livecodebench"] = ("images", "references", "sampleCheckTimeoutMs", "dockerSocket")
+KIND_KEYS["livecodebench"] = ("images", "references", "sampleCheckTimeoutMs")
 ```
 
-`images` is `{"task", "verifier", "checks", "dockerCli"}`, each pinned by digest. `references` is a path or null. `dockerSocket` is a path.
+`images` is `{"task", "verifier"}`, each pinned by digest. `references` is a path or null. `sampleCheckTimeoutMs` is a positive integer.
 
 In `harbor_benchmark.py`:
 - `SOURCES["livecodebench"] = livecodebench`.
 - `runner_sources()` also returns `sorted(BENCHMARK.glob("livecodebench/*"))`.
 - `run_controls` runs `oracle` only for tasks with `reference`. Eligibility is `nop == 0 and (oracle == 1 or not task["reference"])`.
+- The docstring's controls sentence becomes "the untouched task scores 0, and its reference solution, when it has one, scores 1".
 - `read_controls` accepts `oracle: null` exactly when the plan task has no reference.
-- The report lists "eligible without a reference control" per task (Open question 3).
+- The report lists "eligible without a reference control" per task (Q3, answered (a)).
 
 `reference/manifest.json`: add this block under `liveCodeBench`:
 
@@ -1415,8 +1606,11 @@ Expected: PASS.
 
 **Step 4: Commit**
 
+The `git mv` of `lcb_grade.py` already staged the move. Stage the rest by name:
+
 ```bash
-git add -A research/round2/benchmark reference/manifest.json
+git add research/round2/benchmark/{livecodebench.py,test_livecodebench.py,benchmark_settings.py,harbor_benchmark.py,test_harbor_benchmark.py} \
+  research/round2/benchmark/livecodebench reference/manifest.json
 git commit -m "livecodebench: each problem is a Harbor task (workspace = the LCB folder; separate verifier on the full official tests)"
 ```
 
@@ -1424,21 +1618,32 @@ git commit -m "livecodebench: each problem is a Harbor task (workspace = the LCB
 
 ## Wave B6
 
-### Task 9: Chungus trials combine the setup's settings with the task's `.chungus.json`
+### Task 9: The benchmark's agents on LiveCodeBench: combined settings and saved replies for Chungus, the answer rule for standalone Pi
 
 **Parallel group:** B6 (with Task 10). **Depends on:** Task 8.
 
+**Scope change (review):** this task no longer makes sure a check image is on the host, and it mounts nothing: checks run in the task container (Fact 8). It now also:
+- writes standalone Pi's answer, the last fenced code block of its final reply, to the task's answer file (owner decision; benchmark adapter only);
+- keeps Chungus's saved role replies (one-plugin Task 2c) in every Chungus trial's logs;
+- records the hash of the settings Chungus actually ran.
+
 **Files:**
-- Modify: `research/round2/benchmark/harbor_agent.py` (`ChungusPi.run` 165-183; `populate_context_post_run` 191-203; `EVIDENCE` 27-28)
-- Modify: `research/round2/benchmark/harbor_benchmark.py` (`run_controls` and `run_live`: make sure the check image is on the host)
+- Modify: `research/round2/benchmark/harbor_agent.py`:
+  - `EVIDENCE` 27-28 and `_evidence_command` 147-153 (copy `replies/`);
+  - `NativePi` 84-96 (the answer rule), with two new functions `final_reply` and `last_code_block`;
+  - `ChungusPi.run` 165-183 and `populate_context_post_run` 191-203 (combined settings and their hashes);
+- Modify: `research/round2/benchmark/harbor_benchmark.py` (`trial_config` 260-278: pass the task's `answerFile` to standalone Pi)
 - Modify: `research/round2/benchmark/test_harbor_agent.py`, `test_harbor_benchmark.py`
 
 **Step 1: Write the failing tests**
 
+Settings (`test_harbor_agent.py`):
+
 ```python
 class TaskSettingsTest(unittest.TestCase):
     def test_the_setup_s_settings_and_the_task_s_own_facts_are_combined_and_never_overlap(self):
-        setup, task = '{"replyFile": "solution.py", "roles": {"worker": {"tools": false}}}', '{"repo": {"checks": []}, "sandbox": {"image": "i@sha256:' + "a" * 64 + '"}}'
+        setup = '{"replyFile": "solution.py", "roles": {"worker": {"tools": false}}}'
+        task = '{"repo": {"allowedPaths": ["solution.py"], "checks": []}}'
         self.assertEqual(json.loads(merged_settings(setup, task)), {**json.loads(setup), **json.loads(task)})
         self.assertEqual(merged_settings(setup, None), setup, "SWE-rebench tasks have no .chungus.json")
         self.assertIsNone(merged_settings(None, task), "without setup settings Chungus reads .chungus.json itself")
@@ -1446,12 +1651,45 @@ class TaskSettingsTest(unittest.TestCase):
             merged_settings('{"repo": {}}', task)
 ```
 
-Add an agent test in the existing `test_harbor_agent.py` style, with a fake environment whose `exec` returns the task's `.chungus.json`. Assert:
-- the uploaded `settings.json` is the merged text;
-- `agent/chungus-settings.json` is written to the trial logs;
-- `metadata.chungus.settingsSha256` is the merged file's hash, and `setupSettingsSha256` is the setup file's hash.
+Add agent tests in the existing `test_harbor_agent.py` style, with a `FakeContainer` whose `cat` of `.chungus.json` returns the task's file:
+- With a setup settings file:
+  - the uploaded `settings.json` is the merged text;
+  - `agent/chungus-settings.json` in the trial logs is the same text;
+  - `metadata.chungus.settingsSha256` is its hash, and `setupSettingsSha256` is the setup file's hash.
+- Without a setup settings file, Chungus reads `.chungus.json` itself:
+  - no `--config` is passed and nothing is uploaded as `settings.json`;
+  - `agent/chungus-settings.json` is the task's `.chungus.json`;
+  - `settingsSha256` is that file's hash, never `None`, and `setupSettingsSha256` is `None`. The recorded hash is always the hash of what Chungus ran.
 
-Add a runner test: `trial_config` mounts `agentMounts` for a Chungus setup and never for `pi`. Before any LiveCodeBench trial, `ensure_check_images(plan)` runs `docker image inspect <images.checks>`, and `docker pull` when it is missing, with `subprocess` mocked.
+Saved replies: in `test_the_recorded_patch_events_and_usage_are_copied_even_when_chungus_fails`, the evidence command also copies the run's `replies` folder to `chungus-replies`, with `cp -R`, only when the folder exists.
+
+Standalone Pi's answer:
+
+```python
+def pi_reply(*texts):
+    """Pi's JSON event stream with one assistant message per text; the last one is the final reply."""
+    return "\n".join(json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
+                                                                   "content": [{"type": "text", "text": text}]}})
+                     for text in texts)
+
+
+class AnswerRuleTest(unittest.TestCase):
+    def test_the_answer_is_the_last_fenced_block_of_the_final_reply(self):
+        self.assertEqual(last_code_block(final_reply(pi_reply("Here:\n```python\nprint(1)\n```\n"))), "print(1)")
+        self.assertEqual(last_code_block("```python\nA\n```\nthen\n```python\nB\n```"), "B", "the last block wins")
+        self.assertEqual(last_code_block(final_reply(pi_reply("I could not solve it."))), "", "no block, no answer")
+        self.assertEqual(final_reply(pi_reply("```python\nA\n```", "Done.")), "Done.", "only the final reply counts")
+        self.assertEqual(final_reply(""), "")
+```
+
+Agent tests for `NativePi(answer_file="solution.py")`. Extend `FakeContainer` so a `cat` of the Pi log returns a given event stream. The environment fake records `upload_file(local, remote)` calls with the file's text, and keeps a `files` dict that the mocked `Pi.run` writes to:
+1. **Block present:** the mocked `Pi.run` sets `files["/repo/solution.py"] = "tool output"`, as Pi's file tools would. The log's final reply has a block. Afterwards `/repo/solution.py` holds the block's text, not "tool output".
+2. **No block:** the same, but the final reply has no fenced block. `/repo/solution.py` is uploaded empty, so whatever Pi's tools wrote is not graded.
+3. **Several blocks:** the last block of the final reply is uploaded.
+4. **Pi failed:** the mocked `Pi.run` raises. The answer is still written, and the error still reaches the caller.
+5. **No answer file:** with `answer_file=None` (SWE-rebench), the run reads no log and uploads nothing.
+
+Runner (`test_harbor_benchmark.py`): `trial_config` passes `answer_file` equal to the task's `answerFile` to the `pi` agent, and no `answer_file` to the `chungus` agent.
 
 Run: Python suite. Expected: FAIL.
 
@@ -1472,12 +1710,71 @@ def merged_settings(setup_text, task_text):
 
 In `ChungusPi.run`:
 - After `_checked_repository`, read `.chungus.json` with `cat` through `exec_as_agent`. A non-zero exit means `None`.
-- Compute `merged_settings`.
-- Upload the result in place of `self.settings_text`.
-- Write it to `self.logs_dir / "chungus-settings.json"`.
-- Record both hashes in `populate_context_post_run`.
+- Compute `merged_settings`. When it is not `None`, upload it in place of `self.settings_text`.
+- What Chungus runs with is the merged text, or the task's `.chungus.json` when there is no setup file, or nothing. Write it to `self.logs_dir / "chungus-settings.json"` when there is one.
+- `populate_context_post_run` records `settingsSha256` (the hash of what Chungus ran, or `None` when it ran without settings) and `setupSettingsSha256` (`self.settings_sha256`).
 
-In `harbor_benchmark.py`, `ensure_check_images(plan)` runs at the start of `run_controls` and `run_live` for every distinct `sandbox.image` in the plan's LiveCodeBench tasks. Record those in the task entry as `checkImage` (`None` for SWE). A missing image after the pull is an error before any trial.
+Saved replies:
+- `_evidence_command` also runs `if [ -d "$run/replies" ]; then cp -R "$run/replies" <logs>/chungus-replies; fi`.
+- Name the pair next to `EVIDENCE` as `REPLIES = ("replies", "chungus-replies")`. `EVIDENCE` stays a list of files.
+- Every Chungus trial keeps its replies, SWE-rebench included. The trial container is deleted afterwards, so this copy is the only one.
+
+Standalone Pi's answer rule, in `harbor_agent.py` only:
+
+```python
+def final_reply(log):
+    """The text of standalone Pi's final reply: the text parts of the last assistant message in its JSON event stream."""
+    text = ""
+    for event in json_lines(log):
+        message = event.get("message") or {}
+        if event.get("type") == "message_end" and message.get("role") == "assistant":
+            text = "".join(part.get("text", "") for part in message.get("content") or [] if part.get("type") == "text")
+    return text
+
+
+def last_code_block(text):
+    """The answer in a reply: the lines between its last two fence lines. This is LiveCodeBench's rule, the one
+    Chungus's `extractSubmission` (src/reference/parse.ts:98-104) applies. No fenced block gives an empty answer."""
+    lines = text.split("\n")
+    fences = [index for index, line in enumerate(lines) if "```" in line]
+    return "\n".join(lines[fences[-2] + 1:fences[-1]]) if len(fences) >= 2 else ""
+```
+
+```python
+class NativePi(TaskChecks, Pi):
+    """Harbor's standard Pi agent; only its installation is made image-compatible. On a task with an answer file
+    (LiveCodeBench), the answer is the last fenced code block of Pi's final reply, the rule every agent gets."""
+
+    def __init__(self, *args, answer_file=None, **kwargs):
+        super().__init__(*args, **self._take_checks(kwargs))
+        self.answer_file = answer_file
+
+    async def run(self, instruction, environment, context):
+        repo = await self._checked_repository(instruction, environment)
+        try:
+            await super().run(instruction, environment, context)
+        finally:
+            if self.answer_file is not None:
+                await self._write_answer(environment, repo)
+
+    async def _write_answer(self, environment, repo):
+        """Replace the answer file with the final reply's last code block, whatever Pi's tools wrote there."""
+        log = shlex.quote(str(self.environment_logs_dir / self._OUTPUT_FILENAME))
+        reply = final_reply((await self.exec_as_agent(environment, command=f"cat {log} 2>/dev/null || true")).stdout)
+        with tempfile.TemporaryDirectory(prefix="pi-answer-") as temp:
+            answer = Path(temp) / "answer"
+            answer.write_text(last_code_block(reply))
+            await environment.upload_file(answer, f"{repo}/{self.answer_file}")
+```
+
+Notes:
+- `_OUTPUT_FILENAME` is Harbor's `pi.txt` (`agents/installed/pi.py:133`). It is read through the container, which works whether or not the logs folder is mounted on the host.
+- The upload uses `environment.upload_file`, not `_upload_config_text`, which would make the file private (mode 600).
+- An error while writing the answer is raised, never logged and ignored. Otherwise Pi's own file could be graded.
+- A missing log gives an empty answer. `outcomes.pi_reply_failed` then makes the trial a harness failure (Task 2).
+- `answer_file` comes from the plan's task entry (`answerFile`, Task 5). Neither the rule nor the file name is in Chungus or in the agent class.
+
+In `harbor_benchmark.py`, `trial_config` adds `answer_file=task["answerFile"]` to the kwargs when `setup["agent"] == "pi"`.
 
 **Step 3: Run everything**
 
@@ -1487,7 +1784,7 @@ Python suite. Expected: PASS.
 
 ```bash
 git add research/round2/benchmark/{harbor_agent.py,harbor_benchmark.py,test_harbor_agent.py,test_harbor_benchmark.py}
-git commit -m "benchmark: a Chungus trial runs the setup's settings plus the task's own .chungus.json, with the host's container runtime for checks"
+git commit -m "benchmark: Chungus trials run the setup's settings plus the task's .chungus.json and keep saved replies; standalone Pi's answer is its final reply's last code block"
 ```
 
 ---
@@ -1495,6 +1792,8 @@ git commit -m "benchmark: a Chungus trial runs the setup's settings plus the tas
 ### Task 10: The LiveCodeBench settings and data files
 
 **Parallel group:** B6 (with Task 9). **Depends on:** Task 8.
+
+**Scope change (review):** the settings name no check image, Docker CLI image or Docker socket, and standalone Pi is in the default setups (owner decision).
 
 **Files:**
 - Create: `research/round2/benchmark/livecodebench.json`, `livecodebench-smoke.json`, `lcb-smoke-cohort.json`, `lcb-smoke-references.json`
@@ -1505,12 +1804,15 @@ git commit -m "benchmark: a Chungus trial runs the setup's settings plus the tas
 **Step 1: Write the failing tests**
 
 ```python
-    def test_the_shipped_livecodebench_settings_run_the_paper_s_two_arms_on_lcb100(self):
+    def test_the_shipped_livecodebench_settings_run_standalone_pi_and_the_paper_s_two_arms_on_lcb100(self):
         described = describe_setups(BENCHMARK / "livecodebench.json")
         self.assertEqual(described["benchmark"], "livecodebench")
-        self.assertEqual([(s["mode"], Path(s["settings"]).name) for s in described["setups"]],
-                         [("pi-standard", "paper-lcb-single.json"), ("pi-gvs5h", "paper-lcb-gvs5h.json")])
+        self.assertEqual([(s["id"], s["agent"], s["mode"], s["settings"] and Path(s["settings"]).name) for s in described["setups"]],
+                         [("pi", "pi", None, None),
+                          ("pi-standard_paper-lcb-single", "chungus", "pi-standard", "paper-lcb-single.json"),
+                          ("pi-gvs5h_paper-lcb-gvs5h", "chungus", "pi-gvs5h", "paper-lcb-gvs5h.json")])
         self.assertEqual(described["tasks"], len(json.loads((BENCHMARK / "lcb100_hardest_v6.json").read_text())))
+        self.assertEqual(set(load_settings(BENCHMARK / "livecodebench.json")["images"]), {"task", "verifier"})
 
     def test_the_smoke_settings_are_five_problems_each_with_a_reference(self):
         settings = load_settings(BENCHMARK / "livecodebench-smoke.json")
@@ -1538,20 +1840,23 @@ The extension contract test: the real runner's `setups` reply for `livecodebench
   "setupHosts": ["registry.npmjs.org", "nodejs.org", "raw.githubusercontent.com", "github.com"],
   "prices": {},
   "cutoffs": {},
-  "images": { "task": "python:3.12-bookworm", "verifier": "python:3.12-slim-bookworm",
-              "checks": "python:3.12-slim-bookworm", "dockerCli": "docker:cli" },
+  "images": { "task": "python:3.12-bookworm", "verifier": "python:3.12-slim-bookworm" },
   "references": null,
   "sampleCheckTimeoutMs": 10000,
-  "dockerSocket": "/var/run/docker.sock",
   "setups": [
+    {"id": "pi", "agent": "pi"},
     {"mode": "pi-standard", "settings": "../../../configs/paper-lcb-single.json"},
     {"mode": "pi-gvs5h", "settings": "../../../configs/paper-lcb-gvs5h.json"}
   ]
 }
 ```
 
+- Standalone Pi comes first, as in `harbor-benchmark.json`, so the report compares each Chungus arm with it. It gets the same `instruction.md` as Chungus, and Task 9's answer rule grades it.
+- The two Chungus setup ids in the test are the ones `_chungus_setup` gives a mode plus a settings file: `f"{mode}_{Path(settings).stem}"` (`benchmark_settings.py:158-159`).
+- `images.task` is the image the agents and the sample checks run in. Task 8 lists what it must contain.
+
 - The images are tags until the owner pins them, so `prepare` refuses with the digest message from Task 8 test 7. That is intended: pinning needs Docker.
-- `sampleCheckTimeoutMs` 10000 is the value one-plugin Task 8 uses in `tests/lcb-folder.ts`.
+- `sampleCheckTimeoutMs` 10000 is the value one-plugin Task 8 uses in `tests/lcb-folder.ts`. The checks run with the task image's Python 3.12, the same version as the verifier image.
 - `attempts` and `parallel` match `harbor-benchmark.json`.
 
 The other three files:
@@ -1568,8 +1873,10 @@ Python suite, then `npm test`. Expected: PASS.
 **Step 4: Commit**
 
 ```bash
-git add -A research/round2/benchmark tests/native-benchmark.test.ts package.json
-git commit -m "livecodebench: shipped settings for LCB-100 (the paper's two arms) and the five-problem smoke subset, as data"
+git rm research/round2/benchmark/lcb-smoke.json   # if Step 2 did not already
+git add research/round2/benchmark/{livecodebench.json,livecodebench-smoke.json,lcb-smoke-cohort.json,lcb-smoke-references.json,test_benchmark_settings.py} \
+  tests/native-benchmark.test.ts package.json
+git commit -m "livecodebench: shipped settings for LCB-100 (standalone Pi and the paper's two arms) and the five-problem smoke subset, as data"
 ```
 
 ---
@@ -1594,7 +1901,10 @@ The TOC has one line, "Run a benchmark (SWE-rebench or LiveCodeBench)". Replace 
 - `/chungus benchmark review [DIR] [--settings FILE]`.
 
 It also says:
-- The settings file chooses the benchmark. The default is SWE-rebench (`harbor-benchmark.json`). LiveCodeBench LCB-100 with the paper's two arms is `--settings research/round2/benchmark/livecodebench.json`. The five-problem smoke subset is `livecodebench-smoke.json`.
+- The settings file chooses the benchmark. The default is SWE-rebench (`harbor-benchmark.json`). LiveCodeBench LCB-100 with standalone Pi and the paper's two arms is `--settings research/round2/benchmark/livecodebench.json`. The five-problem smoke subset is `livecodebench-smoke.json`.
+- On LiveCodeBench every agent gets the paper's prompt word for word, and its answer is the last fenced code block of its final reply. Chungus does this through `replyFile`; for standalone Pi the benchmark writes that block to `solution.py`.
+- Chungus's sample checks run in the task container, the project folder, as on your own machine. A LiveCodeBench task needs no Docker inside it.
+- Each Chungus trial keeps its saved role replies in the trial's agent logs (`chungus-replies/`).
 - The four outcomes, word for word from `outcomes.py`.
 - Resume reruns cancelled, interrupted and provider-failed trials and keeps every other finished trial. After a provider failure, live starts no new trials and asks you to resume.
 - Every trial counts in the solve rate.
@@ -1620,10 +1930,10 @@ Every command in it must run as written. The `--help` of `harbor_benchmark.py` a
 **Step 3: Check**
 
 ```bash
-grep -rnE "swe-rebench (full|resume|controls)|livecodebench smoke|harness error|never run again|--allow-private-repo|benchmark --provider|study\.mjs|RUN_STUDY" README.md docs research/round2/benchmark/*.md
+grep -rniE "swe-rebench (full|resume|controls)|livecodebench smoke|harness errors?|never run again|--allow-private-repo|benchmark --provider|study\.mjs|RUN_STUDY" README.md docs/usage.md research/round2/benchmark/*.md
 ```
 
-Expected: nothing.
+Expected: nothing. The gate covers `docs/usage.md` only, not all of `docs`: the plans in `docs/plans/` and the audits in `docs/audit/` quote these strings on purpose and are historical.
 
 Run: `npm test` (`tests/variant-settings.test.ts` reads the settings README).
 
@@ -1641,7 +1951,7 @@ git commit -m "docs: one benchmark section for both kinds, the four outcomes, an
 **Parallel group:** B7 (with Task 11). **Depends on:** one-plugin Task 11 (`src/application.ts`).
 
 **Files:**
-- Modify: `src/application.ts:37, 73` and `src/pi/repository.ts:32, 68` (delete `expectedBaseCommit`: its only callers, the CLI `benchmark` command and `run.ts`, were deleted in Task 3; line numbers as left by the one-plugin plan)
+- Modify: `src/application.ts:37, 73` and `src/pi/repository.ts:34, 101` (delete `expectedBaseCommit`: its only callers, the CLI `benchmark` command and `run.ts`, were deleted in Task 3). These are the lines at `6ddb343`; one-plugin Tasks 7-11 move them, so find them with `grep -rn expectedBaseCommit src`.
 - Modify: tests that pass `expectedBaseCommit`, if any (`grep -rn expectedBaseCommit tests`)
 
 **Step 1: Delete `expectedBaseCommit`**
@@ -1651,89 +1961,85 @@ Run `grep -rn expectedBaseCommit src extensions tests`. Delete the option, its p
 **Step 2: Gates** (each prints nothing)
 
 ```bash
-grep -rnE "inspect_swe_rebench|run_swe_rebench_controls|swe-rebench-review|prepare_lcb_smoke|lcb-oci|swe-grader|benchmark-telemetry|benchmark-view|src/benchmark" src extensions tests research package.json tsconfig*.json docs README.md | grep -v snapshots/
-grep -rnE '"harness error"|interruptedAttempts|schemaVersion": 2' research/round2/benchmark/*.py research/round2/benchmark/*.mjs research/round2/benchmark/*.html
+grep -rnE "inspect_swe_rebench|run_swe_rebench_controls|swe-rebench-review|prepare_lcb_smoke|lcb-oci|swe-grader|benchmark-telemetry|benchmark-view|src/benchmark" src extensions tests research package.json tsconfig*.json docs/usage.md README.md | grep -v snapshots/
+grep -rniE 'harness ?errors?|interruptedAttempts|interruptedCostUsd|schemaVersion": 2' research/round2/benchmark/*.py research/round2/benchmark/*.mjs research/round2/benchmark/*.html
 grep -ln singleReview research/round2/benchmark/settings/*.json
 node -e 'for (const f of require("./package.json").files) if (!require("fs").existsSync(f)) console.log("missing", f)'
 ```
+
+Notes on the gates:
+- The first covers `docs/usage.md`, not all of `docs`: `docs/plans/` and `docs/audit/` name the deleted files on purpose.
+- The second is case-insensitive, so it also catches "Harness errors" (`benchmark-history.html`) and `harnessErrors`.
 
 Run every command: `npm test && npm run typecheck && npm run build`, then the Python suite. Expected: PASS.
 
 **Step 3: Commit**
 
 ```bash
-git add -A src tests
+git add src/application.ts src/pi/repository.ts
+git add <each test file Step 1 changed>   # from grep -rln expectedBaseCommit tests before the change
 git commit -m "cleanup: drop expectedBaseCommit, whose only callers were the deleted benchmark entry points"
 ```
 
 ---
 
-## Owner answers (2026-12-02)
+## Owner decisions (2026-12-02)
 
-- **Q1, checks inside a Harbor trial.** This was settled by an earlier owner decision: checks run "in the project folder, the same way Pi's shell runs commands. No Docker needed. In the benchmark this is the task's container." One-plugin Task 4 (rewritten) runs checks as local processes. As a result:
-  - no Docker socket is mounted and no Docker CLI is put into task images;
-  - a task's `.chungus.json` has no `sandbox`;
-  - the LiveCodeBench environment image needs Python for `solution.py`, and nothing else.
+The body of this plan follows every decision below.
 
-  Fact 8 and Task 8 must be read with this in mind.
-- **Q2-Q8: (a), as recommended.** The owner also accepted this plan's own decisions: a budget-exhausted run that scores 0 is a model failure, schema version 3, digest-pinned images, and no caps on the dataset path.
-- **Standalone Pi on LiveCodeBench: one answer rule for every agent.** Every agent gets the paper's prompt word for word. The answer is the last fenced code block in the agent's final reply, which is how LiveCodeBench itself grades. Chungus already does this through `replyFile`. For standalone Pi, the benchmark's `NativePi` adapter writes that block to `solution.py` after Pi finishes. If there is no block, `solution.py` stays empty and the trial scores 0. Standalone Pi joins the LiveCodeBench default setups. The owner: "we can do that and try it but it's important that we don't become a benchmarking thing. We become a useful harness." So this rule lives only in the benchmark's adapter, and nothing in Chungus changes for it.
+- **One Chungus.** The benchmark runs exactly what a user runs. Nothing benchmark-specific is hard-coded in Chungus: no task IDs, models, or benchmark-only branches or settings. Benchmark-only logic lives in `research/round2/benchmark/`, and `extensions/` only launches the runner.
+- **Replace, don't add.** One runner and one controls path. No parallel runners, shims or half-deleted leftovers.
+- **Checks run in the project folder,** "the same way Pi's shell runs commands. No Docker needed. In the benchmark this is the task's container." One-plugin Task 4 runs checks as local processes and refuses the `sandbox` setting in `pi-*` modes. This plan therefore has no Docker socket, no Docker CLI in task images, no check image and no `sandbox` setting (Fact 8, Tasks 8-10).
+- **Provider failures** (Q5 (a), Q6 (a)):
+  - Only retryable errors (throttling, overload, 5xx, dropped connections) whose retries ran out count. A 401, 400, 404 or context overflow is a harness failure, for Chungus and for standalone Pi (Tasks 2 and 7).
+  - They are recorded separately. After one, live starts no new trials, lets running ones finish, writes the report and stops. Resume reruns them, the failed trial first (Task 2).
+- **Every unsolved trial is classified** as a model, harness or provider failure (Task 2).
+- **LiveCodeBench answers.** Every agent gets the paper's prompt word for word. The answer is the last fenced code block of the agent's final reply. Standalone Pi's `NativePi` adapter writes that block to `solution.py` (Task 9), and standalone Pi is in the default setups (Task 10). The owner: "we can do that and try it but it's important that we don't become a benchmarking thing. We become a useful harness." So the rule lives only in the benchmark's adapter.
+- **Temperature.** The paper's default temperatures are left out on reasoning models, and an explicit per-role setting is always sent (one-plugin plan, "Amendment: temperature and saved replies"). How that meets the single arm's settings file is open: see Q9.
+- **Saved replies.** Each role's reply text is saved under the run's `replies/` (one-plugin Task 2c). Every Chungus trial keeps them in its logs (Task 9).
+- **This plan's own decisions** were accepted: a budget-exhausted run that scores 0 is a model failure, plan schema version 3, digest-pinned images, and no caps on the dataset path.
+
+## Questions the owner answered
+
+1. **Where Chungus's checks run inside a Harbor trial.** Answered by the decision above: in the task container, as local processes. The earlier Docker socket design was removed.
+2. **How a setup's settings and the task folder's `.chungus.json` combine.** (a): the benchmark's Chungus agent writes one file per trial, the setup's settings plus the task's `repo`, and refuses any key both set. This is what a user writes by hand for one problem (Task 9).
+3. **Controls for LCB-100, which has no reference solutions.** (a): only the nop control runs for a task without a reference. Such a task is eligible when the empty `solution.py` scores 0, and the report counts these tasks separately. The smoke subset keeps its five reference programs, so it checks the verifier both ways (Task 8).
+4. **Which grader.** (a): the paper's corrected grader (`patched_grader/` applied the way `rescore.py` applies it), so numbers are comparable with the paper (Task 8).
+5. **Which provider errors count as provider failures.** (a): only retryable errors whose retries ran out, the rule the retry policy uses (Tasks 2 and 7).
+6. **What live does after a provider failure.** (a): it starts no new trials, lets running trials finish, writes the report and exits, asking you to resume. Resume runs the failed trial first, then the rest: "you fail on number 4, now you restart number 4" (Task 2).
+7. **Command names.** (a): `/chungus benchmark full|controls|resume|review [--settings FILE]`; the settings file says which benchmark (Task 4).
+8. **What the readiness review keeps.** (a): a data-only review covering the release against its inventory and cohort, publication dates against the model's cutoff in the settings, and a prepared run's controls. The `review.json` dispositions, the exclusion vocabulary, the study budget tiers and the workspace audit are gone (Task 6).
 
 ## Open questions for the owner
 
-1. **How Chungus's output checks run inside a Harbor trial.** Checks need a container runtime (Fact 8), and a Harbor task container has none.
-   - (a) Mount the host's Docker socket into the agent environment of Chungus LiveCodeBench trials only, with the Docker CLI copied into the task image. Chungus runs its checks exactly as on a user's machine, with no Chungus change. Standalone Pi, which has a shell, never gets the socket. **Recommended.**
-   - (b) A new Chungus sandbox runtime that runs checks as a local process, for when Chungus itself already runs inside a container. This is a Chungus behaviour change.
-   - (c) No checks in Harbor LiveCodeBench runs. The paper's verifier step never runs, so pi-gvs5h would not be the paper's loop.
-2. **How a setup's settings and the task folder's `.chungus.json` combine.** Chungus reads one settings file (Fact 7).
-   - (a) The benchmark's Chungus agent writes one file per trial: the setup's settings plus the task's `repo` and `sandbox`. It refuses any key both set. This is what a user writes by hand for one problem. **Recommended.**
-   - (b) One Harbor task per arm, each with a complete `.chungus.json`. That doubles the tasks and controls.
-   - (c) Chungus learns to layer settings files. This is a Chungus behaviour change.
-3. **Controls for LCB-100, which has no reference solutions.**
-   - (a) Run only the nop control when a task has no reference. A task is eligible when the empty `solution.py` scores 0, and the report counts these tasks separately. **Recommended.**
-   - (b) Write or obtain reference programs for all 100 problems, then run both controls.
-   - (c) No controls for LiveCodeBench.
-   - The smoke subset keeps its five reference programs, so it checks the verifier both ways.
-4. **Which grader.**
-   - (a) The paper's corrected grader (`patched_grader/` applied the way `rescore.py` applies it), so numbers are comparable with the paper. **Recommended.**
-   - (b) The stock official evaluator call that `lcb_grade.py` makes today.
-5. **Which provider errors count as provider failures.**
-   - (a) Only retryable errors (throttling, overload, 5xx, dropped connections) whose retries ran out, the same rule the retry policy uses. A 401, 400, 404 or context overflow stays a harness failure, because rerunning would not help without a fix. **Recommended.**
-   - (b) Any error reply from the provider, including an invalid key and quota errors. Then Task 7 also changes the 401 tests at `tests/pi.integration.test.ts:105,258` and `tests/decision.test.ts:493`, and one-plugin Task 8's `single-infra` case.
-6. **What live does after a provider failure.**
-   - (a) It starts no new trials, lets running trials finish, writes the report and exits, asking you to resume. Resume runs the failed trial first and then the rest. **Recommended.** It matches "you fail on number 4, now you restart number 4".
-   - (b) It keeps going, and resume reruns every provider failure at the end.
-7. **Command names.**
-   - (a) `/chungus benchmark full|controls|resume|review [--settings FILE]`, where the settings file says which benchmark. **Recommended.**
-   - (b) Keep a benchmark prefix (`swe-rebench full`, `livecodebench full`, …), which adds a second word that the settings file already decides.
-8. **What the readiness review keeps.**
-   - (a) A data-only review:
-     - the release against its inventory and cohort;
-     - publication dates against the model's cutoff in the settings;
-     - a prepared run's controls.
-     It drops the hand-written `review.json` dispositions, the exclusion vocabulary, the study budget tiers and the workspace audit. **Recommended.**
-   - (b) Keep per-task dispositions as a data file per benchmark, checked by the review.
+9. **The single arm's temperature on reasoning models.** One-plugin Task 8's `configs/paper-lcb-single.json` sets `roles.standard.temperature: 0.2` explicitly. An explicit setting is always sent, so on a reasoning model (such as Luna) the single arm sends 0.2. The pi-gvs5h arm sets no temperatures, so its paper defaults are left out. On a reasoning model the two arms therefore differ in whether a temperature is sent at all.
+   - (a) `paper-lcb-single.json` leaves the temperature out. Both arms then behave the same on reasoning models. The cost: on a non-reasoning model the single arm no longer sends the paper's 0.2. One-plugin Task 8's test that pins the file's temperature to `protocol.roles.single.temperature` changes with it.
+   - (b) Keep the explicit 0.2. The single arm matches the paper on every model, and the two arms differ on reasoning models. The report should then say so.
+   - This plan does not choose. Nothing in Tasks 1-12 depends on the answer; it changes only one-plugin Task 8's settings file and test.
 
 ## Risks
 
-1. **The Docker socket gives root on the host** to whatever can use it inside the container (Open question 1 (a)).
-   - Chungus's model has no shell tool (`src/pi/tools.ts`), and only Chungus LiveCodeBench trials get the socket.
-   - Chungus's check containers run with `--network=none --read-only --user=65532 --cap-drop=ALL`.
-   - A Chungus bug that ran arbitrary commands through the socket would still reach the host.
+1. **Checks run with the agent's access inside the task container.**
+   - A sample check runs `python3 solution.py` as a local process in `/workspace`, with the agent phase's `no-network` policy, as it would on a user's machine.
+   - A candidate program that writes files can change the workspace, including `solution.py`. The verifier grades `solution.py` as the trial left it. The paper's own sample runs had the same exposure.
+   - Nothing reaches the host: there is no socket and no mount.
 2. **The problem prompt is rendered in Python and in TypeScript.**
-   - Task 8 test 1 pins the Python renderer to the paper's oracle requests through the built `protocol.json`.
-   - A future template change that only the TypeScript side handles would fail that test, not pass silently.
+   - The benchmark uses only the Python renderer. The TypeScript one is a test helper for the parity tests (Task 8, "Why two renderers exist").
+   - Task 8 test 1 pins the Python renderer to the paper's oracle requests through the built `protocol.json`. A future template change that only the TypeScript side handles would fail that test, not pass silently.
 3. **LCB-100's contest dates (2025) are before most current models' training cutoffs.** The review reports this; it does not block. Results are paper parity, not a contamination-free score.
 4. **Size.**
    - The two shards are about 692 MB.
    - Some problems' hidden tests are tens of MB. Each task bundles its hidden tests in its own verifier image, so 100 tasks mean 100 verifier images.
    - Docker layer sharing keeps the evaluator and Python layers shared.
 5. **The verifier image build needs network for `pip`.** It is pinned with `--require-hashes`. A build failure is a harness failure in controls, before any paid trial.
-6. **Pi's event names.** Standalone Pi's provider-failure detection reads `auto_retry_start` and `auto_retry_end` from Pi 1.7.0. A Pi upgrade that renames them would turn provider failures back into model failures. `test_outcomes.py` pins the shapes. Re-check on every Pi upgrade.
-7. **Harbor's regex on Chungus output.** For Chungus trials the runner ignores Harbor's exception class. If `status.json` is missing (the copy failed), the trial is a harness failure even if the provider was at fault. That counts against Chungus, never for it.
-8. **One-plugin Task 11's per-mode refusal must accept the merged LiveCodeBench settings** (`replyFile`, `roles`, `repo`, `sandbox`) for `pi-standard` and `pi-gvs5h`. If it refuses any of them, the arms fail at start as harness failures in the first smoke.
-9. **History.** `benchmark-history.mjs` skips schema-2 runs. The published 2026-12-01 pages stay in `snapshots/`.
-10. **Old run folders cannot be resumed.** The fingerprint now covers every built file, and the plan schema is 3.
+6. **Pi's event names.**
+   - Standalone Pi's outcome reads `auto_retry_start`, `auto_retry_end` and assistant `message_end` events from Pi 1.7.0, and its answer is read from the last assistant `message_end`.
+   - A Pi upgrade that renames them would turn provider failures into harness failures and empty the answers. `test_outcomes.py` and Task 9's tests pin the shapes. Re-check on every Pi upgrade.
+7. **Harbor's regex on Chungus output.** For Chungus trials the runner ignores Harbor's exception class. If `status.json` is missing (the copy failed), the trial is a harness failure even if the provider was at fault. That counts against Chungus, never for it. A standalone Pi trial without a recorded reply counts the same way.
+8. **One-plugin Task 11's per-mode refusal must keep accepting the merged LiveCodeBench settings** (`replyFile`, `roles`, `repo`) for `pi-standard` and `pi-gvs5h`. Its planned `modeSettings` does. If a later change refuses any of them, the arms fail at start as harness failures in the first smoke.
+9. **The task image's contents.** Chungus, standalone Pi and the sample checks all depend on what `images.task` contains (Task 8). An image without `git`, `curl` or `stdbuf` fails at agent install, and the trials are harness failures. Approval step 1 checks the pinned image before any trial.
+10. **History.** `benchmark-history.mjs` skips schema-2 runs. The published 2026-12-01 pages stay in `snapshots/`.
+11. **Old run folders cannot be resumed.** The fingerprint now covers every built file, and the plan schema is 3.
 
 ## Steps that cost money or need Docker (each needs the owner's approval)
 
@@ -1741,12 +2047,12 @@ Nothing in Tasks 1-12 runs any of these. Tests use fixtures and mocks.
 
 | # | Step | Needs | Cost |
 |---|---|---|---|
-| 1 | Pin `images.task`, `images.verifier`, `images.checks`, `images.dockerCli` in `livecodebench.json` by digest (`docker pull` + `docker image inspect --format '{{json .RepoDigests}}'`) | Docker, network | none |
+| 1 | Pin `images.task` and `images.verifier` in `livecodebench.json` by digest (`docker pull` + `docker image inspect --format '{{json .RepoDigests}}'`). Check the task image: `docker run --rm <images.task> sh -c 'command -v python3 git curl bash stdbuf tee'` prints six paths | Docker, network | none |
 | 2 | Download the two LiveCodeBench shards (the first `prepare` with `livecodebench.json` does this) | network only (~692 MB) | none |
-| 3 | Fetch the evaluator files from GVS5H at commit `40ec3d29…`, write their sha256 to `reference/manifest.json` → `liveCodeBench.evaluator.files`, read `rescore.py` for Open question 4 and `timeoutSec`, and write the verifier's pip requirements with hashes | network only | none |
-| 4 | LiveCodeBench smoke controls: `/chungus benchmark controls --settings research/round2/benchmark/livecodebench-smoke.json`. It builds 5 task images and 5 verifier images and runs nop + oracle | Docker | none |
-| 5 | LCB-100 controls (`controls --settings …/livecodebench.json`): 100 task images and 100 verifier images, nop only (Open question 3 (a)) | Docker | none |
+| 3 | Fetch the evaluator files from GVS5H at commit `40ec3d29…`, write their sha256 to `reference/manifest.json` → `liveCodeBench.evaluator.files`, read `rescore.py` for Q4 and `timeoutSec`, and write the verifier's pip requirements with hashes | network only | none |
+| 4 | LiveCodeBench smoke controls: `/chungus benchmark controls --settings research/round2/benchmark/livecodebench-smoke.json`. It builds 5 task images and 5 verifier images and runs nop + oracle | Docker; network for base image pulls and `pip` in the verifier build | none |
+| 5 | LCB-100 controls (`controls --settings …/livecodebench.json`): 100 task images and 100 verifier images, nop only (Q3 (a)) | Docker; network for base image pulls and `pip` in the verifier build | none |
 | 6 | SWE-rebench controls again under the new runner (the fingerprint changed) | Docker | none |
-| 7 | One-trial smoke of each LiveCodeBench arm on one smoke problem (`tasks: ["abc393_b"]`, `attempts: 1`). It checks the Docker socket and the checks inside the trial, and one-plugin Risk 1 (temperature) | Docker, model | 2 paid trials |
-| 8 | LCB-100 live: 100 tasks × 2 arms × 3 attempts = 600 trials | Docker, model | paid |
+| 7 | One-trial smoke of each LiveCodeBench setup on one smoke problem (`tasks: ["abc393_b"]`, `attempts: 1`): standalone Pi, pi-standard and pi-gvs5h. It checks that the sample checks run inside the trial container, that standalone Pi's answer lands in `solution.py`, that `chungus-replies/` is in each Chungus trial's logs, and one-plugin Risk 1 (temperature) | Docker, model | 3 paid trials |
+| 8 | LCB-100 live: 100 tasks × 3 setups × 3 attempts = 900 trials | Docker, model | paid |
 | 9 | SWE-rebench live with the new classification | Docker, model | paid |
