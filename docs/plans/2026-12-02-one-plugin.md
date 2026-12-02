@@ -1617,6 +1617,11 @@ export async function loadConfig(path: string | undefined, mode?: Mode): Promise
 
 **Amendment (implementation):** an empty object is not a setting the mode ignores when it sits on the way to a setting the mode reads. `{"repo": {}}` for pi-gvs5h, `{"research": {}}` for pi-single-budgeted and `{"roles": {}}` are accepted, as `parseConfig` accepted them. An empty object at path P is read when P is a prefix of a pattern's fixed parts, or a wide pattern's fixed parts are a prefix of P. The role check runs only when the path reaches a role name. `{"research": {}}` for pi-standard is still refused, because that mode reads nothing under `research`.
 
+**Amendments (Task 11 review):**
+- **Role instances.** A key with an instance (`role:x`) is accepted only for the instances the mode creates: `worker:<number>` in pi-gvs5h (`src/gvs5h/prompts.ts`) and pi-task-driven (`src/pi/task-driven.ts`), and `standard:repair-<n>`/`standard:review-<n>` in pi-single-budgeted (`src/pi/repository.ts`). pi-standard creates none. `src/modes.ts` holds that table next to `modeRoles`. Any other instance is refused at its key, for example `Setting roles.standard:review-2 is not used by mode pi-standard`.
+- **Parse first.** `loadConfig` runs `parseConfig` before the refusal, so an unknown setting gets "Unknown config field" and a bad value gets its value error, never "not used by mode".
+- **One rule, one place.** `checkReplySettings` no longer special-cases pi-task-driven's `standard` without entry routing (added in Task 9's review). For any user, `launch` refuses `roles.standard` first, so that rule decided nothing.
+
 **Step 4: Run and confirm it passes**
 
 Run: `node --experimental-strip-types --test tests/modes.test.ts tests/application.test.ts` → PASS.
