@@ -150,7 +150,8 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal(rankedResult.state, "completed");
   assert.deepEqual(rankedResult.summary, { candidate: 0.8 });
 
-  // End-to-end repository scheduling and tool/patch adapter, retaining the original checkout.
+  // End-to-end repository scheduling and tool/patch adapter. Each run starts from the committed checkout,
+  // whether the workspace edits a copy or the checkout itself.
   const { startRepository } = await import("../src/pi/repository.ts");
   const source = join(output, "source");
   await mkdir(join(source, "src"), { recursive: true });
@@ -160,6 +161,11 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   const git = (...args: string[]) => execFileSync("git", ["-C", source, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args],
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
   git("init", "--template="); git("add", "src"); git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture");
+  const reset = async () => {
+    git("checkout", "--", "."); git("clean", "-fdq");
+    assert.equal(await readFile(original, "utf8"), "before\n");
+    assert.equal(git("status", "--porcelain"), "");
+  };
   faux.setResponses([
     fauxAssistantMessage(JSON.stringify({ plan: "Update the file", tasks: [{ id: "update", description: "Update value", dependsOn: [] }] })),
     fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "after\n" }), { stopReason: "toolUse" }),
@@ -171,32 +177,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal(repositoryResult.state, "completed", JSON.stringify(repositoryResult.summary));
   assert.equal((repositoryResult.summary as { termination: string }).termination, "tasks_done_unverified");
   assert.match(await readFile(join(repositoryResult.directory, "attempts", "initial", "candidate", "change.patch"), "utf8"), /\+after/);
-  assert.equal(await readFile(original, "utf8"), "before\n");
-  assert.equal(git("status", "--porcelain"), "");
-
-  // Exercise the Harbor workspace through the actual native Pi role runner,
-  // without a provider request or an actual Harbor/Docker trial, on a checkout the image changed.
-  await writeFile(join(source, "src", "setup.txt"), "prepared\n");
-  faux.setResponses([
-    fauxAssistantMessage(JSON.stringify({ plan: "Update the file", tasks: [{ id: "update", description: "Update value", dependsOn: [] }] })),
-    fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "harbor candidate\n" }), { stopReason: "toolUse" }),
-    fauxAssistantMessage(JSON.stringify({ status: "done", notes: "Updated", summary: "Changed the text" })),
-  ]);
-  const harborRun = await startRepository("pi-task-driven", parseConfig({ output, maxCalls: 5, repo: { allowedPaths: ["src"] } }),
-    { repo: source, task: "Update the value", pi: host, expectedBaseCommit: git("rev-parse", "HEAD").trim(), harbor: true });
-  const harborResult = await harborRun.result;
-  assert.equal(harborResult.state, "completed", JSON.stringify(harborResult.summary));
-  const harborPatch = join(harborResult.directory, "attempts", "initial", "candidate", "change.patch");
-  assert.match(await readFile(harborPatch, "utf8"), /\+harbor candidate/);
-  git("apply", "--check", "--", harborPatch);
-  assert.equal(await readFile(original, "utf8"), "before\n");
-  const harborEvents = (await readFile(join(harborResult.directory, "events.jsonl"), "utf8")).trim().split("\n")
-    .map((line) => JSON.parse(line) as Record<string, unknown>);
-  const prepared = harborEvents.filter(({ type }) => type === "harbor_checkout_prepared");
-  const setup = { mode: "100644", oid: git("hash-object", "--", "src/setup.txt").trim() };
-  assert.deepEqual(prepared.map(({ paths, entries }) => ({ paths, entries })), [{ paths: ["src/setup.txt"], entries: { "src/setup.txt": setup } }]);
-  assert.equal(git("ls-tree", String(prepared[0]!.startTree), "--", "src/setup.txt"), `100644 blob ${setup.oid}\tsrc/setup.txt\n`);
-  git("checkout", "--", "src/setup.txt");
+  await reset();
 
   // Invalid model metadata is a measured failed attempt, not an evaluator outage.
   // A malformed second worker may not replace the last previously accepted patch.
@@ -228,7 +209,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.match(protocolCandidate, /\+accepted/);
   assert.doesNotMatch(protocolCandidate, /\+unaccepted/);
   assert.equal((badWorkerResult.summary as { candidateSha256: string }).candidateSha256, sha256(protocolCandidate));
-  assert.equal(await readFile(original, "utf8"), "before\n");
+  await reset();
 
   // A plain Pi agent interrupted after a settled tool batch must submit its candidate too.
   faux.setResponses([fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "budgeted\n" }), { stopReason: "toolUse" })]);
@@ -239,7 +220,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   const patch = await readFile(join(cappedResult.directory, "attempts", "initial", "candidate", "change.patch"), "utf8");
   assert.match(patch, /\+budgeted/);
   assert.equal((cappedResult.summary as { candidateSha256: string }).candidateSha256, sha256(patch));
-  assert.equal(await readFile(original, "utf8"), "before\n");
+  await reset();
 
   // A per-role tool budget still applies when a larger per-slot budget is configured alongside it.
   const readValue = () => fauxAssistantMessage(fauxToolCall("repo_read", { path: "src/value.txt" }), { stopReason: "toolUse" });

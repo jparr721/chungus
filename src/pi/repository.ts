@@ -14,13 +14,12 @@ import type { RunContext } from "../run.ts";
 import { assertOutside, atomicWrite, defaultRepositoryOutput, sha256 } from "../storage/runs.ts";
 import { selectRoleHandoff } from "../system-control/handoff.ts";
 import type { RoleHandoffInput } from "../system-control/handoff.ts";
-import { buildFloor, buildMap } from "../system-control/build.ts";
 import { localize } from "../system-control/localize.ts";
 import { linkEntries, parseMap, serializeMap } from "../system-control/map.ts";
 import type { SystemMap } from "../system-control/map.ts";
-import { maintainMap, withPreparedFiles } from "../system-control/maintain.ts";
+import { maintainMap, withStartingChanges } from "../system-control/maintain.ts";
 import { currentTaskFindings, resolveTaskFindings } from "../system-control/task-map.ts";
-import { loadSystemMap } from "../system-control/verify.ts";
+import { loadSystemMap, startingChanges } from "../system-control/verify.ts";
 import { createRepositoryChecker } from "../verification/repository.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
 import { createPiRoleRunner, resolvePiSession, sessionForRole } from "./session.ts";
@@ -29,7 +28,6 @@ import { bounded, OUTPUT_LIMIT, repositoryTools } from "./tools.ts";
 import { runTaskDriven } from "./task-driven.ts";
 import { accessPolicy, openRepository, resolveRepository } from "./workspace.ts";
 import type { RepositorySource } from "./workspace.ts";
-import { openHarborWorkspace, resolveHarborRepository } from "./harbor-workspace.ts";
 
 export type RepositoryMode = Extract<Mode, `pi-${string}`>;
 type RepositoryChecker = ReturnType<typeof createRepositoryChecker>;
@@ -38,9 +36,8 @@ interface RepositoryOptions {
   readonly repo: string;
   readonly task: string;
   readonly pi: PiSession;
+  /** Optional: refuse a checkout whose HEAD is not this commit. */
   readonly expectedBaseCommit?: string;
-  /** Use Harbor's own checkout through a Git overlay instead of a copied snapshot. */
-  readonly harbor?: boolean;
 }
 
 async function repositoryOutput(config: Config, repo: string): Promise<string> {
@@ -75,15 +72,9 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
   if (!options.task.trim()) throw new Error("Provide a repository task");
   if (config.research?.systemControl?.handoffTokens !== undefined && mode !== "pi-task-driven")
     throw new UnsupportedRun("Joint System Control handoff requires pi-task-driven");
-  if (options.harbor && (!options.expectedBaseCommit || policy.checks.length || config.sandbox))
-    throw new Error("Harbor's diagnostic uses a frozen base and the independent verifier, not nested OCI checks");
-  if (config.research?.systemControl?.build && !options.harbor)
-    throw new Error("In-trial System Control builds require a Harbor checkout");
   const checker = config.sandbox ? createRepositoryChecker(config.sandbox) : undefined;
   if (policy.checks.length && !checker) throw new UnsupportedRun("Repository checks require a configured OCI sandbox");
-  const source = options.harbor
-    ? await resolveHarborRepository(options.repo, options.expectedBaseCommit!)
-    : await resolveRepository(options.repo);
+  const source = await resolveRepository(options.repo);
   if (options.expectedBaseCommit !== undefined && source.base !== options.expectedBaseCommit) throw new Error("Repository base does not match frozen task");
   const output = await repositoryOutput(config, source.root);
   return startRun(mode, { ...config, output }, {
@@ -95,7 +86,7 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
       const rank = research && (mode === "pi-task-driven" || research.systemControl?.localize)
         ? createDecisionRanker(pi, context, research.decision) : undefined;
       return await runRepository(mode, context, source, config, policy, options.task, checker, pi,
-        createPiRoleRunner(pi, context, config.models, true), rank, options.harbor);
+        createPiRoleRunner(pi, context, config.models, true), rank);
     } finally {
       await rm(join(context.store.attempt, "workspace"), { recursive: true, force: true });
     }
@@ -103,38 +94,20 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
 }
 
 async function runRepository(mode: RepositoryMode, context: RunContext, source: RepositorySource, config: Config,
-  policy: RepoPolicy, task: string, checker: RepositoryChecker | undefined, pi: PiSession, runRole: RunRole, rank?: DecisionRanker,
-  harbor?: boolean) {
-  const harborWorkspace = harbor ? await openHarborWorkspace(source, join(context.store.attempt, "workspace"), policy) : undefined;
-  const workspace = harborWorkspace ?? await openRepository(source, join(context.store.attempt, "workspace"), policy);
-  if (harborWorkspace?.prepared.paths.length) context.store.event("harbor_checkout_prepared", { ...harborWorkspace.prepared });
+  policy: RepoPolicy, task: string, checker: RepositoryChecker | undefined, pi: PiSession, runRole: RunRole, rank?: DecisionRanker) {
+  const workspace = await openRepository(source, join(context.store.attempt, "workspace"), policy);
   const systemControl = config.research?.systemControl;
   if (systemControl?.localize && !rank) throw new UnsupportedRun("System Control localization requires a decision model");
   const maintainer = systemControl?.maintain ? resolvePiSession(pi, systemControl.maintain) : undefined;
   const mapDirectory = join(context.store.attempt, "system-control");
   const access = systemControl ? accessPolicy(policy) : undefined;
   let initialMap: SystemMap | undefined;
-  if (systemControl?.build && harborWorkspace) {
-    await context.phase("system-control:build");
-    const started = performance.now();
-    const { repository, builder } = systemControl.build;
-    const tree = harborWorkspace.prepared.startTree;
-    const options = { repo: source.root, repository, commit: source.base, tree, cache: join(mapDirectory, "build"),
-      include: (path: string) => !access?.isProtected(path) };
-    initialMap = builder === "none" ? await buildFloor(options, context.signal)
-      : await buildMap(resolvePiSession(pi, builder), context, options);
-    const bytes = serializeMap(initialMap.header, initialMap.entries);
-    await mkdir(mapDirectory, { recursive: true, mode: 0o700 });
-    await atomicWrite(join(mapDirectory, "base-map.jsonl"), bytes);
-    const usage = initialMap.header.usage;
-    const costUsd = usage === null ? 0 : usage.unknownCostCalls ? null : usage.billedSubtotalUsd + usage.estimatedSubtotalUsd;
-    context.store.event("system_control_trial_map", { mapBuild: { repository, tree, builder: initialMap.header.builder,
-      sha256: sha256(bytes), elapsedMs: Math.round(performance.now() - started), costUsd } });
-  } else if (systemControl?.map) {
+  if (systemControl) {
+    // A prebuilt map describes the base commit; files the checkout already changed keep no stale description.
     const verified = await loadSystemMap(systemControl.map, source);
-    initialMap = withPreparedFiles(verified,
-      await Promise.all((source.prepared ?? []).filter(path => !access?.isProtected(path))
-        .map(async path => ({ path, content: await workspace.readBlob(path) }))));
+    const changed = (await startingChanges(source)).filter(path => !access?.isProtected(path));
+    initialMap = withStartingChanges(verified,
+      await Promise.all(changed.map(async path => ({ path, content: await workspace.readBlob(path) }))));
   }
   const initialEntries = new Map(initialMap?.entries.map(entry => [entry.path, entry]));
   let systemMap = initialMap;

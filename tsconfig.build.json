@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": { "allowJs": false, "outDir": "dist", "rootDir": ".", "declaration": true, "sourceMap": true },
-  "include": ["extensions/**/*.ts", "src/cli.ts", "src/harbor-diagnostic.ts", "research/round2/benchmark/prepare.ts"]
+  "include": ["extensions/**/*.ts", "src/cli.ts", "research/round2/benchmark/prepare.ts"]
 }

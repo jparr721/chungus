@@ -9,7 +9,6 @@ import { benchmarkAssets, HARBOR_DIAGNOSTIC, LCB_SMOKE, preparationEnvironment, 
 import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborDiagnosticHandle } from "../extensions/native-benchmark.ts";
 import { prepare } from "../research/round2/benchmark/prepare.ts";
 import { sha256 } from "../src/storage/runs.ts";
-import { benchmarkConfig } from "../src/harbor-diagnostic.ts";
 
 const dataset = "livecodebench/code_generation_lite:v6-smoke-sliced";
 const revision = "0fe84c3912ea0c4d4a78037083943e8f0c4dd505:test6.jsonl:bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5";
@@ -508,21 +507,4 @@ test("the map benchmark binds builder, selection, and maintenance during its no-
   assert.ok(args.includes("--all-conditions"));
   assert.equal(env.OPENAI_API_KEY, undefined);
   assert.equal(env.TYPESAFE_API_KEY, undefined);
-});
-
-
-test("the Harbor agent configuration requires an in-trial map builder for mapped arms", () => {
-  const directory = "/fixture/run";
-  const build = { repository: "fixture/repo", builder: "openai/gpt-6-luna" };
-  const mapped = { research: { systemControl: { localize: true, variant: "plain", handoffTokens: 768 },
-    decision: { mode: "native-classifier", model: { provider: "typesafe", id: "jev-latest" } } } };
-  const policy = benchmarkConfig(mapped, directory, undefined, build).research?.systemControl;
-  assert.deepEqual(policy?.build, { repository: build.repository, builder: { provider: "openai", id: "gpt-6-luna" } });
-  assert.equal(policy?.handoffTokens, 768);
-  assert.throws(() => benchmarkConfig(mapped, directory), /in-trial builder/);
-  assert.throws(() => benchmarkConfig({}, directory, undefined, build), /in-trial builder/);
-  assert.throws(() => benchmarkConfig(mapped, directory, undefined, { ...build, builder: "other/model" }), /OpenAI provider/);
-  assert.throws(() => benchmarkConfig({ research: {
-    scheduler: { earlyStop: true }, decision: mapped.research.decision,
-  } }, directory), /requires reviewed public checks/);
 });

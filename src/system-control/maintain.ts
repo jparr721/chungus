@@ -14,9 +14,9 @@ function applyEntries(map: SystemMap, entries: Map<string, MapEntry>): SystemMap
   return { header: { ...map.header, files: linked.entries.length }, entries: linked.entries };
 }
 
-/** Harbor can prepare files on top of the frozen base. Retain the current
- * path/blob while withholding a description of the old contents. */
-export function withPreparedFiles(map: SystemMap, changes: readonly Change[]): SystemMap {
+/** A run can start from a checkout that already changed files on top of the map's base commit. Retain the
+ * current path/blob while withholding a description of the old contents. */
+export function withStartingChanges(map: SystemMap, changes: readonly Change[]): SystemMap {
   if (!changes.length) return map;
   const entries = new Map(map.entries.map(entry => [entry.path, entry]));
   for (const { path, content } of changes) {
