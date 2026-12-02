@@ -30,7 +30,7 @@ const modeInstances: Partial<Readonly<Record<Mode, Readonly<Record<string, RegEx
   "pi-single-budgeted": { standard: /^(?:repair|review)-\d+$/ },
 };
 
-/** chungus-gorilla follows the paper: its advisors never get tools, so roles.<advisor>.tools is not read. */
+/** chungus-gorilla runs the paper's loop: its advisors never get tools, so roles.<advisor>.tools is not read. */
 const advisorsWithoutTools: Partial<Record<Mode, readonly string[]>> = {
   "chungus-gorilla": ["primary_plan", "ideation", "primary_manage", "cutoff_summary"],
 };

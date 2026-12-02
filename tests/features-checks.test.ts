@@ -108,7 +108,7 @@ test("rollback returns to the exact version the checks passed, even when every c
   assert.equal(await value(), "value=GOOD\n# formatted\n");
 });
 
-test("rollback, chungus-gorilla", { skip: "chungus-gorilla follows the paper; it has no rollback" });
+test("rollback, chungus-gorilla", { skip: "chungus-gorilla runs the paper's loop; it has no rollback" });
 test("rollback, pi-standard", { skip: "does not apply: pi-standard produces a single candidate, so there is no earlier passing one to return to" });
 
 // --- Finalizer ---------------------------------------------------------------------------------------
@@ -147,7 +147,7 @@ test("finalizer, chungus-gorilla: GVS5H's own finalizer runs when the manager lo
 });
 
 test("finalizer, chungus-gorilla: scheduler.finalizer false skips the finalizer", {
-  skip: "chungus-gorilla follows the paper; its finalizer runs whenever the manager loop ends without done",
+  skip: "chungus-gorilla runs the paper's loop; its finalizer runs whenever the manager loop ends without done",
 });
 
 test("finalizer, pi-standard", { skip: "does not apply: pi-standard is one session with no finalizer; repair rounds are pi-single-budgeted" });
@@ -182,7 +182,7 @@ test("early stop with decision.mode heuristic: a run can stop early at a passing
 });
 
 test("early stop, pi-standard", { skip: "does not apply: pi-standard has no remaining tasks to skip" });
-test("early stop, chungus-gorilla", { skip: "chungus-gorilla follows the paper: its manager decides when to stop, and Chungus refuses research settings for chungus-gorilla (src/modes.ts)" });
+test("early stop, chungus-gorilla", { skip: "chungus-gorilla runs the paper's loop: its manager decides when to stop, and Chungus refuses research settings for chungus-gorilla (src/modes.ts)" });
 
 // --- Without checks ----------------------------------------------------------------------------------
 

@@ -1,5 +1,5 @@
-// chungus-gorilla runs the paper's loop (src/gorilla/loop.ts) on a repository: the paper's roles, prompts, reply format,
-// temperatures and verifier, plus only the workers' file tools and the repository's own checks.
+// chungus-gorilla runs the paper's loop (src/gorilla/loop.ts) on a repository: the paper's roles, reply sections, temperatures
+// and verifier in Chungus's wording, plus only the workers' file tools and the repository's own checks.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -16,9 +16,12 @@ const plan = say("### PLAN\nSet the value.\n### TASKS\n- Set value=GOOD");
 const ideas = say("### NOTES\n- **Value:** one file holds it\n### NEXT\n- Write value=GOOD");
 const manage = (status: "continue" | "done", next = "Set value=GOOD") =>
   say(`### STATUS\n${status}\n### NEXT\n${status === "done" ? "" : next}\n### TASKS\n- [${status === "done" ? "done" : "todo"}] Set value=GOOD`);
-const workerReply = say("### CODE\n```python\nprint(1)\n```\n### NOTES\n- **Value:** set\n### NEXT\nnone\n### STATUS\nsolved");
+const workerReply = say("### NOTES\n- **Value:** set\n### NEXT\nnone\n### STATUS\nsolved");
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const workerSystem = fill(protocol.prompts.worker, { solver: protocol.prompts.solver });
+/** The system prompt of a writer with file tools: edit with them, and reply without code. */
+const workerSystem = fill(protocol.prompts.worker, { solver: protocol.prompts.solverTools, code: "" });
+/** The system prompt of a writer without tools: its CODE section is the solution file. */
+const toollessWorkerSystem = fill(protocol.prompts.worker, { solver: protocol.prompts.solver, code: protocol.prompts.workerCode });
 /** An output check on src/value.txt: it reads `stdin` and prints the file, which must say value=GOOD. */
 const outputCheck = (stdin: string) => ({ repo: { checks: [{ id: "out", stdin, stdout: "value=GOOD\n",
   argv: [process.execPath, "-e", "require('node:fs').readFileSync(0); process.stdout.write(require('node:fs').readFileSync('src/value.txt', 'utf8'))"] }] } });
@@ -32,8 +35,10 @@ test("chungus-gorilla runs the paper's roles: advisors without tools at the pape
   assert.equal(run.requests[0]!.system, protocol.prompts.plan);
   assert.equal(run.requests[1]!.system, protocol.prompts.ideation);
   assert.equal(run.requests[2]!.system, protocol.prompts.manage);
-  // The paper's prompts exactly: a worker with file tools is told nothing more than the paper says.
+  // A worker with file tools is told to make its changes with them, and is asked for no CODE section.
   assert.ok(run.requests[3]!.tools.includes("repo_write"));
+  assert.match(workerSystem, /Make ALL your changes by editing files with your tools, not in your reply\./);
+  assert.doesNotMatch(workerSystem, /### CODE/);
   assert.equal(run.requests[3]!.system, workerSystem);
   assert.equal(run.requests[4]!.system, workerSystem);
   assert.equal(run.requests[0]!.prompt, TASK, "the problem is the task as given");
@@ -75,7 +80,7 @@ test("a failing check overrides the manager's done", async () => {
   assert.match(manages[1]!.prompt, new RegExp("LATEST WORKER RESULT: " + escape(fill(protocol.feedback.failedCheck,
     { passed: "0", total: "1", check: "unit", got: "value is not GOOD\n" }))));
   assert.match(run.prompt("worker:2")!, new RegExp("YOUR TASK: " + escape(fill(protocol.tasks.assigned, { task: protocol.tasks.repair })) + "$"));
-  assert.match(run.last("primary_manage")?.prompt ?? "", /\[SAMPLE TESTS: PASSED all 1 public samples/);
+  assert.match(run.last("primary_manage")?.prompt ?? "", new RegExp(escape(fill(protocol.feedback.passed, { total: "1" }))));
   assert.equal(run.summary.termination, "manager_done");
   assert.equal(run.summary.verification, "pass");
 });
@@ -112,7 +117,8 @@ test("with replyFile and tool-less writers, the CODE section becomes the file an
   const code = say("### CODE\n```python\nvalue=GOOD\n```\n### NOTES\n- **Value:** set\n### NEXT\nnone\n### STATUS\nsolved");
   const run = await fixture.run("chungus-gorilla", { settings }, [plan, ideas, manage("continue"), code, manage("done")]);
   assert.deepEqual(run.requests[3]!.tools, []);
-  assert.equal(run.requests[3]!.system, workerSystem);
+  assert.equal(run.requests[3]!.system, toollessWorkerSystem);
+  assert.match(toollessWorkerSystem, /### CODE\n```\n<the FULL updated solution file>\n```\n### NOTES/);
   assert.match(run.requests[3]!.prompt, /CURRENT WORK:\nvalue=BASE\n/);
   assert.match(run.requests[4]!.prompt, /CURRENT SOLUTION:\nvalue=GOOD/);
   assert.match(run.patch, /\+value=GOOD/);

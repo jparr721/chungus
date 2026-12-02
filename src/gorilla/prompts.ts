@@ -3,8 +3,8 @@ import { fill, protocol } from "./protocol.ts";
 import type { Task } from "./parse.ts";
 import type { ReferenceRequest, ReferenceRole } from "./types.ts";
 
-// Prompt strings ported from GVS5H (MIT) live in protocol.json. reference/manifest.json pins the upstream commit;
-// tests/gorilla-parity.test.ts checks the rendered requests byte for byte against that commit.
+// The prompt strings live in protocol.json: GVS5H's (MIT) prompts in Chungus's own wording. reference/manifest.json pins the
+// upstream commit; tests/gorilla-parity.test.ts checks the rendered requests against that commit, wording differences listed.
 const { prompts, roles, user, empty, tasks: taskText } = protocol;
 type PaperRole = keyof typeof roles;
 
@@ -64,17 +64,20 @@ export function manageRequest({ problem, solution, notes, tasks, proposals, summ
   return request("primary_manage", system("primary_manage", prompts.manage, strict), userText);
 }
 
-export function workerRequest({ problem, plan, notes, solution, task }: {
+export function workerRequest({ problem, plan, notes, solution, task, tools }: {
   readonly problem: string;
   readonly plan: string;
   readonly notes: string;
   readonly solution: string;
   readonly task: { readonly id: number; readonly desc: string } | null;
+  /** The writer edits files with tools, so its reply carries no code; without tools its CODE section is the solution file. */
+  readonly tools: boolean;
 }): ReferenceRequest {
   const goal = task === null ? taskText.finalize : fill(taskText.assigned, { task: task.desc });
   const userText = fill(user.worker, { problem, plan, notes, solution: solution || empty.solution, goal });
   const role: ReferenceRole = task === null ? "finalize" : `worker:${task.id}`;
-  return request(role, fill(prompts.worker, { solver: prompts.solver }), userText);
+  const system = fill(prompts.worker, { solver: tools ? prompts.solverTools : prompts.solver, code: tools ? "" : prompts.workerCode });
+  return request(role, system, userText);
 }
 
 export function cutoffRequest(attempt: string, task: string): ReferenceRequest {

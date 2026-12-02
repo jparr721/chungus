@@ -44,7 +44,7 @@ test("entry routing with decision.mode heuristic: a simple task can be routed to
 });
 
 test("entry routing, pi-standard", { skip: "does not apply: pi-standard is the router's single-role destination and has no router" });
-test("entry routing, chungus-gorilla", { skip: "chungus-gorilla follows the paper, which has no entry router, and Chungus refuses research settings for chungus-gorilla (src/modes.ts)" });
+test("entry routing, chungus-gorilla", { skip: "chungus-gorilla runs the paper's loop, which has no entry router, and Chungus refuses research settings for chungus-gorilla (src/modes.ts)" });
 
 // --- Reasoning effort --------------------------------------------------------------------------------
 
@@ -69,7 +69,7 @@ test("threshold, effort: when the best level scores below the threshold a role k
 test("effort, pi-standard", { skip: "Chungus refuses research settings for pi-standard (src/modes.ts)" });
 
 test("effort, chungus-gorilla: each role runs at the thinking level the decision model picks", {
-  skip: "chungus-gorilla follows the paper; it builds no decision model and research.scheduler does not apply",
+  skip: "chungus-gorilla runs the paper's loop; it builds no decision model and research.scheduler does not apply",
 });
 
 test("effort with decision.mode heuristic: some role's thinking level is chosen", {
@@ -125,7 +125,7 @@ test("ordering unblock, pi-task-driven: the ready task that unblocks the most pe
 });
 
 test("ordering, pi-standard", { skip: "does not apply: pi-standard has no task list" });
-test("ordering, chungus-gorilla", { skip: "chungus-gorilla follows the paper: its manager names the next task, and Chungus refuses research settings for chungus-gorilla (src/modes.ts)" });
+test("ordering, chungus-gorilla", { skip: "chungus-gorilla runs the paper's loop: its manager names the next task, and Chungus refuses research settings for chungus-gorilla (src/modes.ts)" });
 
 // --- Manager (a rule, not a decision-model use) ------------------------------------------------------
 
@@ -145,4 +145,4 @@ test("manager, pi-task-driven: a blocked task gets the manager, and manager neve
 });
 
 test("manager, pi-standard", { skip: "does not apply: pi-standard has no manager" });
-test("manager, chungus-gorilla", { skip: "chungus-gorilla follows the paper: its manager runs every round, and Chungus refuses research settings for chungus-gorilla (src/modes.ts)" });
+test("manager, chungus-gorilla", { skip: "chungus-gorilla runs the paper's loop: its manager runs every round, and Chungus refuses research settings for chungus-gorilla (src/modes.ts)" });

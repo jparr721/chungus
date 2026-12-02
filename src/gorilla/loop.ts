@@ -35,6 +35,8 @@ export interface GorillaInput {
   readonly strictFormat?: "auto" | "0" | "1" | boolean;
   /** Whether checks verify the candidate. Without checks the paper's verifier step never runs. */
   readonly hasChecks: boolean;
+  /** Whether worker and finalize edit files with tools. Without tools, the CODE section of their reply is the solution file. */
+  readonly writerTools: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -121,7 +123,7 @@ function managerDecision(reply: string, solution: string, tasks: readonly Task[]
 
 const NO_SAMPLE_RESULT: SampleResult = { ran: false };
 
-/** The GVS5H v2 loop: plan, ideation, then manager-assigned worker rounds and a finalizer.
+/** Chungus Gorilla: the GVS5H v2 loop (plan, ideation, then manager-assigned worker rounds and a finalizer) in Chungus's wording.
  * The ports carry every effect, so the same loop runs on a replayed fixture, a Pi session or a repository. */
 export async function runGorilla(input: GorillaInput, ports: GorillaPorts): Promise<GorillaResult> {
   const signal = input.signal ?? new AbortController().signal;
@@ -180,7 +182,7 @@ export async function runGorilla(input: GorillaInput, ports: GorillaPorts): Prom
   async function worker(task: { readonly id: number; readonly desc: string } | null) {
     const request = workerRequest({
       problem, plan: readText(ledger["plan.md"]), notes: readText(ledger["notes.md"]),
-      solution: readText(ledger["solution.py"]), task,
+      solution: readText(ledger["solution.py"]), task, tools: input.writerTools,
     });
     const { text, finishReason } = await generate(request);
     const sections = parseSections(text);

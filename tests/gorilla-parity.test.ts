@@ -8,6 +8,7 @@ import type { GorillaReason } from "../src/gorilla/loop.ts";
 import { crop, extractPython, extractSubmission, parseBullets, parseSections, sampleFeedback } from "../src/gorilla/parse.ts";
 import type { ReferenceCheckpoint } from "../src/gorilla/types.ts";
 import { buildCodePrompt, oracle } from "./lcb-folder.ts";
+import { chungusWording, unusedSwaps } from "./paper-wording.ts";
 
 /** The paper's in-memory solution file: a reply's CODE replaces it, and the candidate changed when the code differs. */
 function memoryFile() {
@@ -55,7 +56,7 @@ test("an unset round budget runs the protocol's number of worker rounds", async 
   let assignment = 0;
   const memory = memoryFile();
   const roles: string[] = [];
-  const result = await runGorilla({ problem: "Print one.", hasChecks: false }, {
+  const result = await runGorilla({ problem: "Print one.", hasChecks: false, writerTools: false }, {
     async call(request) {
       roles.push(request.role);
       if (request.role !== "primary_manage") return { text: "### CODE\n```python\nprint(1)\n```", finishReason: "stop" };
@@ -87,13 +88,16 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "gvs5h-v2")) {
     const memory = memoryFile();
     let made = 0;
     const failsAt = fixture.replies.findIndex(({ infraExhausted }) => infraExhausted);
-    const run = runGorilla({ problem: buildCodePrompt(task), model, maxRounds, strictFormat, hasChecks: stdin.length > 0 }, {
+    // Upstream's workers have no tools: their CODE section is the solution file.
+    const run = runGorilla({ problem: buildCodePrompt(task), model, maxRounds, strictFormat, hasChecks: stdin.length > 0, writerTools: false }, {
       async call(request) {
         const reply = replies.next().value;
         const expectedRequest = requests.next().value;
         assert.ok(reply, "unexpected generation");
         assert.ok(expectedRequest, "unexpected request");
-        assert.deepEqual({ ...request, model }, expectedRequest);
+        // Upstream's request, in Chungus's wording (tests/paper-wording.ts).
+        assert.deepEqual({ ...request, model }, { ...expectedRequest,
+          messages: expectedRequest.messages.map((message) => ({ ...message, content: chungusWording(message.content) })) });
         assert.equal(reply.role, request.role);
         made += 1;
         // Chungus ends the run on a provider failure (the call port throws); the paper continues with an empty reply.
@@ -109,7 +113,7 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "gvs5h-v2")) {
         const { result } = verification;
         assert.ok(result.ran);
         const samples = { ran: true as const, passed: result.passed, total: result.total, fail: result.fail };
-        assert.equal(sampleFeedback(samples), verification.feedback);
+        assert.equal(sampleFeedback(samples), chungusWording(verification.feedback));
         return samples;
       },
       checkpoint(checkpoint) {
@@ -174,7 +178,11 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "gvs5h-v2")) {
   });
 }
 
-// The single baseline's cases run through pi-standard, from the paper's settings file (tests/gorilla-parity-pi.test.ts).
+test("every wording difference from the paper is one the replayed upstream runs needed", () => {
+  assert.deepEqual(unusedSwaps(), []);
+});
+
+// The single baseline's cases run through pi-standard, from its settings file (tests/gorilla-parity-pi.test.ts).
 
 test("uses the upstream section, bullet, worker-code and grader extraction rules", () => {
   assert.deepEqual(
@@ -210,7 +218,7 @@ test("crop slices by code point like a Python slice, and a slice at either end o
 test("cancellation raised during a role call prevents any later loop effects", async () => {
   const controller = new AbortController();
   const calls: string[] = [];
-  await assert.rejects(runGorilla({ problem: "test", hasChecks: true, signal: controller.signal }, {
+  await assert.rejects(runGorilla({ problem: "test", hasChecks: true, writerTools: false, signal: controller.signal }, {
     async call(request) {
       calls.push(request.role);
       controller.abort();

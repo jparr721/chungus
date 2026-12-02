@@ -1,6 +1,6 @@
 // The paper's LiveCodeBench setups through Chungus's own modes, from the settings files a user runs: the single baseline
 // through pi-standard, and the paper's loop through chungus-gorilla. What each request shows the model, and the file that is
-// graded, must equal the upstream oracle's (reference/fixtures/upstream-oracle.json).
+// graded, must equal the upstream oracle's (reference/fixtures/upstream-oracle.json), in Chungus's wording (tests/paper-wording.ts).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -16,6 +16,7 @@ import { protocol } from "../src/gorilla/protocol.ts";
 import { requestView } from "./features-harness.ts";
 import type { Request } from "./features-harness.ts";
 import { buildCodePrompt, fauxPi, lcbFolder, oracle, toFaux } from "./lcb-folder.ts";
+import { chungusWording } from "./paper-wording.ts";
 
 const settings = (name: string) => JSON.parse(readFileSync(new URL(`../configs/${name}`, import.meta.url), "utf8")) as Record<string, unknown>;
 const { faux, pi } = await fauxPi(oracle.cases.map(({ model }) => model));
@@ -36,7 +37,7 @@ function replay(replies: (typeof oracle.cases)[number]["replies"]): Omit<Request
   return seen;
 }
 
-test("the single-arm settings carry the paper's solver prompt exactly and set no temperature", () => {
+test("the single-arm settings carry Chungus Gorilla's solver prompt exactly and set no temperature", () => {
   const standard = (settings("lcb-single.json").roles as Record<string, Record<string, unknown>>).standard!;
   assert.equal(standard.systemPrompt, protocol.prompts.solver);
   assert.equal(Object.hasOwn(standard, "temperature"), false);
@@ -62,8 +63,8 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "single")) {
     const [expected] = fixture.expected.requests;
     assert.equal(seen.length, 1);
     assert.deepEqual(seen[0]!.messages.map(({ role }) => role), expected!.messages.map(({ role }) => role));
-    assert.equal(seen[0]!.system, expected!.messages[0]!.content);
-    assert.equal(seen[0]!.prompt, expected!.messages[1]!.content);
+    assert.equal(seen[0]!.system, chungusWording(expected!.messages[0]!.content));
+    assert.equal(seen[0]!.prompt, chungusWording(expected!.messages[1]!.content));
     assert.equal(seen[0]!.temperature, expected!.temperature);
     assert.deepEqual(seen[0]!.tools, []);
     assert.equal(faux.getPendingResponseCount(), 0, "unused replies");
@@ -93,7 +94,8 @@ for (const id of ["repeated", "cutoff-empty-digest", "round-cap"]) {
     assert.deepEqual(seen.map(({ messages, system, prompt, temperature, tools }) =>
       ({ messages: messages.map(({ role }) => role), system, prompt, temperature, tools })),
     requests.map(({ messages, temperature }) =>
-      ({ messages: messages.map(({ role }) => role), system: messages[0]!.content, prompt: messages[1]!.content, temperature, tools: [] })));
+      ({ messages: messages.map(({ role }) => role), system: chungusWording(messages[0]!.content), prompt: chungusWording(messages[1]!.content),
+        temperature, tools: [] })));
     const roles = (await events(outcome)).filter(({ type }) => type === "inference_start").map(({ role }) => role);
     assert.deepEqual(roles, requests.map(({ role }) => role));
     assert.equal(faux.getPendingResponseCount(), 0, "unused replies");

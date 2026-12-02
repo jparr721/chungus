@@ -55,3 +55,13 @@ test("the paper's per-role temperatures and limits", () => {
   assert.deepEqual(Object.entries(protocol.roles).flatMap(([role, { writes }]) => writes ? [role] : []), ["worker", "finalize"]);
   assert.deepEqual(protocol.feedback.crop, { input: 600, expected: 400, got: 400 });
 });
+
+test("the role wording is Chungus's: no role prompt, task or feedback line assumes a Python program or sample tests", () => {
+  // formatStarter, formatStdin and user.code* are LiveCodeBench's problem presentation, part of an LCB problem's text.
+  const presentation = new Set(["prompts.formatStarter", "prompts.formatStdin", "user.codeQuestion", "user.codeStarter", "user.codeStdin"]);
+  const roleTexts = Object.entries(protocol).filter(([section]) => !hidden.has(section))
+    .flatMap(([section, value]) => texts(value, section)).filter(([path]) => !presentation.has(path));
+  for (const [path, text] of roleTexts) {
+    assert.doesNotMatch(text, /Python|python|competitive|self-contained|SAMPLE TESTS|public sample|stdin|stdout/, path);
+  }
+});

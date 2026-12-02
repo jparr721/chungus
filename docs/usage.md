@@ -5,7 +5,7 @@
 - [Fix a bug in your own repository](#run-a-repository-task)
 - [How Chungus changes your folder](#how-chungus-changes-your-folder)
 - [Configure an experiment](#configure-an-experiment)
-- [Run the paper's LiveCodeBench setup](#run-the-papers-livecodebench-setup)
+- [Run the LiveCodeBench setup](#run-the-livecodebench-setup)
 - [Use the command line and run the tests](#command-line-and-tests)
 
 ## Load the plugin
@@ -76,9 +76,9 @@ Text after `/chungus` is the task. With flags, put the task after ` -- ` or pass
 
 Settings come from `--config FILE`, else the file `$CHUNGUS_CONFIG` names, else `.chungus.json` in Pi's folder. Relative paths in flags and in the `output` setting resolve from Pi's folder. Without a settings file, roles may edit any file and no checks run. In the example [configs/repo-v2.json](../configs/repo-v2.json), roles may write only under `src`, may neither read nor write `tests`, and there are no checks.
 
-Each role call is a fresh Pi agent loop. Roles have no shell: they work through Chungus's file tools (`repo_list`, `repo_read`, `repo_search`, whose regular expressions use ripgrep's syntax and engine family, RE2, so a search runs in linear time and cannot hang a run; and for roles that write `repo_write`, `repo_edit`, `repo_remove` and `repo_check`, which runs a configured check).
+Each role call is a fresh Pi agent loop. Roles have no shell: they work through Chungus's file tools (`repo_list`, `repo_read` and `repo_search`, and for roles that write `repo_write`, `repo_edit`, `repo_remove` and `repo_check`, which runs a configured check). `repo_search` reads regular expressions in ripgrep's syntax and matches them with RE2, ripgrep's engine family, so a search runs in linear time and no pattern can hang a run.
 
-- `chungus-gorilla`, the default, runs the GVS5H paper's loop with the paper's prompts, verbatim. `primary_plan` writes a plan and task list and `ideation` lists approaches. `primary_manage` then gives each `worker:N` its task and decides when the work is done. `cutoff_summary` summarizes a worker reply cut off at the output limit, and `finalize` runs unless the manager declared the work done. Only `worker` and `finalize` can have tools. Without `replyFile`, the manager and workers are shown the patch of every edit so far as the current solution. When there are checks, the manager gets their result after each worker that wrote, in the paper's feedback format; for a failing check that compares no output, that line is Chungus's own, as the paper has one only for samples.
+- `chungus-gorilla`, the default, runs the GVS5H paper's loop in Chungus's own wording. The paper's role prompts were written for one Python program; Chungus's swap only the domain words and the output rule, as upstream does to move the loop to another domain, and every difference is listed in `tests/paper-wording.ts`. A writer with file tools is told to make its changes with them and replies without code; a writer without tools returns the whole solution file in its reply's CODE section. `primary_plan` writes a plan and task list and `ideation` lists approaches. `primary_manage` then gives each `worker:N` its task and decides when the work is done. `cutoff_summary` summarizes a worker reply cut off at the output limit, and `finalize` runs unless the manager declared the work done. Only `worker` and `finalize` can have tools. Without `replyFile`, the manager and workers are shown the patch of every edit so far as the current solution. When there are checks, the manager gets their result after each worker that wrote, in the paper's feedback format, naming checks rather than sample tests; a failing check that compares no output shows its id and the end of its output.
 - `pi-standard` runs one session of the `standard` role.
 - `pi-single-budgeted` runs the `standard` role, then fresh sessions while the checks fail or nothing has changed (`standard:repair-N`), or one to review a first candidate that needed no repair (`standard:review-2`; `singleReview: false` skips it). It stops after `maxRounds` sessions in all, or after a session that changes nothing.
 - `pi-task-driven` runs Chungus's own scheduler. `planner` returns tasks with dependencies, which are checked for unknown IDs and cycles. A `worker:N` session does each ready task, `manager` decides whether a blocked task is retried, and `finalizer` repairs failing checks once every task is reported done. Planner and manager can read files but not write them.
@@ -161,9 +161,9 @@ The decision service scores supplied eligible IDs; deterministic code retains au
 
 `maxCalls`, when set, caps model requests, retries and decision-model requests included. `maxTokens` and `maxCostUsd` stop on settled provider usage, and stop once usage is unknown. A request already sent can pass these thresholds; they are not guaranteed hard spending caps. `usage.json` and the events keep billed and estimated costs and unknowns apart.
 
-## Run the paper's LiveCodeBench setup
+## Run the LiveCodeBench setup
 
-It has no mode of its own. The GVS5H paper's LiveCodeBench setup is `chungus-gorilla` with [configs/lcb-chungus-gorilla.json](../configs/lcb-chungus-gorilla.json), and its one-call baseline is `pi-standard` with [configs/lcb-single.json](../configs/lcb-single.json). Both write the program to `solution.py`. The paper's prompts, temperatures and limits are in `src/gorilla/protocol.json`.
+It has no mode of its own. The paper's LiveCodeBench setup is `chungus-gorilla` with [configs/lcb-chungus-gorilla.json](../configs/lcb-chungus-gorilla.json), and its one-call baseline is `pi-standard` with [configs/lcb-single.json](../configs/lcb-single.json), whose prompt is chungus-gorilla's solver prompt. Both write the program to `solution.py`. Both use Chungus's wording, so they are not a reproduction of the paper's prompts. The prompts, temperatures and limits are in `src/gorilla/protocol.json`.
 
 1. Make a Git repository for the problem, with at least one commit. Put the problem text in a file there, worded as the paper words it: `user.codeQuestion`, then `user.codeStdin` or `user.codeStarter` with its `{format}` filled from `prompts.formatStdin` or `prompts.formatStarter`, all from `protocol.json`.
 2. Write the folder's `.chungus.json`: the settings file's contents, plus one output check per public stdin sample. `"timeoutMs": 10000` and `"ignoreExitCode": true` are the paper's sample rule.
@@ -182,7 +182,7 @@ It has no mode of its own. The GVS5H paper's LiveCodeBench setup is `chungus-gor
 
 3. Open Pi in that folder and run `/chungus --task-file task.md` (chungus-gorilla is the default), or `/chungus --mode pi-standard --task-file task.md` with the baseline's settings.
 
-No role has tools in this setup. The code in a worker's or finalizer's reply (the paper's CODE rule) is written to `solution.py`, and the manager and workers are shown that file as the current solution. chungus-gorilla starts only in this setup or the repository one (tools and no `replyFile`). The checks run on each new program, and after a worker writes the manager gets their result in the paper's feedback format. A problem without stdin samples has no checks, so that step never runs. If `python3` cannot start, the run ends `unsupported`. The baseline's settings set no temperature; add `roles.standard.temperature: 0.2` for the paper's.
+No role has tools in this setup. The CODE section of a worker's or finalizer's reply is written to `solution.py`, and the manager and workers are shown that file as the current solution. chungus-gorilla starts only in this setup or the repository one (tools and no `replyFile`). The checks run on each new program, and after a worker writes the manager gets their result in the paper's feedback format. A problem without stdin samples has no checks, so that step never runs. If `python3` cannot start, the run ends `unsupported`. The baseline's settings set no temperature; add `roles.standard.temperature: 0.2` for the paper's.
 
 See the [upstream source and license](../THIRD_PARTY_NOTICES.md).
 

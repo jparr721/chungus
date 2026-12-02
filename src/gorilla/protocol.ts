@@ -11,8 +11,8 @@ type Protocol = Omit<typeof data, "roles"> & {
   readonly roles: { readonly [Role in keyof typeof data.roles]: PaperRoleSettings };
 };
 
-/** GVS5H v2 protocol: every paper prompt, temperature, limit, task string and feedback template.
- * The values are data in protocol.json; its description says which of them the parity test checks against upstream. */
+/** Chungus Gorilla's protocol: GVS5H v2's temperatures, limits and task flow, with every prompt, task string and feedback
+ * template in Chungus's wording. The values are data in protocol.json; its description says how they relate to upstream. */
 export const protocol: Protocol = data;
 
 /** Replace {name} placeholders in a protocol template in one pass; inserted values are never re-scanned.
