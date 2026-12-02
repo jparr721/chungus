@@ -12,7 +12,6 @@
     "dist/src",
     "dist/extensions",
     "dist/research/round2/benchmark",
-    "dist/research/system-control",
     "research/round2/benchmark/prepare_lcb_smoke.py",
     "research/round2/benchmark/inspect_swe_rebench.py",
     "research/round2/benchmark/run_swe_rebench_controls.py",
