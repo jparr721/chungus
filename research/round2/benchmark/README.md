@@ -213,14 +213,17 @@ python $B prepare --output RUN [--settings FILE] --model PROVIDER/ID --thinking 
   --allow-host MODEL_HOST [--allow-host DECISION_HOST] --key-env NAME [--decision-key-env NAME] [--version LABEL]
 python $B controls --output RUN [--parallel N]
 NAME=… python $B live --output RUN --confirm-live [--parallel N]
-python $B resume --output RUN     # what live would still run; changes nothing
+python $B resume --output RUN     # what live would still run, and the frozen selection; changes nothing
 python $B report --output RUN     # rewrite summary.json, trials.json and report.html
 python $B cleanup --output RUN    # remove this run's leftover Docker containers and networks
 ```
 
 Use the Python interpreter that has Harbor installed. `setups` prints what a
-settings file would run (setup IDs, modes, decision models, task and trial
-counts) without writing anything. `--allow-host` names every host the agents may
+settings file would run (setup IDs, modes, decision models and their modes, task
+and trial counts) and the resolved `release`, `runs`, `review` and `cutoffs`,
+without writing anything. The Pi commands read every benchmark setting through
+it. `resume` also prints the frozen model, thinking level, decision models and
+the key variable names the live phase reads. `--allow-host` names every host the agents may
 reach: the model's and each decision model's. It replaces Harbor's own guess.
 `--key-env` and `--decision-key-env` name environment variables; their values
 are read in the live phase, passed only to the agent's run step and never
@@ -245,6 +248,9 @@ the file that names it. Unknown keys are refused.
 | `setupHosts` | npm, Node, GitHub hosts | Hosts the container may reach while agents install |
 | `prices` | `{}` | USD per million tokens by `provider/id`: `{"input", "output", "cacheRead", "cacheWrite"}` |
 | `setups` | see below | What to run |
+| `runs` | `~/.cache/chungus/benchmarks/swe-rebench-runs` | Folder the Pi commands create runs in (`prepare --output` names one run directly) |
+| `review` | `null` | Folder of the Pi readiness review (`review.json` and its control receipts) |
+| `cutoffs` | `{}` | Training cutoffs by `provider/id` (`YYYY-MM-DD`) for the Pi readiness review; a model without one is reported, not refused |
 
 The default `setups` are standalone Pi (`{"id": "pi", "agent": "pi"}`), the
 modes `pi-standard`, `pi-gvs5h`, `pi-task-driven` and `pi-single-budgeted` with no

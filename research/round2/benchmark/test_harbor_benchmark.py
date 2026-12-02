@@ -75,6 +75,11 @@ def plan_fixture(root, **overrides):
             "implementationSha256": "frozen", "tasks": tasks, "setups": setups, **overrides}
 
 
+# What resume reports of the frozen selection: the model and thinking level, and the variables live reads keys from.
+FROZEN_SELECTION = {"model": "acme/big", "thinking": "high", "keyEnv": "ACME_KEY", "decisionKeyEnv": "RANKER_KEY",
+                    "decisionModels": ["ranker/small"]}
+
+
 def cohort_of(root):
     return json.loads((root / "cohort.json").read_text())
 
@@ -481,7 +486,8 @@ class ControlsAndResumeTest(unittest.TestCase):
                 self.assertEqual(len(list(root.glob("trials/*/*.interrupted-*/log"))), 2)
 
             with mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"):
-                self.assertEqual(harbor_benchmark.resume_plan(root), {"version": "fixture", "parallel": 4, "remaining": 5})
+                self.assertEqual(harbor_benchmark.resume_plan(root), {"version": "fixture", "parallel": 4, "remaining": 5,
+                                                                      **FROZEN_SELECTION})
                 self.assertTrue(dirs[1].is_dir(), "preflight does not change trial records")
                 with mock.patch.dict(os.environ, {"ACME_KEY": "a", "RANKER_KEY": "r"}), mock.patch("harbor_benchmark.require_docker"), \
                      mock.patch("harbor_benchmark.require_trial_networks"), mock.patch("harbor_benchmark.cleanup_trial_projects"), \
@@ -519,7 +525,8 @@ class ControlsAndResumeTest(unittest.TestCase):
             write_plan(root, plan_fixture(root))
             with mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"):
                 self.assertEqual(harbor_benchmark.resume_plan(root),
-                                 {"version": "fixture", "parallel": 4, "remaining": 18, "controlsPending": True})
+                                 {"version": "fixture", "parallel": 4, "remaining": 18, "controlsPending": True,
+                                  **FROZEN_SELECTION})
 
 
 class CommandLineTest(unittest.TestCase):
@@ -530,14 +537,22 @@ class CommandLineTest(unittest.TestCase):
             (root / "s.json").write_text(json.dumps({"research": {
                 "decision": {"mode": "chat-json", "model": {"provider": "ranker", "id": "small"}}}}))
             settings = root / "bench.json"
-            settings.write_text(json.dumps({"cohort": "cohort.json", "attempts": 1, "tasks": ["b"],
+            settings.write_text(json.dumps({"cohort": "cohort.json", "attempts": 1, "tasks": ["b"], "release": "release",
+                                            "runs": "runs", "review": "reviewed", "cutoffs": {"acme/big": "2026-05-18"},
                                             "setups": [{"agent": "pi"}, {"mode": "pi-gvs5h", "settings": "s.json"}]}))
             with mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
                  mock.patch("sys.argv", ["harbor_benchmark.py", "setups", "--settings", str(settings)]):
                 harbor_benchmark.main()
             described = json.loads(out.getvalue())
+            self.assertFalse((root / "runs").exists(), "setups writes nothing")
         self.assertEqual([s["id"] for s in described["setups"]], ["pi", "pi-gvs5h_s"])
+        self.assertEqual([(s["decisionModel"], s["decisionMode"]) for s in described["setups"]],
+                         [(None, None), ("ranker/small", "chat-json")])
         self.assertEqual((described["decisionModels"], described["tasks"], described["trials"]), (["ranker/small"], 1, 2))
+        # What the Pi commands read: where runs go, the release, and the readiness review's folder and cutoffs.
+        self.assertEqual((described["settings"], described["release"], described["runs"], described["review"]),
+                         (str(settings), str(root / "release"), str(root / "runs"), str(root / "reviewed")))
+        self.assertEqual(described["cutoffs"], {"acme/big": "2026-05-18"})
 
     def test_a_refused_choice_is_one_line_on_stderr_with_exit_status_1(self):
         with tempfile.TemporaryDirectory() as directory:

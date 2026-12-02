@@ -2,19 +2,22 @@
 
 The defaults are the shipped data file `harbor-benchmark.json`. A benchmark settings file overrides any of
 its top-level values; a relative path resolves against the file that names it. The run plan records the
-values used and the hash of each file they came from.
+values used and the hash of each file they came from. `runs`, `review` and `cutoffs` are read only by the Pi
+commands, through the `setups` phase: where they create runs, and the readiness review's folder and training cutoffs.
 """
+from datetime import date
 import hashlib
 import json
 from pathlib import Path
 import re
 
 DEFAULTS = Path(__file__).resolve().parent / "harbor-benchmark.json"
-PATHS = ("release", "releaseInventory", "cohort")
-KEYS = (*PATHS, "tasks", "attempts", "parallel", "taskTimeLimits", "setupHosts", "prices", "setups")
+PATHS = ("release", "releaseInventory", "cohort", "runs")
+KEYS = (*PATHS, "review", "tasks", "attempts", "parallel", "taskTimeLimits", "setupHosts", "prices", "cutoffs", "setups")
 PRICE_PARTS = ("input", "output", "cacheRead", "cacheWrite")
 HOST = re.compile(r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
 MODEL = re.compile(r"[^/\s]+/\S+")
+DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 SETUP_ID = re.compile(r"[a-z0-9](?:[a-z0-9-]|_(?!_)){0,79}")
 
 
@@ -58,7 +61,7 @@ def _apply(settings, raw, base):
     if unknown:
         raise ValueError(f"Unknown benchmark setting {unknown[0]}")
     for key, value in raw.items():
-        if key in PATHS:
+        if key in PATHS or (key == "review" and value is not None):
             settings[key] = _path(value, base, key)
         elif key == "setups":
             if not isinstance(value, list) or not value:
@@ -90,6 +93,24 @@ def _validate(settings):
             raise ValueError(f"Price for {model} must give USD per million tokens for {', '.join(PRICE_PARTS)}")
         if not all(type(price[p]) in (int, float) and price[p] >= 0 for p in PRICE_PARTS):
             raise ValueError(f"Each price for {model} must be a nonnegative number")
+    cutoffs = settings["cutoffs"]
+    if not isinstance(cutoffs, dict):
+        raise ValueError("Benchmark setting cutoffs must map provider/id to a training cutoff date")
+    for model, day in cutoffs.items():
+        if not MODEL.fullmatch(model):
+            raise ValueError(f"Cutoff key {model!r} must have the form provider/id")
+        if not _is_day(day):
+            raise ValueError(f"The {model} cutoff must be a YYYY-MM-DD date")
+
+
+def _is_day(value):
+    if not isinstance(value, str) or not DAY.fullmatch(value):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 def load_settings(path=None):
@@ -111,20 +132,21 @@ def load_settings(path=None):
 
 
 def _decision_model(config, path):
+    """The decision mode and provider/id model a Chungus settings file uses, or (None, None)."""
     research = config.get("research") or {}
     decision = research.get("decision") or {} if isinstance(research, dict) else {}
     if not isinstance(decision, dict) or decision.get("mode") not in ("native-classifier", "chat-json"):
-        return None
+        return None, None
     model = decision.get("model")
     if not isinstance(model, dict) or not isinstance(model.get("provider"), str) or not isinstance(model.get("id"), str):
         raise ValueError(f"{path} uses a decision model without naming its provider and id")
-    return f"{model['provider']}/{model['id']}"
+    return decision["mode"], f"{model['provider']}/{model['id']}"
 
 
 def _chungus_setup(mode, settings_path, setup_id=None):
     if not isinstance(mode, str) or not mode:
         raise ValueError("A Chungus setup must name its mode")
-    digest = decision = None
+    digest = decision = decision_mode = None
     if settings_path is not None:
         path = Path(settings_path)
         if not path.is_file():
@@ -132,11 +154,11 @@ def _chungus_setup(mode, settings_path, setup_id=None):
         config, digest = _read(path)
         if "models" in config:
             raise ValueError(f"{path.name} sets models; the benchmark runs every setup on the selected model")
-        decision = _decision_model(config, path.name)
+        decision_mode, decision = _decision_model(config, path.name)
     if setup_id is None:
         setup_id = mode if settings_path is None else f"{mode}_{Path(settings_path).stem}"
     return {"id": setup_id, "agent": "chungus", "mode": mode, "settings": None if settings_path is None else str(settings_path),
-            "settingsSha256": digest, "decisionModel": decision}
+            "settingsSha256": digest, "decisionModel": decision, "decisionMode": decision_mode}
 
 
 def resolve_setups(settings):
@@ -162,7 +184,7 @@ def resolve_setups(settings):
             if keys - {"id", "agent"}:
                 raise ValueError("Standalone Pi takes no mode or settings file")
             setups.append({"id": entry.get("id", "pi"), "agent": "pi", "mode": None, "settings": None,
-                           "settingsSha256": None, "decisionModel": None})
+                           "settingsSha256": None, "decisionModel": None, "decisionMode": None})
         else:
             if keys - {"id", "agent", "mode", "settings"}:
                 raise ValueError(f"Unknown setup field {sorted(keys - {'id', 'agent', 'mode', 'settings'})[0]}")

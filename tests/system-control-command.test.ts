@@ -62,13 +62,16 @@ test("development build shows its frozen estimate and makes zero calls when decl
 test("Pi refuses a map command while another Chungus run is active", async t => {
   const root = await mkdtemp(join(tmpdir(), "chungus-map-busy-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  await writeFile(join(root, ".chungus-benchmark.json"), JSON.stringify({ release: "release", setups: [{ id: "standard", mode: "pi-standard" }] }));
   const handlers = new Map<string, (raw: string, ctx: ExtensionCommandContext) => Promise<void>>();
   const notifications: string[] = [];
   const pi = { registerCommand(name: string, command: { handler: (raw: string, ctx: ExtensionCommandContext) => Promise<void> }) {
     handlers.set(name, command.handler);
   }, on() {}, appendEntry() {}, getThinkingLevel() { return "medium"; } } as unknown as ExtensionAPI;
-  chungus(pi, { startBenchmarkFull() { return { directory: "/fixture/run", result: new Promise(() => {}), cancel() {} }; } });
+  chungus(pi, { startBenchmarkFull() { return { directory: "/fixture/run", result: new Promise(() => {}), cancel() {} }; },
+    async describeBenchmark() {
+      return { settings: "/fixture/settings.json", release: "/fixture/release", runs: join(root, "runs"), review: null, cutoffs: {},
+        setups: [{ id: "pi", decisionModel: null }], tasks: 1, attempts: 1, parallel: 1, trials: 1 };
+    } });
   const ctx = { cwd: root, hasUI: true, model: { provider: "fixture", id: "model", baseUrl: "https://fixture.test" }, thinkingLevel: "medium",
     modelRegistry: { async getApiKeyForProvider() { return "fixture"; }, getProvider() {
       return { auth: { apiKey: { async resolve({ ctx: auth }: { ctx: { env(name: string): Promise<string | undefined> } }) {
