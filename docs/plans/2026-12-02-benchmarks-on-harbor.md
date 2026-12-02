@@ -1995,7 +1995,7 @@ The body of this plan follows every decision below.
   - They are recorded separately. After one, live starts no new trials, lets running ones finish, writes the report and stops. Resume reruns them, the failed trial first (Task 2).
 - **Every unsolved trial is classified** as a model, harness or provider failure (Task 2).
 - **LiveCodeBench answers.** Every agent gets the paper's prompt word for word. The answer is the last fenced code block of the agent's final reply. Standalone Pi's `NativePi` adapter writes that block to `solution.py` (Task 9), and standalone Pi is in the default setups (Task 10). The owner: "we can do that and try it but it's important that we don't become a benchmarking thing. We become a useful harness." So the rule lives only in the benchmark's adapter.
-- **Temperature.** The paper's default temperatures are left out on reasoning models, and an explicit per-role setting is always sent (one-plugin plan, "Amendment: temperature and saved replies"). How that meets the single arm's settings file is open: see Q9.
+- **Temperature.** The paper's default temperatures are left out on reasoning models, and an explicit per-role setting is always sent (one-plugin plan, "Amendment: temperature and saved replies"). The single arm's settings file sets no temperature (Q9 (a)).
 - **Saved replies.** Each role's reply text is saved under the run's `replies/` (one-plugin Task 2c). Every Chungus trial keeps them in its logs (Task 9).
 - **This plan's own decisions** were accepted: a budget-exhausted run that scores 0 is a model failure, plan schema version 3, digest-pinned images, and no caps on the dataset path.
 
@@ -2009,13 +2009,7 @@ The body of this plan follows every decision below.
 6. **What live does after a provider failure.** (a): it starts no new trials, lets running trials finish, writes the report and exits, asking you to resume. Resume runs the failed trial first, then the rest: "you fail on number 4, now you restart number 4" (Task 2).
 7. **Command names.** (a): `/chungus benchmark full|controls|resume|review [--settings FILE]`; the settings file says which benchmark (Task 4).
 8. **What the readiness review keeps.** (a): a data-only review covering the release against its inventory and cohort, publication dates against the model's cutoff in the settings, and a prepared run's controls. The `review.json` dispositions, the exclusion vocabulary, the study budget tiers and the workspace audit are gone (Task 6).
-
-## Open questions for the owner
-
-9. **The single arm's temperature on reasoning models.** One-plugin Task 8's `configs/paper-lcb-single.json` sets `roles.standard.temperature: 0.2` explicitly. An explicit setting is always sent, so on a reasoning model (such as Luna) the single arm sends 0.2. The pi-gvs5h arm sets no temperatures, so its paper defaults are left out. On a reasoning model the two arms therefore differ in whether a temperature is sent at all.
-   - (a) `paper-lcb-single.json` leaves the temperature out. Both arms then behave the same on reasoning models. The cost: on a non-reasoning model the single arm no longer sends the paper's 0.2. One-plugin Task 8's test that pins the file's temperature to `protocol.roles.single.temperature` changes with it.
-   - (b) Keep the explicit 0.2. The single arm matches the paper on every model, and the two arms differ on reasoning models. The report should then say so.
-   - This plan does not choose. Nothing in Tasks 1-12 depends on the answer; it changes only one-plugin Task 8's settings file and test.
+9. **The single arm's temperature on reasoning models.** (a): one-plugin Task 8's `configs/paper-lcb-single.json` sets no temperature, so both arms behave the same on reasoning models. The owner: "leave it as a configurable variable… if the recommended behavior is not to do it… default to not doing it." OpenAI's reasoning models accept temperature only at reasoning effort "none". Anyone who wants the paper's 0.2 adds `roles.standard.temperature`. On a model that doesn't reason, the single arm then sends no temperature while pi-gvs5h sends the paper's defaults; the report says which temperatures were sent. One-plugin Task 8 already has this change (core `f924a7d`).
 
 ## Risks
 
