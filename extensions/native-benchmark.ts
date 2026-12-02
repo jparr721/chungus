@@ -17,6 +17,7 @@ import { waitForRun } from "../src/run.ts";
 import { preflight } from "../research/round2/benchmark/run.ts";
 import type { IndependentGrader } from "../research/round2/benchmark/run.ts";
 import { auditSweRebenchControls, bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit, SWEREBENCH_CONTROL_COHORT_SHA256 } from "../research/round2/benchmark/swe-rebench-review.ts";
+import type { BenchmarkSettings } from "./benchmark-settings.ts";
 
 export const LCB_SMOKE = Object.freeze({ tasks: 5, repetitions: 1, conditions: 4, attempts: 20, maxCostUsd: 0.5, nominalUsd: 10 });
 const expectedModes = ["single", "single-budgeted", "gvs5h-v2", "task-driven-raw"];
@@ -345,9 +346,6 @@ export interface HarborBenchmarkHandle {
   cancel(): void;
 }
 
-/** The full benchmark's chosen defaults; `--attempts` and `--parallel` override them. */
-export const HARBOR_BENCHMARK = Object.freeze({ attempts: 3, parallel: 12 });
-
 export interface HarborBenchmarkPlan {
   readonly tasks: number; readonly conditions: number; readonly attempts: number; readonly trials: number;
 }
@@ -371,7 +369,7 @@ function benchmarkPlan(reply: string): HarborBenchmarkPlan {
 }
 
 type BenchmarkStart =
-  | { resume?: false; release: string; version: string; attempts: number; parallel: number;
+  | { resume?: false; settings: BenchmarkSettings; version: string;
       confirm: (plan: HarborBenchmarkPlan) => Promise<boolean> }
   | { resume: true; retrySource?: string; parallel?: number; confirm: (plan: HarborBenchmarkResume) => Promise<boolean> };
 
@@ -403,7 +401,7 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
     }
   }
 
-  let parallel = options.parallel;
+  let parallel = options.resume ? options.parallel : options.settings.parallel;
   let selectionSha256: string | undefined;
   if (options.resume) {
     onStage(options.retrySource ? "Checking original trial receipts for confirmed Chungus failures" :
@@ -438,8 +436,10 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
       : `Resuming ${plan.remaining} pending benchmark trials.`);
   } else {
     onStage("Preparing every reviewed task and configuration (no model calls)");
-    const plan = benchmarkPlan(await run("prepare", [...output, "--release", options.release, "--version", options.version,
-      "--attempts", String(options.attempts), "--parallel", String(options.parallel)], env, signal));
+    const { settings } = options;
+    const plan = benchmarkPlan(await run("prepare", [...output, "--settings", settings.file, "--release", settings.release,
+      "--version", options.version, "--attempts", String(settings.attempts), "--parallel", String(settings.parallel),
+      ...settings.setups.flatMap(setup => ["--setup", setup.id]), ...(settings.tasks ?? []).flatMap(task => ["--task", task])], env, signal));
     signal.throwIfAborted();
     if (!await options.confirm(plan)) return "declined";
     signal.throwIfAborted();
@@ -489,38 +489,36 @@ function launchHarborBenchmark(directory: string, options: BenchmarkStart & Benc
   return { directory, result, cancel: () => controller.abort(new DOMException("Benchmark cancelled", "AbortError")) };
 }
 
-const harborCache = join(homedir(), ".cache", "chungus", "benchmarks");
-const harborRuns = join(harborCache, "swe-rebench-july-2026", "benchmarks");
-
-/** Every reviewed task × every configuration × attempts, through Harbor with the official grader. */
+/** Every task × standalone Pi and every chosen setup × attempts, through Harbor with the official grader. */
 export function startNativeHarborBenchmark(options: BenchmarkCredentials & {
-  version: string; attempts: number; parallel: number; confirm: (plan: HarborBenchmarkPlan) => Promise<boolean>;
+  settings: BenchmarkSettings; version: string; confirm: (plan: HarborBenchmarkPlan) => Promise<boolean>;
 }): HarborBenchmarkHandle {
-  if (!isVersionLabel(options.version) || !Number.isSafeInteger(options.attempts) || options.attempts < 1 ||
-      !Number.isSafeInteger(options.parallel) || options.parallel < 1) throw new Error("Invalid version, attempts or parallelism");
-  return launchHarborBenchmark(join(harborRuns, options.version + "-" + randomUUID().slice(0, 8)),
-    { ...options, release: join(harborCache, "swe-rebench-07-2026") });
+  if (!isVersionLabel(options.version)) throw new Error("Invalid version label");
+  return launchHarborBenchmark(join(options.settings.output, options.version + "-" + randomUUID().slice(0, 8)), options);
+}
+
+/** The most recently prepared benchmark run in `runs`, if any. */
+export async function latestHarborRun(runs: string): Promise<string | undefined> {
+  const entries = existsSync(runs) ? await readdir(runs, { withFileTypes: true }) : [];
+  const candidates = await Promise.all(entries.filter(entry => entry.isDirectory()).map(async entry => {
+    const path = join(runs, entry.name);
+    const plan = await stat(join(path, "plan.json")).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    return plan?.isFile() ? [{ path, mtime: plan.mtimeMs }] : [];
+  }));
+  return candidates.flat().sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path))[0]?.path;
 }
 
 export async function resumeNativeHarborBenchmark(options: BenchmarkCredentials & {
-  directory?: string; retryErrors?: boolean; parallel?: number; confirm: (plan: HarborBenchmarkResume) => Promise<boolean>;
+  /** The run to resume, or else the latest prepared run in `runs`. */
+  directory?: string; runs?: string; retryErrors?: boolean; parallel?: number; confirm: (plan: HarborBenchmarkResume) => Promise<boolean>;
 }): Promise<HarborBenchmarkHandle> {
   if (options.parallel !== undefined && (!Number.isSafeInteger(options.parallel) || options.parallel < 1))
     throw new Error("Invalid parallelism");
-  let directory = options.directory;
-  if (directory === undefined) {
-    const entries = existsSync(harborRuns) ? await readdir(harborRuns, { withFileTypes: true }) : [];
-    const candidates = await Promise.all(entries.filter(entry => entry.isDirectory()).map(async entry => {
-      const path = join(harborRuns, entry.name);
-      const plan = await stat(join(path, "plan.json")).catch(error => {
-        if (error.code !== "ENOENT") throw error;
-        return undefined;
-      });
-      return plan?.isFile() ? [{ path, mtime: plan.mtimeMs }] : [];
-    }));
-    directory = candidates.flat().sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path))[0]?.path;
-    if (!directory) throw new Error("No prepared SWE-rebench benchmark was found.");
-  }
+  const directory = options.directory ?? (options.runs === undefined ? undefined : await latestHarborRun(options.runs));
+  if (!directory) throw new Error(`No prepared SWE-rebench benchmark was found${options.runs ? ` in ${options.runs}` : ""}.`);
   if (options.retryErrors) {
     const source = await realpath(directory);
     return launchHarborBenchmark(join(dirname(source), "retries", basename(source)), { ...options, resume: true, retrySource: source });

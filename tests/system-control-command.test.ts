@@ -59,14 +59,17 @@ test("development build shows its frozen estimate and makes zero calls when decl
   assert.match(asked, /\$12\.00/);
 });
 
-test("Pi refuses a map command while another Chungus run is active", async () => {
+test("Pi refuses a map command while another Chungus run is active", async t => {
+  const root = await mkdtemp(join(tmpdir(), "chungus-map-busy-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, ".chungus-benchmark.json"), JSON.stringify({ release: "release", setups: [{ id: "standard", mode: "pi-standard" }] }));
   const handlers = new Map<string, (raw: string, ctx: ExtensionCommandContext) => Promise<void>>();
   const notifications: string[] = [];
   const pi = { registerCommand(name: string, command: { handler: (raw: string, ctx: ExtensionCommandContext) => Promise<void> }) {
     handlers.set(name, command.handler);
   }, on() {}, appendEntry() {}, getThinkingLevel() { return "medium"; } } as unknown as ExtensionAPI;
   chungus(pi, { startBenchmarkFull() { return { directory: "/fixture/run", result: new Promise(() => {}), cancel() {} }; } });
-  const ctx = { hasUI: true, model: { provider: "openai", id: "gpt-6-luna" }, thinkingLevel: "medium",
+  const ctx = { cwd: root, hasUI: true, model: { provider: "openai", id: "gpt-6-luna" }, thinkingLevel: "medium",
     modelRegistry: { async getApiKeyForProvider() { return "fixture"; } }, ui: {
       notify(message: string) { notifications.push(message); }, setStatus() {}, setWidget() {}, setWorkingMessage() {},
     } } as unknown as ExtensionCommandContext;

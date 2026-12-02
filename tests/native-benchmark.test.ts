@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import chungus from "../extensions/index.ts";
-import { benchmarkAssets, LCB_SMOKE, preparationEnvironment, validatePreparedSmoke, runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
+import { benchmarkAssets, latestHarborRun, LCB_SMOKE, preparationEnvironment, validatePreparedSmoke, runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
 import type { NativeBenchmarkHandle, SweRebenchControlHandle } from "../extensions/native-benchmark.ts";
 import { prepare } from "../research/round2/benchmark/prepare.ts";
 import { sha256 } from "../src/storage/runs.ts";
@@ -16,6 +16,9 @@ const revision = "0fe84c3912ea0c4d4a78037083943e8f0c4dd505:test6.jsonl:bb4c364f7
 const ids = ["abc393_b", "abc394_b", "abc394_c", "abc396_c", "abc399_c"];
 const image = `python@sha256:${"b".repeat(64)}`;
 const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
+const benchmarkSettings = { file: "/fixture/settings.json", release: "/fixture/release", output: "/fixture/runs",
+  setups: [{ id: "standard", mode: "pi-standard", config: "/fixture/standard.json" }, { id: "task-driven", mode: "pi-task-driven" }],
+  attempts: 2, parallel: 4, tasks: ["t1"] };
 
 test("native preparation does not forward API credentials", () => {
   assert.deepEqual(preparationEnvironment({ PATH: "/bin", HOME: "/tmp/example", OPENAI_API_KEY: "fake", ANTHROPIC_API_KEY: "fake",
@@ -67,14 +70,14 @@ test("a successful pinned preflight is required and altered inputs are rejected 
   await assert.rejects(validatePreparedSmoke(root), /artifact changed/);
 });
 
-function fakePi(approve: boolean, model = "fixture-luna") {
+function fakePi(approve: boolean, model = "fixture-luna", cwd = "/fixture") {
   const handlers = new Map<string, (raw: string, ctx: ExtensionCommandContext) => Promise<void>>();
   const confirmations: string[] = [], notifications: string[] = [], widgets: string[][] = [], entries: unknown[] = [];
   const pi = {
     registerCommand(name: string, options: { handler: (raw: string, ctx: ExtensionCommandContext) => Promise<void> }) { handlers.set(name, options.handler); },
     on() {}, getThinkingLevel() { return "medium"; }, appendEntry(_name: string, entry: unknown) { entries.push(entry); },
   } as unknown as ExtensionAPI;
-  const ctx = { hasUI: true, cwd: "/fixture", thinkingLevel: "medium", model: { provider: "openai", id: model },
+  const ctx = { hasUI: true, cwd, thinkingLevel: "medium", model: { provider: "openai", id: model },
     modelRegistry: { streamSimple() { throw new Error("offline fixture must not make model requests"); },
       async getApiKeyForProvider(provider: string) { return provider === "openai" ? "saved-login-key" : provider === "typesafe" ? "saved-typesafe-key" : undefined; } },
     ui: { confirm: async (_title: string, value: string) => { confirmations.push(value); return approve; },
@@ -208,7 +211,7 @@ test("readiness reports incompatible tasks without preventing assessment of a pr
 test("the full benchmark prepares, asks with the exact trial count, runs controls, and only then spends", async () => {
   const phases: { phase: string; args: readonly string[]; env: NodeJS.ProcessEnv }[] = [];
   const asked: unknown[] = [];
-  const options = { directory: "/fixture/run", release: "/fixture/release", version: "baseline", attempts: 2, parallel: 4,
+  const options = { directory: "/fixture/run", settings: benchmarkSettings, version: "baseline",
     environment: { PATH: "/fixture", OTHER_SECRET: "must-not-forward" }, openaiKey: "openai-key", decisionKey: "typesafe-key",
     signal: new AbortController().signal, onStage() {},
     confirm: async (plan: unknown) => { asked.push(plan); return true; },
@@ -219,7 +222,9 @@ test("the full benchmark prepares, asks with the exact trial count, runs control
   assert.equal(await runHarborBenchmarkPhases(options), "finished");
   assert.deepEqual(phases.map(({ phase }) => phase), ["prepare", "controls", "live"]);
   assert.deepEqual(asked, [{ tasks: 24, conditions: 21, attempts: 2, trials: 1008 }]);
-  assert.ok(phases[0]!.args.includes("--attempts") && phases[1]!.args.includes("--parallel") && phases[2]!.args.includes("--confirm-live"));
+  assert.deepEqual(phases[0]!.args, ["--output", "/fixture/run", "--settings", "/fixture/settings.json", "--release", "/fixture/release",
+    "--version", "baseline", "--attempts", "2", "--parallel", "4", "--setup", "standard", "--setup", "task-driven", "--task", "t1"]);
+  assert.ok(phases[1]!.args.includes("--parallel") && phases[2]!.args.includes("--confirm-live"));
   for (const { phase, env } of phases) {
     assert.equal(env.OPENAI_API_KEY, phase === "live" ? "openai-key" : undefined);
     assert.equal(env.TYPESAFE_API_KEY, phase === "live" ? "typesafe-key" : undefined);
@@ -231,12 +236,17 @@ test("the full benchmark prepares, asks with the exact trial count, runs control
   await assert.rejects(runHarborBenchmarkPhases({ ...options, decisionKey: undefined }), /TypeSafe/);
 });
 
-test("the full benchmark command runs with the chosen defaults, flags override them, and uses Pi's logins", async () => {
-  const launch = async (command: string) => {
-    const fake = fakePi(true, "gpt-6-luna");
-    const started: Record<string, unknown>[] = [];
+test("the full benchmark command reads its options from the benchmark settings file and flags override them", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chungus-full-settings-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const setups = [{ id: "standard", mode: "pi-standard" }, { id: "task-driven", mode: "pi-task-driven" }];
+  await writeFile(join(root, ".chungus-benchmark.json"), json({ release: "release", setups }));
+  await writeFile(join(root, "other.json"), json({ release: "/elsewhere", output: "/runs", setups, attempts: 5, parallel: 6, tasks: ["x"] }));
+  const launch = async (command: string, cwd = root) => {
+    const fake = fakePi(true, "gpt-6-luna", cwd);
+    const started: Record<string, any>[] = [];
     chungus(fake.pi, { startBenchmarkFull: options => {
-      started.push(options as unknown as Record<string, unknown>);
+      started.push(options);
       return { directory: "/fixture/full", result: new Promise(() => {}), cancel() {} };
     } });
     await fake.handlers.get("chungus")!(command, fake.ctx);
@@ -244,14 +254,46 @@ test("the full benchmark command runs with the chosen defaults, flags override t
   };
   const plain = await launch("benchmark swe-rebench full");
   assert.equal(plain.started.length, 1);
-  assert.deepEqual([plain.started[0]!.attempts, plain.started[0]!.parallel, plain.started[0]!.apiKey, plain.started[0]!.decisionKey],
-    [3, 12, "saved-login-key", "saved-typesafe-key"]);
+  const settings = plain.started[0]!.settings;
+  assert.deepEqual([settings.file, settings.release, settings.output, settings.attempts, settings.parallel, settings.tasks],
+    [join(root, ".chungus-benchmark.json"), join(root, "release"), join(root, "runs"), 3, 12, undefined]);
+  assert.deepEqual(settings.setups.map((setup: { id: string }) => setup.id), ["standard", "task-driven"]);
+  assert.deepEqual([plain.started[0]!.apiKey, plain.started[0]!.decisionKey], ["saved-login-key", "saved-typesafe-key"]);
   assert.match(String(plain.started[0]!.version), /^chungus-/);
-  const custom = await launch("benchmark swe-rebench full --attempts 1 --parallel 8 --version baseline");
-  assert.deepEqual([custom.started[0]!.attempts, custom.started[0]!.parallel, custom.started[0]!.version], [1, 8, "baseline"]);
+  const custom = await launch("benchmark swe-rebench full --settings other.json --attempts 1 --parallel 8 --version baseline " +
+    "--setup task-driven --task one --task two --release rel");
+  const chosen = custom.started[0]!.settings;
+  assert.deepEqual([chosen.attempts, chosen.parallel, chosen.release, chosen.output, chosen.tasks, custom.started[0]!.version],
+    [1, 8, join(root, "rel"), "/runs", ["one", "two"], "baseline"]);
+  assert.deepEqual(chosen.setups.map((setup: { id: string }) => setup.id), ["task-driven"]);
   const invalid = await launch("benchmark swe-rebench full --attempts 0");
   assert.equal(invalid.started.length, 0);
   assert.match(invalid.notifications.at(-1)!, /--attempts/);
+  const missing = await launch("benchmark swe-rebench full", join(root, "elsewhere"));
+  assert.equal(missing.started.length, 0);
+  assert.match(missing.notifications.at(-1)!, /No benchmark settings file/);
+});
+
+test("resume without a directory looks for the latest prepared run in the settings' output folder", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chungus-resume-settings-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, ".chungus-benchmark.json"), json({ release: "release", output: "results", setups: [{ id: "standard", mode: "pi-standard" }] }));
+  const fake = fakePi(true, "gpt-6-luna", root);
+  let started: { directory?: string; runs?: string } | undefined;
+  chungus(fake.pi, { startBenchmarkResume: async options => {
+    started = options;
+    return { directory: "/fixture/run", result: new Promise(() => {}), cancel() {} };
+  } });
+  await fake.handlers.get("chungus")!("benchmark swe-rebench resume", fake.ctx);
+  assert.deepEqual([started?.directory, started?.runs], [undefined, join(root, "results")]);
+
+  const runs = join(root, "results");
+  assert.equal(await latestHarborRun(runs), undefined);
+  for (const name of ["older", "newer", "unprepared"]) await mkdir(join(runs, name), { recursive: true });
+  await writeFile(join(runs, "older", "plan.json"), "{}");
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await writeFile(join(runs, "newer", "plan.json"), "{}");
+  assert.equal(await latestHarborRun(runs), join(runs, "newer"));
 });
 
 test("helper processes stream lines, report their exit, and stop on cancellation", async () => {
@@ -287,7 +329,7 @@ test("a malformed preparation plan stops before confirmation or any spend", asyn
   for (const reply of ["warning: something else", JSON.stringify({ tasks: 24 }), JSON.stringify({ tasks: 24, conditions: 21, attempts: 3, trials: 5 })]) {
     const phases: string[] = [];
     let asked = false;
-    await assert.rejects(runHarborBenchmarkPhases({ directory: "/fixture/run", release: "/fixture/release", version: "v", attempts: 3, parallel: 4,
+    await assert.rejects(runHarborBenchmarkPhases({ directory: "/fixture/run", settings: benchmarkSettings, version: "v",
       environment: {}, openaiKey: "k", decisionKey: "k", signal: new AbortController().signal, onStage() {},
       confirm: async () => { asked = true; return true; },
       run: async phase => { phases.push(phase); return reply; } }), /did not report a valid plan/);
@@ -411,7 +453,7 @@ test("resuming interrupted controls confirms the live upper bound and runs contr
 test("failed controls stop the paid phase and run cleanup without model credentials", async () => {
   const phases: string[] = [];
   await assert.rejects(runHarborBenchmarkPhases({
-    directory: "/fixture/run", release: "/fixture/release", version: "v", attempts: 1, parallel: 12,
+    directory: "/fixture/run", settings: benchmarkSettings, version: "v",
     environment: {}, openaiKey: "openai-key", decisionKey: "jev-key", signal: new AbortController().signal,
     onStage() {}, confirm: async () => true,
     run: async (phase, _args, env, signal) => {
