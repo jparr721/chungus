@@ -4,7 +4,7 @@
 - provider failure: the model provider kept failing until the agent's retries ran out. Chungus records this as its
   run state `provider_error`; standalone Pi writes it to its JSON event stream (`pi.txt`). Resume runs these again.
 - model failure: the agent ended normally and Harbor graded the result 0. For Chungus this is the run state
-  `completed` or `budget_exhausted`, whatever exit Harbor recorded; for standalone Pi, Harbor recorded no error and
+  `completed` or `budget_exhausted`, whatever error Harbor recorded; for standalone Pi, Harbor recorded no error and
   Pi's last reply ended normally.
 - harness failure: everything else, so that every trial counts. Harbor gave no grade; Chungus ended `infra_error`,
   `unsupported` or `cancelled`, or left no state; or, for standalone Pi, Harbor recorded an error, or Pi's last reply
