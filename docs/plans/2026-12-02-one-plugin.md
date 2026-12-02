@@ -16,14 +16,14 @@
 **Tech Stack:**
 - TypeScript on Node, run with `--experimental-strip-types`, tested with `node:test`.
 - Pi 1.7.0: the `@earendil-works/pi-agent-core` `Agent`, `@earendil-works/pi-ai` streams, and the faux provider for offline tests.
-- The OCI sandbox (docker or podman) running the in-container Python check runner.
+- Checks run as local processes in the project folder (owner decision, Task 4). The OCI sandbox stays only for the old modes until Task 10.
 
 **Baseline:** `9d52f70` on `TJ/one-chungus-core`. Every line reference below is at that commit, after the System Control map removal and the pilot-script deletion. Tasks 6, 7 and 9 edit `src/pi/repository.ts`, `src/pi/task-driven.ts` and `src/config.ts` at lines the map removal already rewrote. No map code is left to keep. A branch that still has map code must rebase before starting those tasks.
 
 **Commands:**
 - Everything: `npm test`, `npm run typecheck`, `npm run build`.
 - One file: `node --experimental-strip-types --test tests/X.test.ts`.
-- Nothing in this plan runs a real model or Docker. Tests use the faux provider and stand-in OCI runtimes.
+- Nothing in this plan runs a real model or Docker. Tests use the faux provider and real local check processes.
 
 ---
 
@@ -559,215 +559,81 @@ git commit -m "gvs5h: every paper prompt, temperature, task string and feedback 
 
 ---
 
-### Task 4: Output checks in the one check runner
+### Task 4: Checks run in the project folder, and output checks
+
+**Owner decision (2026-12-02, 03:49):** "Where should Chungus run those checks?" The owner answered "In the project folder: run directly in your folder, the same way Pi's shell runs commands. No Docker needed. In the benchmark this is the task's container." The paper does the same: it runs its sample tests as a plain subprocess. This task replaces the container check runner for repository runs with one local runner, and adds output checks to it. The container code (`oci.ts`, `public-samples.ts`, `python-sample-worker.ts`) stays only for the old modes until Task 10 deletes it.
 
 **Parallel group:** A2 (with Tasks 5 and 6). **Depends on:** Task 1.
 
 **Files:**
-- Modify: `src/verification/repository.ts:6-57` (runner), `:59-63` (result type), `:65-99` (checker)
-- Create: `tests/oci-fake.ts` (a stand-in OCI runtime that records the request and replays scripted capture results; Task 8 reuses it)
-- Create: `tests/output-checks.test.ts`
+- Rewrite: `src/verification/repository.ts`, as one local check runner (`runCheck`) plus the pass rule (`outputCheckPasses`).
+- Modify: `src/pi/repository.ts`:
+  - `:65-66`: no sandbox is needed, and the "require a configured OCI sandbox" refusal is deleted;
+  - `:124-137`: checks run in `workspace.directory`, not on an archive;
+  - `:207-208`: the model's check tool also runs in the folder;
+  - `sandbox` set in a `pi-*` mode is refused, because nothing reads it.
+- Modify: `src/pi/workspace.ts`. Delete `archive()` and `RepositoryArchive` if nothing else uses them.
+- Modify: `tests/features-harness.ts` and the tests that used the stand-in OCI runtime for repository checks. The fixture's check becomes a real script committed in the fixture repo, which reads `src/value.txt` and exits 0 on `value=GOOD`.
+- Create: `tests/output-checks.test.ts`.
 
-**Step 1: Write the failing tests**
-
-`tests/output-checks.test.ts`, part 1, the pass rule, pure:
-
-```ts
-import assert from "node:assert/strict";
-import test from "node:test";
-import { outputCheckPasses } from "../src/verification/repository.ts";
-
-test("an output check passes on matching trimmed output; exit 0 is required unless ignoreExitCode", () => {
-  const exit = (exitCode: number, got = "3") => ({ status: "exit" as const, exitCode, got });
-  assert.equal(outputCheckPasses(exit(0), "3", false), true);
-  assert.equal(outputCheckPasses(exit(1), "3", false), false);
-  assert.equal(outputCheckPasses(exit(1), "3", true), true, "the paper's rule: output only");
-  assert.equal(outputCheckPasses({ status: "output_limit", exitCode: 0, got: "3" }, "3", true), false);
-  assert.equal(outputCheckPasses({ status: "timeout", exitCode: -9, got: "<timed out (>10s)>" }, "3", true), false);
-  assert.equal(outputCheckPasses(exit(0, "4"), "3", true), false);
-});
-```
-
-These cases mirror `sampleMatches` in `src/verification/public-samples.ts:66-68`. The `reference` policy is `ignoreExitCode: true`, and `strict` is the default.
-
-Part 2, framing and result, through `tests/oci-fake.ts`. The fake handles each runtime action as follows:
-- `image inspect`: prints the image JSON (as `tests/features-harness.ts:120-126` does).
-- `create`: stores the argv it was given (the runner's JSON request is the last `python3 -c` argument) under the container id.
-- `start`: reads stdin, splits off `[u32 length][input bytes]`, and records the input and the byte count of the tar that follows. It then prints `CHUNGUS_REPOSITORY_CHECK_STARTED\n` plus the next scripted JSON line from `results.json`.
-- `inspect`: reports exit 0.
-
-```ts
-test("an output check sends its stdin ahead of the checkout and reads the runner's verdict", async (t) => {
-  const fake = await ociFake(t, [{ status: "exit", exitCode: 1, output: "3\nTraceback...", got: "3" }]);
-  const check = createRepositoryChecker({ image: fake.image, runtime: fake.runtime });
-  const archive = { byteLength: 3, async *chunks() { yield Buffer.from("tar"); } };
-  const result = await check(archive, { id: "s1", argv: ["python3", "solution.py"], stdin: "1 2\n", stdout: " 3\n",
-    ignoreExitCode: true, timeoutMs: 10_000 }, AbortSignal.timeout(30_000));
-  assert.deepEqual(fake.requests()[0], { request: { argv: ["python3", "solution.py"], capture: true, timeoutSeconds: 10 }, input: "1 2\n", tarBytes: 3 });
-  assert.equal(result.status, "pass");
-  assert.equal(result.exitCode, 1);
-  assert.deepEqual(result.sample, { input: "1 2\n", expected: "3", got: "3" });
-  assert.equal(result.output, "3\nTraceback...");
-});
-
-test("a plain check keeps today's request: argv only, the tar alone on stdin", async (t) => { /* request { argv, capture: false }, input undefined */ });
-test("a malformed runner verdict is an infrastructure error", async (t) => { /* results.json line "not json" -> status infrastructure_error */ });
-```
-
-**Step 2: Run them and confirm they fail**
-
-Run: `node --experimental-strip-types --test tests/output-checks.test.ts`
-Expected: FAIL, because `outputCheckPasses` is not exported.
-
-**Step 3: Implement**
-
-The Python runner (`src/verification/repository.ts:6-57`) takes one JSON request in `sys.argv[1]`: `{"argv": [...], "capture": bool, "timeoutSeconds"?: number}`. In capture mode it first reads `[u32 big-endian length][input]` from stdin, then the tar. The capture code is the sample worker's, from `src/verification/python-sample-worker.ts:29-82`, moved here. Task 10 deletes the worker.
-
-```python
-import ctypes
-import json
-import os
-import pathlib
-import selectors
-import signal
-import struct
-import subprocess
-import sys
-import tarfile
-import time
-
-MAX_OUTPUT = 64 * 1024
-request = json.loads(sys.argv[1])
-data = b""
-if request.get("capture"):
-    (length,) = struct.unpack(">I", sys.stdin.buffer.read(4))
-    data = sys.stdin.buffer.read(length)
-    if len(data) != length:
-        raise ValueError("Incomplete check input")
-
-# regular_data, extraction, prctl and environment: unchanged (lines 16-46)
-
-def kill_group(process): ...            # python-sample-worker.ts:29-33
-def capture(process, data, stdout, stderr, timeout):
-    ...                                 # python-sample-worker.ts:36-80, with deadline = None when timeout is None
-def decode(data, errors="strict"): ...  # python-sample-worker.ts:80-81
-
-if not request.get("capture"):
-    with subprocess.Popen(
-        request["argv"], cwd=checkout, env=environment, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
-    ) as process:
-        print(READY, end="", flush=True)   # unchanged streaming path (lines 51-55)
-        ...
-    sys.exit(status if status >= 0 else 128 - status)
-
-timeout = request.get("timeoutSeconds")
-stdout, stderr = bytearray(), bytearray()
-with subprocess.Popen(
-    request["argv"], cwd=checkout, env=environment, stdin=subprocess.PIPE,
-    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-) as process:
-    print(READY, end="", flush=True)
-    try:
-        status = capture(process, data, stdout, stderr, timeout)
-    finally:
-        kill_group(process)
-        exit_code = process.wait()
-out, err = decode(stdout, "replace"), decode(stderr, "replace")
-if status == "timeout":
-    got = f"<timed out (>{timeout:g}s)>"
-elif status == "output_limit":
-    got = "<output limit exceeded>"
-else:
-    try:
-        got = decode(stdout).strip()
-        strict_stderr = decode(stderr)
-        if exit_code != 0 and not got:
-            got = f"<runtime error: {strict_stderr[:200]}>"
-    except UnicodeDecodeError as error:
-        status = "decode_error"
-        got = f"<error: {error}>"
-print(json.dumps({"status": status, "exitCode": exit_code, "output": out + err, "got": got}, ensure_ascii=True))
-```
-
-`READY` is interpolated as today: `${JSON.stringify(READY)}`.
-
-TypeScript side:
+**Behaviour.** `runCheck(directory, check, signal): Promise<RepoCheckResult>`:
+- **How it spawns.** It spawns `check.argv` directly, with no shell, in `directory`, with `process.env` (as Pi's shell tool does), in a new process group. On timeout or abort it kills the whole group.
+- **Plain check** (no `stdout`):
+  - stdin is closed;
+  - stdout and stderr are recorded together, in order;
+  - exit 0 means `pass`, any other exit means `fail` with that `exitCode`;
+  - if `timeoutMs` passes first, the result is `timeout`;
+  - if the program can't start (ENOENT, EACCES), the result is `infrastructure_error`, and its output says what failed.
+- **Output check** (`stdout` set):
+  - `check.stdin ?? ""` is written to stdin, then stdin is closed;
+  - stdout and stderr are read separately;
+  - the pass rule is `outputCheckPasses` below;
+  - the result carries `sample: { input, expected, got }`.
+  - The markers come from the old sample worker (`python-sample-worker.ts:36-82`), so the paper's feedback stays byte for byte the same:
+    - a check that runs past its own deadline is a `fail` with `got` = `<timed out (>{seconds:g}s)>`;
+    - output over 64 KiB is `<output limit exceeded>`;
+    - stdout that isn't UTF-8 is `<error: …>` (status `decode_error`);
+    - a non-zero exit with empty stdout is `<runtime error: first 200 chars of stderr>`.
+- **Output size.** The recorded `output` keeps today's limit. Read what `runOci` caps and keep the same number.
+- **Leftover files.** A check may leave files in the folder, as a command in Pi's shell would. Chungus records candidates from the folder as it is and cleans nothing up. Rollback restores tracked state as it does today.
 
 ```ts
-import { trimPython } from "../reference/parse.ts";
-
-const CAPTURE_GRACE_MS = 10_000;
-type Captured = { status: "exit" | "timeout" | "output_limit" | "decode_error"; exitCode: number; output: string; got: string };
-
-export type RepoCheckResult = CheckOutcome & { id: string; elapsedMs: number; output: string;
-  /** Output checks only: the input, the trimmed expected output and what the program printed (trimmed, or the runner's marker). */
-  sample?: { readonly input: string; readonly expected: string; readonly got: string } };
-
 /** The output-check rule. ignoreExitCode is the GVS5H paper's sample rule; without it the program must also exit 0. */
-export function outputCheckPasses(captured: Pick<Captured, "status" | "exitCode" | "got">, expected: string, ignoreExitCode: boolean): boolean {
+export function outputCheckPasses(captured: { status: "exit" | "timeout" | "output_limit" | "decode_error"; exitCode: number | null; got: string },
+  expected: string, ignoreExitCode: boolean): boolean {
   return captured.got === expected && captured.status !== "output_limit" &&
     (ignoreExitCode || (captured.status === "exit" && captured.exitCode === 0));
 }
-
-function framed(input: string, archive: RepositoryArchive): RepositoryArchive {
-  const body = Buffer.from(input, "utf8");
-  const header = Buffer.alloc(4);
-  header.writeUInt32BE(body.length);
-  return { byteLength: header.length + body.length + archive.byteLength,
-    async *chunks() { yield header; yield body; yield* archive.chunks(); } };
-}
-
-function readCaptured(text: string): Captured {
-  let value: unknown;
-  try { value = JSON.parse(text); } catch (error) { throw new OciInfrastructureError("The output check returned malformed JSON", { cause: error }); }
-  const row = value as Partial<Captured> | null;
-  if (!row || !["exit", "timeout", "output_limit", "decode_error"].includes(row.status as string) || !Number.isSafeInteger(row.exitCode) ||
-      typeof row.output !== "string" || typeof row.got !== "string") throw new OciInfrastructureError("The output check returned an invalid result");
-  return row as Captured;
-}
 ```
 
-Inside `checkRepository`, after line 76:
+`expected` is `trimPython(check.stdout)`, Python's `str.strip()` from `src/reference/parse.ts`. `got` is trimmed the same way.
 
-```ts
-      const capture = check.stdout !== undefined;
-      const request = { argv: check.argv, capture,
-        ...(capture && check.timeoutMs !== undefined ? { timeoutSeconds: check.timeoutMs / 1000 } : {}) };
-      const result = await runOci(options, {
-        entrypoint: "python3",
-        args: ["-I", "-B", "-c", runner, JSON.stringify(request)],
-        stdin: capture ? framed(check.stdin ?? "", archive) : archive,
-        // An output check's own deadline fires inside the runner, so its verdict still arrives.
-        timeoutMs: capture && check.timeoutMs !== undefined ? check.timeoutMs + CAPTURE_GRACE_MS : check.timeoutMs,
-      }, signal);
-      signal.throwIfAborted();
-      const stdout = result.stdout.toString("utf8");
-      if (!stdout.startsWith(READY)) throw new OciInfrastructureError("The repository check could not start in the sandbox");
-      if (capture) {
-        // The program's own deadline fires inside the runner; an outer timeout or a failed runner is not a verdict.
-        if (result.status !== "exit") return record({ status: result.status, exitCode: null }, stdout.slice(READY.length));
-        if (result.exitCode !== 0) throw new OciInfrastructureError("The output check runner failed");
-        const captured = readCaptured(stdout.slice(READY.length));
-        const expected = trimPython(check.stdout!);
-        return { ...record({ status: outputCheckPasses(captured, expected, check.ignoreExitCode === true) ? "pass" : "fail",
-          exitCode: captured.exitCode }, captured.output), sample: { input: check.stdin ?? "", expected, got: captured.got } };
-      }
-      // plain checks: unchanged (lines 88-92)
-```
+**Step 1: Write the failing tests.** They use real processes, through `process.execPath` with `-e` scripts, so they need neither Python nor Docker:
+1. **The pass rule** (pure), with the six cases from `sampleMatches` (`public-samples.ts:66-68`).
+2. **Output passes.** An echo program given `stdin: "1 2\n"` and `stdout: " 1 2\n"` passes, and `sample` is `{ input: "1 2\n", expected: "1 2", got: "1 2" }`.
+3. **Exit code.** The right output with exit 1 passes with `ignoreExitCode: true` and fails without it.
+4. **Timeout.** An output check that never ends, with `timeoutMs: 300`, fails with `got` = `<timed out (>0.3s)>`, and its process group is gone afterwards.
+5. **Output limit.** An output check that prints more than 64 KiB fails with `<output limit exceeded>`.
+6. **Runtime error.** An output check that throws, with empty stdout, gets `got` = `<runtime error: …>`.
+7. **Plain checks.**
+   - exit 0 gives `pass`;
+   - exit 3 gives `fail` with `exitCode: 3`, and its output is recorded;
+   - a check that never ends gives `timeout`;
+   - a missing executable gives `infrastructure_error`.
+8. **It runs in the folder.** A check that writes `./seen` creates it in `directory`.
+9. **Abort.** Aborting the signal kills the process group, including a grandchild.
+10. **Repository refusal.** A `pi-*` repository run with `sandbox` set is refused before any model call, with a message that names `sandbox` and the mode.
 
-`trimPython` is Python's `str.strip()` (`src/reference/parse.ts:27-29`). That matches `public-samples.ts:97`. Task 10 updates the import path.
+**Step 2:** Run `node --experimental-strip-types --test tests/output-checks.test.ts`. Expect it to fail, because `runCheck` and `outputCheckPasses` don't exist yet.
 
-**Step 4: Run and confirm it passes**
+**Step 3: Implement** as described, then update the features harness and the tests that used the stand-in OCI runtime for repository checks. `tests/oci.test.ts` and the public-sample tests stay until Task 10, because the old modes still use the container.
 
-Run: `node --experimental-strip-types --test tests/output-checks.test.ts tests/features-checks.test.ts` → PASS. The features fake ignores the request and still finds `value=GOOD` in plain-check stdin.
-Then `npm test && npm run typecheck` → PASS.
+**Step 4:** Run `npm test && npm run typecheck && npm run build`, which must pass. Then run `grep -rn "createRepositoryChecker\|RepositoryArchive\|configured OCI sandbox" src tests extensions`, which should print nothing.
 
 **Step 5: Commit**
 
 ```bash
-git add src/verification/repository.ts tests/oci-fake.ts tests/output-checks.test.ts
-git commit -m "checks: output checks (stdin in, trimmed stdout compared) in the one check runner"
+git commit -m "checks: run in the project folder like Pi's shell, with output checks (stdin in, trimmed stdout compared)"
 ```
 
 ---
@@ -1785,6 +1651,53 @@ git commit -m "docs: four modes, per-mode settings, the paper's LiveCodeBench se
 - **Single arm (6):** (a).
 - **Role names (7):** (a), the paper's names.
 - **"one to twelve tasks" (8):** (a), unchanged.
+
+## Review amendments (from the Task 1 code review)
+
+These apply to the tasks named. Implementers of those tasks must apply them.
+
+- **Task 6: role settings combine.** `settingsForRole` combines field by field: `{ ...roles[base], ...roles[instance] }`. A field left out keeps the base value, and an explicit `null` still overrides. `parseRoles` refuses `tools` on instance keys such as `worker:1` or `standard:repair-2`, because tools decide where code is written and so are set per role, not per instance. Give the two lookups one shared helper: replace the model lookup in `src/pi/session.ts:45` and `settingsForRole` with one generic `forRole<T>(table, role)` plus `baseRole(role)`, using `Object.hasOwn` so a role named like a built-in property (`constructor`) can't resolve. Reuse `baseRole` where `split(":", 1)[0]` appears (`src/pi/task-driven.ts`, `src/usage.ts`).
+- **Task 6: replyFile checked before any model call.** Run `replyFile` through the workspace's own path rules (`accessPolicy`/`repositoryPath` in `src/pi/workspace.ts`; export one small `writable(policy, path)` helper if needed). Do this in `checkReplySettings`, before the first model call, so a protected or disallowed `replyFile` is refused without spending anything. Also check instance keys, not only base names.
+- **Task 6: tests.** Add one-line refusal tests for:
+  - an invalid model role name;
+  - `stdin`/`ignoreExitCode` type errors when `stdout` is present;
+  - a non-boolean `tools`;
+  - temperatures exactly 0 and 2 (accepted);
+  - a blank `systemPrompt`;
+  - `replyFile` set to `.git/x` or `/x`;
+  - `settingsForRole(undefined, ...)`.
+
+  Remove the double blank line at `tests/config.test.ts:82-83`.
+- **Task 7: missing replyFile.** The `shown()` helper must treat a missing `replyFile` as empty. `workspace.read` throws a plain `Error("Repository file does not exist")` with no `code` (`src/pi/workspace.ts`), so catching only `code === "ENOENT"` would throw on the first read.
+- **Task 7: one role lookup.** Use `baseRole(request.role)` (added by Task 6) instead of `request.role.split(":", 1)[0] as PaperRole`.
+- **Task 7: crop limits from data.** `src/verification/public-samples.ts` still crops with the literals 600/400/400. Read `protocol.feedback.crop` there too, so the limits exist once (unless Task 10 has already deleted the file).
+- **Tasks 6-7: pi-gvs5h and replyFile.** Task 6 exempts pi-gvs5h from the "replyFile unused" refusal because Task 7 makes `replyFile` the solution file the paper loop shows its roles. Between the two tasks, pi-gvs5h accepts `replyFile` without using it. No temporary refusal is added, because both tasks land before `TJ/one-chungus-core` merges.
+- **Task 12: docs.** Say that providers enforce their own temperature range; Chungus accepts 0-2.
+
+## Amendment: checks run in the project folder (owner decision, applied 2026-12-02)
+
+The owner decided that checks run "in the project folder: run directly in your folder, the same way Pi's shell runs commands. No Docker needed. In the benchmark this is the task's container." The plan as first written kept the container runner, and Task 4 is rewritten above to follow the decision. It overrides earlier text as follows:
+- **Verified fact 5** (archive framing for `runOci`) no longer applies to repository checks.
+- **Tasks 7 and 8** run output checks through the local `runCheck`, with real local processes in tests. Wherever they mention `tests/oci-fake.ts`, a stand-in runtime, `sandbox` or a sandbox image, read: no sandbox, and checks run in the folder. The owner smoke in Risks needs no sandbox image.
+- **Task 10** also deletes `src/verification/oci.ts`, `tests/oci.test.ts`, the `sandbox` setting and its parser (`src/config.ts`), and the `sandbox` references in `extensions/` and benchmark settings. Once the old modes are gone, nothing reads them.
+- **Task 10** also deletes `RepositoryArchive` (`src/pi/workspace.ts`), which only `oci.ts` uses once Task 4 lands. With `oci.ts` gone, the output cropping (1 MiB head and 15 MiB tail) exists only in `src/verification/repository.ts`. Until then it is duplicated on purpose, so that Task 4 doesn't edit `oci.ts`.
+- **Task 11's** shared setting list drops `sandbox.*`.
+- **The benchmark follow-up plan.** A LiveCodeBench task's `.chungus.json` has no `sandbox`, and its checks run inside the Harbor task container. The container needs Python for `solution.py`, and nothing else.
+
+## Amendment: temperature and saved replies (owner decisions, 2026-12-02)
+
+- **Temperature follows the paper's intent (Task 7).** The paper's code leaves temperature out for its own reasoning models by matching their names. The owner chose the intent, not the name list:
+  - a mode's default temperature (the paper's 0.2/0.3/0.4) is left out when Pi's model info has `reasoning: true`;
+  - an explicit `roles.<role>.temperature` in settings is always sent;
+  - when a default is left out, the run record says so (for example `temperatureLeftOut: "reasoning model"` on `role_session_start`), so a reader can tell "not requested" from "requested".
+
+  This goes in `call()` in `src/pi/repository.ts`, where the mode's default meets the role's setting. Test it with a faux model marked `reasoning: true` and one marked `false`.
+- **Save each role's reply (new Task 2c, after Task 6 merges).** The owner asked that each role's reply text be saved in the local run folder, "that way we can look over and improve". This is observation only: it changes no behaviour or prompts.
+  - The role runner (`src/pi/session.ts`) writes the untrimmed reply text to `replies/<sequence>-<role>.txt` in the run directory. `inference_end` gains `replyPath`, relative to the run directory.
+  - A reply that fails to settle is saved too, if it has text.
+  - The existing `replySha256` stays.
+  - Tests: every role session in a faux run has a saved reply whose SHA-256 matches its record.
+- **Provider failure (owner decision, open question 2).** Benchmark plan Task 7 records it as `status.json` `state: "provider_error"`, right after one-plugin Task 2. That is the only place it is built, and this plan adds no separate task for it.
 
 ## Open questions for the owner
 

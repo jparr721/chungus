@@ -1,4 +1,4 @@
-import { defaultScheduler } from "../config.ts";
+import { baseRole, defaultScheduler } from "../config.ts";
 import { ModelProtocolError, modelReplyRecord } from "../model-protocol.ts";
 import type { ResearchPolicy } from "../config.ts";
 import { contextArtifact, selectContext } from "../context.ts";
@@ -94,7 +94,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
   const scheduler = research?.scheduler ?? defaultScheduler;
   const workInstructions = ports.workInstructions ?? "Edit via tools.";
   function guidance(role: string) {
-    const key = role.split(":", 1)[0] as keyof NonNullable<ResearchPolicy["roleGuidance"]>;
+    const key = baseRole(role) as keyof NonNullable<ResearchPolicy["roleGuidance"]>;
     const configured = research?.roleGuidance?.[key];
     return configured ? `\nAdditional role guidance: ${configured}` : "";
   }

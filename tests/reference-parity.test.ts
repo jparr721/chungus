@@ -4,8 +4,25 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { runReference } from "../src/reference/index.ts";
-import type { PublicSample, ReferenceCheckpoint, ReferenceReason, ReferenceReply, SampleResult } from "../src/reference/index.ts";
+import type { PublicSample, ReferenceCheckpoint, ReferenceReply, SampleResult } from "../src/reference/index.ts";
+import { classify, readText, runGvs5h } from "../src/reference/loop.ts";
+import type { Gvs5hReason } from "../src/reference/loop.ts";
 import { extractPython, extractSubmission, parseBullets, parseSections, sampleFeedback } from "../src/reference/parse.ts";
+import { buildCodePrompt } from "../src/reference/prompts.ts";
+
+/** The paper's in-memory solution file: a reply's CODE replaces it, and the candidate changed when the code differs. */
+function memoryFile() {
+  let file = "";
+  return {
+    get text(): string { return file; },
+    async settle(_role: string, code: string): Promise<boolean> {
+      const changed = Boolean(code) && code !== file;
+      if (code) file = code;
+      return changed;
+    },
+    async solution(): Promise<string> { return file; },
+  };
+}
 
 // Fixture produced by reference/upstream-oracle.py from the upstream Python source
 // pinned in reference/manifest.json, with scripted model replies. Never edit by hand.
@@ -71,16 +88,19 @@ test("the protocol limits are data and equal the upstream defaults", () => {
 test("an unset round budget runs the protocol's number of worker rounds", async () => {
   const protocol = readJson("../src/reference/gvs5h-v2.json") as { maxRounds: number };
   let assignment = 0;
+  const memory = memoryFile();
   const roles: string[] = [];
-  const result = await runReference({ mode: "gvs5h-v2", problem: "Print one." }, {
-    async generate(request) {
+  const result = await runGvs5h({ problem: "Print one.", hasChecks: false }, {
+    async call(request) {
       roles.push(request.role);
-      if (request.role !== "primary_manage") return { text: "### CODE\n```python\nprint(1)\n```" };
+      if (request.role !== "primary_manage") return { text: "### CODE\n```python\nprint(1)\n```", finishReason: "stop" };
       assignment += 1;
-      return { text: "### STATUS\ncontinue\n### NEXT\nTask " + assignment };
+      return { text: "### STATUS\ncontinue\n### NEXT\nTask " + assignment, finishReason: "stop" };
     },
+    settle: memory.settle,
+    solution: memory.solution,
     async verify() {
-      assert.fail("no public samples were supplied");
+      assert.fail("the run has no checks");
     },
   });
   assert.equal(result.rounds, protocol.maxRounds);
@@ -89,13 +109,130 @@ test("an unset round budget runs the protocol's number of worker rounds", async 
   assert.equal(roles.at(-1), "finalize");
 });
 
-for (const fixture of oracle.cases) {
+for (const fixture of oracle.cases.filter(({ mode }) => mode === "gvs5h-v2")) {
+  test("upstream GVS5H parity / " + fixture.id, async () => {
+    const { expected, model, maxRounds, strictFormat, task } = fixture;
+    const stdin = task.publicSamples.filter(({ testtype }) => testtype.toLowerCase().includes("stdin"));
+    // A problem without stdin samples has no checks, so the paper's no-op verifier call ({ran: false}) never happens.
+    const ran = expected.verifications.filter(({ result }) => result.ran);
+    const verifications = ran.values();
+    const replies = fixture.replies.values();
+    const requests = expected.requests.values();
+    const checkpoints: ReferenceCheckpoint[] = [];
+    const memory = memoryFile();
+    let made = 0;
+    const failsAt = fixture.replies.findIndex(({ infraExhausted }) => infraExhausted);
+    const run = runGvs5h({ problem: buildCodePrompt(task), model, maxRounds, strictFormat, hasChecks: stdin.length > 0 }, {
+      async call(request) {
+        const reply = replies.next().value;
+        const expectedRequest = requests.next().value;
+        assert.ok(reply, "unexpected generation");
+        assert.ok(expectedRequest, "unexpected request");
+        assert.deepEqual({ ...request, model }, expectedRequest);
+        assert.equal(reply.role, request.role);
+        made += 1;
+        // Chungus ends the run on a provider failure (src/run-reference.ts throws); the paper continues with an empty reply.
+        if (reply.infraExhausted) throw new Error("provider failed");
+        return { text: reply.text, finishReason: reply.finishReason ?? null };
+      },
+      settle: memory.settle,
+      solution: memory.solution,
+      async verify() {
+        const verification = verifications.next().value;
+        assert.ok(verification, "unexpected verification");
+        assert.equal(readText(memory.text), verification.candidate);
+        const { result } = verification;
+        assert.ok(result.ran);
+        const samples = { ran: true as const, passed: result.passed, total: result.total, fail: result.fail };
+        assert.equal(sampleFeedback(samples), verification.feedback);
+        return samples;
+      },
+      checkpoint(checkpoint) {
+        checkpoints.push(checkpoint);
+      },
+    });
+    if (failsAt >= 0) {
+      await assert.rejects(run, /provider failed/);
+      assert.equal(made, failsAt + 1, "requests up to the failing call match upstream");
+      return;
+    }
+    const result = await run;
+    assert.equal(replies.next().done, true, "unused replies");
+    assert.equal(requests.next().done, true, "missing requests");
+    assert.equal(verifications.next().done, true, "missing verifications");
+    const code = readText(memory.text);
+    const raw = code ? "```python\n" + code + "\n```" : "";
+    const submission = extractSubmission(raw);
+    assert.equal(raw, expected.raw);
+    assert.equal(submission, expected.submission);
+    assert.deepEqual(result.ledger, expected.ledger);
+    assert.equal(result.finishReason, expected.finishReason);
+    assert.equal(result.truncatedCalls, expected.truncatedCalls);
+    assert.equal(result.nCalls, expected.nCalls);
+    assert.equal(classify(submission, result.truncatedCalls), expected.benchmarkStatus);
+    assert.equal(result.rounds, expected.requests.filter(({ role }) => role.startsWith("worker:")).length);
+    assert.deepEqual(result.verification?.result ?? null, ran.at(-1)?.result ?? null);
+    if (fixture.id === "stale-failure") {
+      assert.equal(result.verification?.candidateRevision, result.candidateRevision);
+    }
+    if (fixture.id === "cutoff-finalizer") {
+      assert.ok(result.verification && result.verification.candidateRevision < result.candidateRevision);
+    }
+
+    const reason: Gvs5hReason =
+      expected.requests.at(-1)?.role !== "finalize" ? "done" :
+      expected.logs.some((line) => line.includes("reissued the same task")) ? "repeat" :
+      result.rounds === maxRounds ? "round_limit" : "no_next_task";
+    assert.equal(result.reason, reason);
+    assert.equal(checkpoints[0]?.phase, "init");
+    assert.equal(checkpoints.at(-1)?.phase, "complete");
+    assert.deepEqual(checkpoints.at(-1)?.ledger, expected.ledger);
+    // Upstream's _run_samples transitions pair in order with its verifications; one that did not run has no checkpoint here.
+    const sampleRuns = expected.verifications.values();
+    const expectedSnapshots = expected.transitions.flatMap(({ symbol, after }) => {
+      const phase = transitionPhases.get(symbol);
+      if (symbol === "_run_samples") {
+        const verification = sampleRuns.next().value;
+        assert.ok(verification, "a _run_samples transition without a verification");
+        if (!verification.result.ran) return [];
+      }
+      return phase ? [{ phase, ledger: after }] : [];
+    });
+    assert.equal(sampleRuns.next().done, true, "a verification without a _run_samples transition");
+    const snapshots = checkpoints.slice(1, -1).map(({ phase, ledger }) => ({
+      phase: phase.startsWith("worker:") || phase === "finalize" ? "worker" : phase,
+      ledger: Object.fromEntries(Object.entries(ledger).map(([name, bytes]) => [
+        name, createHash("sha256").update(bytes).digest("hex"),
+      ])),
+    }));
+    assert.deepEqual(snapshots, expectedSnapshots);
+  });
+}
+
+// Task 10 deletes this test with the old gvs5h-v2 mode.
+test("gvs5h-v2 calls the verifier with the candidate and every public sample, even with no stdin ones", async () => {
+  const publicSamples = [{ testtype: "functional", input: "1", output: "1" }];
+  const replies = ["### PLAN\nP\n### TASKS\n- Write it", "### NOTES\nN\n### NEXT\n- Write it",
+    "### STATUS\ncontinue\n### NEXT\nWrite it", "### CODE\n```python\nprint(1)\n```", "### STATUS\ndone"].values();
+  const verified: unknown[] = [];
+  const phases: string[] = [];
+  const result = await runReference({ mode: "gvs5h-v2", problem: "Print one.", publicSamples }, {
+    async generate() { return { text: replies.next().value! }; },
+    async verify(code, tests) { verified.push({ code, tests }); return { ran: false }; },
+    checkpoint({ phase }) { phases.push(phase); },
+  });
+  assert.deepEqual(verified, [{ code: "print(1)", tests: publicSamples }]);
+  assert.ok(phases.includes("verify"));
+  assert.deepEqual(result.verification, { candidateRevision: 1, result: { ran: false } });
+  assert.equal(result.reason, "done");
+});
+
+for (const fixture of oracle.cases.filter(({ mode }) => mode === "single")) {
   test("upstream GVS5H parity / " + fixture.id, async () => {
     const { expected, mode, model, maxRounds, strictFormat, task } = fixture;
     const checkpoints: ReferenceCheckpoint[] = [];
     const replies = fixture.replies.values();
     const requests = expected.requests.values();
-    const verifications = expected.verifications.values();
     const result = await runReference({
       mode, model, maxRounds, strictFormat,
       questionContent: task.questionContent,
@@ -111,19 +248,8 @@ for (const fixture of oracle.cases) {
         assert.equal(reply.role, request.role);
         return reply;
       },
-      async verify(code, tests) {
-        const verification = verifications.next().value;
-        assert.ok(verification, "unexpected verification");
-        assert.equal(code, verification.candidate);
-        assert.deepEqual(tests, verification.cases);
-        const { result } = verification;
-        if (!result.ran) {
-          assert.equal(verification.feedback, "");
-          return { ran: false };
-        }
-        const samples = { ran: true as const, passed: result.passed, total: result.total, fail: result.fail };
-        assert.equal(sampleFeedback(samples), verification.feedback);
-        return samples;
+      async verify() {
+        assert.fail("the single baseline never verifies");
       },
       checkpoint(checkpoint) {
         checkpoints.push(checkpoint);
@@ -131,48 +257,20 @@ for (const fixture of oracle.cases) {
     });
     assert.equal(replies.next().done, true, "unused replies");
     assert.equal(requests.next().done, true, "missing requests");
-    assert.equal(verifications.next().done, true, "missing verifications");
+    assert.deepEqual(expected.verifications, []);
     assert.equal(result.raw, expected.raw);
     assert.equal(result.submission, expected.submission);
-    assert.equal(result.candidate, "solution.py" in expected.ledger ? expected.ledger["solution.py"] : expected.submission);
+    assert.equal(result.candidate, expected.submission);
     assert.deepEqual(result.ledger, expected.ledger);
     assert.equal(result.finishReason, expected.finishReason);
     assert.equal(result.truncatedCalls, expected.truncatedCalls);
     assert.equal(result.nCalls, expected.nCalls);
     assert.equal(result.statusClass, expected.benchmarkStatus);
-    assert.equal(result.rounds, expected.requests.filter(({ role }) => role.startsWith("worker:")).length);
-    assert.deepEqual(result.verification?.result ?? null, expected.verifications.at(-1)?.result ?? null);
-    if (fixture.id === "stale-failure") {
-      assert.equal(result.verification?.candidateRevision, result.candidateRevision);
-    }
-    if (fixture.id === "cutoff-finalizer") {
-      assert.ok(result.verification && result.verification.candidateRevision < result.candidateRevision);
-    }
-
-    const reason: ReferenceReason =
-      mode === "single" ? "single" :
-      expected.requests.at(-1)?.role !== "finalize" ? "done" :
-      expected.logs.some((line) => line.includes("reissued the same task")) ? "repeat" :
-      result.rounds === maxRounds ? "round_limit" : "no_next_task";
-    assert.equal(result.reason, reason);
-    assert.equal(checkpoints[0]?.phase, "init");
-    assert.equal(checkpoints.at(-1)?.phase, "complete");
+    assert.equal(result.rounds, 0);
+    assert.equal(result.verification, null);
+    assert.equal(result.reason, "single");
+    assert.deepEqual(checkpoints.map(({ phase }) => phase), ["init", "single", "complete"]);
     assert.deepEqual(checkpoints.at(-1)?.ledger, expected.ledger);
-    if (mode === "single") {
-      assert.deepEqual(checkpoints.map(({ phase }) => phase), ["init", "single", "complete"]);
-      return;
-    }
-    const expectedSnapshots = expected.transitions.flatMap(({ symbol, after }) => {
-      const phase = transitionPhases.get(symbol);
-      return phase ? [{ phase, ledger: after }] : [];
-    });
-    const snapshots = checkpoints.slice(1, -1).map(({ phase, ledger }) => ({
-      phase: phase.startsWith("worker:") || phase === "finalize" ? "worker" : phase,
-      ledger: Object.fromEntries(Object.entries(ledger).map(([name, bytes]) => [
-        name, createHash("sha256").update(bytes).digest("hex"),
-      ])),
-    }));
-    assert.deepEqual(snapshots, expectedSnapshots);
   });
 }
 
@@ -189,14 +287,20 @@ test("uses the upstream section, bullet, worker-code and grader extraction rules
   assert.equal(extractSubmission(response), " last ");
 });
 
-test("cancellation raised during generation prevents any later reference effects", async () => {
+test("cancellation raised during a role call prevents any later loop effects", async () => {
   const controller = new AbortController();
   const calls: string[] = [];
-  await assert.rejects(runReference({ mode: "gvs5h-v2", problem: "test", signal: controller.signal }, {
-    async generate(request) {
+  await assert.rejects(runGvs5h({ problem: "test", hasChecks: true, signal: controller.signal }, {
+    async call(request) {
       calls.push(request.role);
       controller.abort();
-      return { text: "" };
+      return { text: "", finishReason: "stop" };
+    },
+    async settle() {
+      assert.fail("settle ran after cancellation");
+    },
+    async solution() {
+      return "";
     },
     async verify() {
       assert.fail("verify ran after cancellation");

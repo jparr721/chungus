@@ -1,4 +1,4 @@
-import { protocol } from "./protocol.ts";
+import { fill, protocol } from "./protocol.ts";
 import type { SampleResult } from "./types.ts";
 
 export interface Task {
@@ -7,10 +7,6 @@ export interface Task {
   readonly status: "pending" | "in_progress" | "done";
   readonly result: "";
 }
-
-export const MAX_TASKS = protocol.maxTasks;
-export const MAX_PLAN_CHARS = protocol.maxPlanChars;
-export const MAX_NOTES_CHARS = protocol.maxNotesChars;
 
 const whitespaceChars = "\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
 const whitespace = "[" + whitespaceChars + "]";
@@ -43,7 +39,7 @@ export function stripThink(text: string): string {
 }
 
 export function stripCode(text: string): string {
-  return trimPython(text.replace(/\x60{3}.*?\x60{3}/gs, "[code omitted -- approach only]"));
+  return trimPython(text.replace(/\x60{3}.*?\x60{3}/gs, () => protocol.notes.codeOmitted));
 }
 
 export function parseSections(text: string): ReadonlyMap<string, string> {
@@ -83,7 +79,7 @@ export function parseTasks(text: string): Task[] {
     if (desc) {
       const status = tag === "done" ? "done" : tag === "wip" || tag === "inprogress" ? "in_progress" : "pending";
       tasks.push({ id: tasks.length + 1, desc, status, result: "" });
-      if (tasks.length === MAX_TASKS) break;
+      if (tasks.length === protocol.maxTasks) break;
     }
   }
   return tasks;
@@ -131,14 +127,13 @@ function pythonRepr(text: string): string {
 
 export function sampleFeedback(result: SampleResult): string {
   if (!result.ran) return "";
-  if (result.passed === result.total) {
-    return "[SAMPLE TESTS: PASSED all " + result.total + " public samples -- the solution looks correct.] ";
-  }
-  const input = pythonRepr(result.fail?.input ?? "");
-  const expected = pythonRepr(result.fail?.expected ?? "");
-  const got = pythonRepr(result.fail?.got ?? "");
-  return "[SAMPLE TESTS: FAILED -- passed " + result.passed + "/" + result.total +
-    ". The current solution is WRONG. First failing case: input=" + input +
-    " expected=" + expected + " got=" + got + ". Fix the bug or, if this approach keeps " +
-    "failing, switch to a DIFFERENT approach.] ";
+  const total = String(result.total);
+  if (result.passed === result.total) return fill(protocol.feedback.passed, { total });
+  return fill(protocol.feedback.failed, {
+    passed: String(result.passed),
+    total,
+    input: pythonRepr(result.fail?.input ?? ""),
+    expected: pythonRepr(result.fail?.expected ?? ""),
+    got: pythonRepr(result.fail?.got ?? ""),
+  });
 }

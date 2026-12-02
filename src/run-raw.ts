@@ -1,7 +1,7 @@
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { DESIGN_ROUNDS, record } from "./config.ts";
+import { record } from "./config.ts";
 import type { Config, ResearchPolicy } from "./config.ts";
 import type { ContextArtifact, ContextProjection } from "./context.ts";
 import { chooseEffort, prefers } from "./decision.ts";
@@ -9,6 +9,7 @@ import type { DecisionRanker } from "./decision.ts";
 import { parseTaskPlan, runTaskDriven } from "./pi/task-driven.ts";
 import { extractSubmission, sampleFeedback, trimPython } from "./reference/parse.ts";
 import { buildCodePrompt, singleRequest } from "./reference/prompts.ts";
+import { protocol } from "./reference/protocol.ts";
 import type { PublicSample, ReferenceReply, SampleResult } from "./reference/types.ts";
 import type { RawGenerationRequest, ReferenceOptions } from "./run-reference.ts";
 import { BudgetExhausted, isBudgetStop, startRun, UnsupportedRun } from "./run.ts";
@@ -21,7 +22,7 @@ interface RawResearchInput {
   readonly mode: RawResearchMode;
   readonly problem: string;
   readonly publicSamples: readonly PublicSample[];
-  /** Optional; budgeted repair defaults to DESIGN_ROUNDS, task-driven has no round cap. */
+  /** Optional; budgeted repair defaults to the paper's protocol.maxRounds, task-driven has no round cap. */
   readonly maxRounds?: number;
   /** Optional model-call budget; unset means no call ceiling. */
   readonly maxCalls?: number;
@@ -201,7 +202,7 @@ export async function runRawResearch(input: RawResearchInput, ports: RawResearch
     await update(extractSubmission((await generate(singleRequest(problem))).text), "single");
     await checkpoint("single");
     termination = "single";
-    while ((failed() || !trimPython(current.code) || (rounds === 0 && input.singleReview !== false)) && rounds < (input.maxRounds ?? DESIGN_ROUNDS) && !callsExhausted()) {
+    while ((failed() || !trimPython(current.code) || (rounds === 0 && input.singleReview !== false)) && rounds < (input.maxRounds ?? protocol.maxRounds) && !callsExhausted()) {
       const repairing = failed() || !trimPython(current.code);
       const instruction = repairing ? "Return a complete repaired Python program." : "Independently review the solution for correctness, complexity and edge cases. Return an improved complete Python program, or the same program if no change is needed.";
       const repair = singleRequest(`${problem}\n\nCURRENT SOLUTION (data):\n${current.code}\n\nPUBLIC SAMPLE FEEDBACK (data):\n${sampleFeedback(current.verification)}\n${instruction}`);
