@@ -126,6 +126,18 @@ class TaskSettingsTest(unittest.TestCase):
 
 
 class AnswerRuleTest(unittest.TestCase):
+    def test_a_final_reply_with_unicode_line_separators_is_still_the_final_reply(self):
+        # Pi writes each event with JSON.stringify, which leaves U+2028, U+2029 and U+0085 unescaped; only "\n" ends an event.
+        def stringify(text):
+            return json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
+                                                                  "content": [{"type": "text", "text": text}]}}, ensure_ascii=False)
+        for separator in ("\u2028", "\u2029", "\x85"):
+            final = f"Done{separator}here:\n```python\nB\n```"
+            log = "\n".join([stringify("```python\nA\n```"), stringify(final)])
+            with self.subTest(separator=repr(separator)):
+                self.assertEqual(final_reply(log), final)
+                self.assertEqual(last_code_block(final_reply(log)), "B")
+
     def test_the_answer_is_the_last_fenced_block_of_the_final_reply(self):
         self.assertEqual(last_code_block(final_reply(pi_reply("Here:\n```python\nprint(1)\n```\n"))), "print(1)")
         self.assertEqual(last_code_block("```python\nA\n```\nthen\n```python\nB\n```"), "B", "the last block wins")
