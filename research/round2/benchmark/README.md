@@ -187,96 +187,107 @@ base commits. They consume no provider credentials or untrusted code.
 
 ## Full Harbor benchmark
 
-`harbor_benchmark.py` runs every reviewed task × every configuration from
-`benchmarkConditions` in `study.mjs` × attempts. The configurations are
-standalone Pi (Harbor's own Pi agent), each Chungus mode, and every context,
-scheduler and decision-model ablation. Decision configurations use TypeSafe
-`jev-latest` through Pi's native classifier; adaptive effort chooses among
-Luna's supported levels read from Pi's catalog. Each trial runs in the task's
-own container and is graded by its unchanged official verifier.
+`harbor_benchmark.py` runs every cohort task × every setup × attempts. Standalone
+Pi is Harbor's own Pi agent. Every Chungus setup runs the command a user runs,
+inside the task's own container and checkout:
+
+```sh
+node dist/src/cli.js run --provider P --model M --thinking T --mode MODE --task-file FILE --repo DIR [--config FILE] --output DIR
+```
+
+Chungus edits the checkout itself; the runner applies no patch. It copies the
+run's `events.jsonl`, `usage.json`, `status.json` and candidate patch into the
+trial's agent logs. Each trial is graded by the task's unchanged official
+verifier. Standalone Pi gets the same provider, model, thinking level and Pi
+version (the one in Chungus's `package.json`).
 
 ```sh
 bun run build
-python research/round2/benchmark/harbor_benchmark.py prepare --release /path/to/downloaded-release --output /path/to/run --version LABEL --attempts N --parallel N
-python research/round2/benchmark/harbor_benchmark.py controls --output /path/to/run --parallel N
-OPENAI_API_KEY=… TYPESAFE_API_KEY=… python research/round2/benchmark/harbor_benchmark.py live --output /path/to/run --parallel N --confirm-live
-python research/round2/benchmark/harbor_benchmark.py report --output /path/to/run
+B=research/round2/benchmark/harbor_benchmark.py
+python $B setups [--settings FILE]
+python $B prepare --output RUN [--settings FILE] --model PROVIDER/ID --thinking LEVEL \
+  --allow-host MODEL_HOST [--allow-host DECISION_HOST] --key-env NAME [--decision-key-env NAME] [--version LABEL]
+python $B controls --output RUN [--parallel N]
+NAME=… python $B live --output RUN --confirm-live [--parallel N]
+python $B resume --output RUN     # what live would still run; changes nothing
+python $B report --output RUN     # rewrite summary.json, trials.json and report.html
+python $B cleanup --output RUN    # remove this run's leftover Docker containers and networks
 ```
 
+Use the Python interpreter that has Harbor installed. `setups` prints what a
+settings file would run (setup IDs, modes, decision models, task and trial
+counts) without writing anything. `--allow-host` names every host the agents may
+reach: the model's and each decision model's. It replaces Harbor's own guess.
+`--key-env` and `--decision-key-env` name environment variables; their values
+are read in the live phase, passed only to the agent's run step and never
+written. For a provider Harbor knows, the key is passed under that provider's
+usual variable; for others, name the variable Pi reads.
+
+### Benchmark settings
+
+`harbor-benchmark.json` holds the defaults. A settings file passed with
+`--settings` overrides any top-level value; a relative path resolves against
+the file that names it. Unknown keys are refused.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `release` | `~/.cache/chungus/benchmarks/swe-rebench-07-2026` | Downloaded release folder |
+| `releaseInventory` | `swe-rebench-2026-07-r4-provenance.json` | The release's own inventory: dataset, revision, tree hash, Harbor version, languages, network-required tasks and each task's publication date |
+| `cohort` | `swe-rebench-control-cohort.json` | Tasks to run and each one's frozen statement, instruction and verifier hashes |
+| `tasks` | `null` (every cohort task) | A list of cohort task IDs to run |
+| `attempts` | `3` | Attempts per task and setup |
+| `parallel` | `12` | Trials at once; `--parallel` overrides it per phase |
+| `taskTimeLimits` | `false` | `true` applies each task's declared agent, verifier and build limits |
+| `setupHosts` | npm, Node, GitHub hosts | Hosts the container may reach while agents install |
+| `prices` | `{}` | USD per million tokens by `provider/id`: `{"input", "output", "cacheRead", "cacheWrite"}` |
+| `setups` | see below | What to run |
+
+The default `setups` are standalone Pi (`{"id": "pi", "agent": "pi"}`), the
+modes `pi-standard`, `pi-gvs5h`, `pi-task-driven` and `pi-single-budgeted` with no
+settings file, and `{"settingsFolder": "settings"}`: every settings file in
+`settings/`, run in each mode its top-level `"modes"` list names (setup ID
+`MODE_FILESTEM`). A file that names no modes is refused. A single setup can
+also be `{"id": "…", "mode": "…", "settings": "file.json"}`. A setup's settings
+file may not set `models`: every setup runs on the selected model. A settings
+file whose `research.decision` uses `native-classifier` or `chat-json` names the
+decision model; `setups` and the plan list it.
+
+### What a run records and reports
+
+`prepare` writes `plan.json`: the selection, every settings value and the hash
+of each file it came from (settings, defaults, inventory, cohort, each setup's
+settings file, frozen under `settings/`), the Pi, Bun and Harbor versions, and
+an implementation hash over the built package, its lockfile and the runner.
 Only tasks whose untouched base scores 0 and whose reference fix scores 1 get
-live trials. Trials interleave tasks and resume after an interruption: settled
-trials are kept, and an interrupted one is moved aside and run again from the
-start. No trial is re-run after it settles. Within a trial, a transient provider
-error (throttling, overload, 5xx, dropped connection, never a context overflow)
-gets standalone Pi's default recovery: up to three consecutive retries with 2 s
-exponential backoff, for Luna roles and Jev decisions alike, each a separate
-receipted request recorded as a `provider_retry` event. No trial or control has a deadline:
-the task spec's agent (3000 s), verifier (3000 s) and image build (1800 s) limits
-are all lifted, while its 1 CPU / 4 GiB environment is kept as published. A provider or infrastructure
-failure counts as an error, never as an unsolved task. Decision requests have
-no call cap. A decision larger than Jev's 64,000-token window is split across
-several requests, and it falls back to the heuristic only when a single
-candidate cannot fit, which is recorded as `context_window`.
+live trials. Trials interleave tasks and setups and resume after an
+interruption with the same implementation only: a settled trial is kept, and an
+interrupted one is moved aside and run again from the start. An errored trial
+counts as Harbor graded it and is never re-run.
 
-## First native Harbor comparison
-
-The reviewed Pyscn task is a single-task diagnostic: standalone Pi 1.7.0 and
-Chungus, GPT-6 Luna medium, no model-turn limit (unless `--calls` is given) and no agent
-deadline (both arms override the task's 3000 s limit). It is not a full
-SWE-rebench score. The Harbor-native workspace uses the task's Git object
-database instead of copying a source snapshot. It preserves existing symlinks and gitlinks as immutable entries
-without following them; this pilot does not edit submodule contents. Public
-repository checks are not wired into this diagnostic; only Harbor's original
-independent grader determines success.
-
-Build the package, then use the Python interpreter for Harbor 0.27.0:
-
-```sh
-bun run build
-python research/round2/benchmark/harbor_pair.py prepare --release /path/to/downloaded-release --output /path/to/version-run --version version-label
-python research/round2/benchmark/harbor_pair.py controls --output /path/to/version-run
-```
-
-Preparation freezes the task, verifier, model and implementation identity.
-The official untouched-base and reference-solution controls must produce 0
-and 1 respectively. The setup phase requires Harbor's supported phase-specific
-network policy; benchmark sources are not exposed to agent networking. The
-actual Docker image, dependency installation, configured provider credential,
-and official controls must work before live execution. Explicitly approve the
-provider spending limit before running the live phase:
-
-```sh
-python research/round2/benchmark/harbor_pair.py live --output /path/to/version-run --confirm-live
-```
-
-Neither arm has a turn, time or dollar ceiling unless `--calls` is given at
-prepare; compare their actual usage in the report. Harbor's completed turns and Chungus's dispatches are accounted for
-separately; estimated costs are labeled. A failed infrastructure trial is not
-a zero benchmark score. Each phase refreshes its local `report.html`. To plot
-matched versions together, pass their run directories in chronological order:
-
-```sh
-node research/round2/benchmark/harbor-report.mjs history.html /path/to/version-a /path/to/version-b
-```
-
-Reports compare official success, cache-inclusive input, output, cached tokens,
-inference cost, and agent execution time. Missing receipts stay unknown.
-Different task identities, models, reasoning levels or budgets cannot be
-combined into the same version history.
+Every report splits unsolved trials into model failures (Harbor graded the
+result 0 and recorded no error) and harness errors (Harbor recorded an error,
+or gave no grade). It shows each trial's agent time and how many exceeded the
+task's declared agent limit. Each model call's cost comes from the provider's
+bill, then a `prices` entry, then Pi's catalog; a call with none of these is
+unpriced, its tokens are still counted, and the trial's cost is marked
+incomplete. Decision-model calls are totalled separately. Each Chungus setup
+is compared with standalone Pi and, for a settings file, with its mode without
+settings, on the same task and attempt. Interrupted attempts' spend is
+reported apart from settled trials. `summary.json`, `trials.json` and
+`report.html` are rewritten after every settled trial.
 
 ### Multi-task benchmark history
 
 The [December 1 snapshot](snapshots/2026-12-01/README.md) includes the six-configuration comparison, a cost plot and a downloadable dashboard with the underlying measurements.
 
-Run `node research/round2/benchmark/benchmark-history.mjs` to rebuild
-`~/.cache/chungus/benchmarks/swe-rebench-july-2026/benchmarks/history.html`
-from saved receipts. Add `--watch` to refresh it when the runner publishes results.
-The optional positional arguments are the benchmark root and output HTML path.
-This offline report covers the six-arm comparison, earlier partial runs and new
-version folders. Its CSV export includes original, interrupted and retry records.
-The grade and mean execution metrics use the effective attempt. Recorded spend
-retains superseded costs. Missing receipt charges appear as partial totals.
-For historical comparisons, choose a configuration and metric, then optionally a
-task. By default, each version is compared with the selected version on their
-shared graded attempts. Choose “Same pairs across all versions” to use one
-common sample throughout the chart.
+Run `node research/round2/benchmark/benchmark-history.mjs RUNS_FOLDER [OUTPUT.html]`
+to build a history page (default `RUNS_FOLDER/history.html`) from every run
+`harbor_benchmark.py` prepared in that folder; add `--watch` to refresh it as
+trials settle. The page reads each run's own `plan.json`, `controls.json` and
+`trials.json` and adds no pricing of its own. Runs prepared by another runner
+are listed as not shown. For each setup it shows solved, model failures and
+harness errors, spend, decision-model spend and time over the declared limit;
+its CSV export includes interrupted attempts. For historical comparisons,
+choose a setup and metric, then optionally a task. By default, each version is
+compared with the selected version on their shared settled attempts. Choose
+“Same pairs across all versions” to use one common sample throughout the chart.
