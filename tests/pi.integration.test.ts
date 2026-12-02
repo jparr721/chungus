@@ -132,6 +132,31 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal((await exhausted.result).state, "provider_error", "a transient failure whose retries ran out is a provider failure");
   assert.equal(faux.state.callCount - callsBefore, 4, "one request and three retries, like standalone Pi");
 
+  // Retries that end on a non-retryable reply are not a provider failure: the last reply decides.
+  faux.setResponses([throttled(), throttled(), throttled(),
+    fauxAssistantMessage("", { stopReason: "error", errorMessage: "401 Unauthorized" }), fauxAssistantMessage("never reached")]);
+  const mixedBefore = faux.state.callCount;
+  const mixed = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
+    createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+      signal: context.signal }));
+  assert.equal((await mixed.result).state, "infra_error", "a non-retryable last reply after retries is not a provider failure");
+  assert.equal(faux.state.callCount - mixedBefore, 4);
+
+  // A cancel during the retry wait is a cancellation, not a provider failure.
+  const slow = { maxRetries: 3, baseDelayMs: 5_000, maxAgentDelayMs: 5_000 };
+  let cancelWaiting = () => {};
+  faux.setResponses([() => { setTimeout(() => cancelWaiting(), 200); return throttled(); }, fauxAssistantMessage("never reached")]);
+  const waitingBefore = faux.state.callCount;
+  const waiting = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
+    createPiRoleRunner(host, context, undefined, true, slow)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+      signal: context.signal }));
+  cancelWaiting = () => waiting.cancel();
+  assert.equal((await waiting.result).state, "cancelled");
+  assert.equal(faux.state.callCount - waitingBefore, 1, "cancelled before the retry was sent");
+  const waitingEvents = (await readFile(join(waiting.directory, "events.jsonl"), "utf8")).trim().split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.deepEqual(waitingEvents.filter(({ type }) => type === "provider_retry").map(({ attempt }) => attempt), [1], "cancelled in the retry wait");
+
   // Real native classifier registry path using a locally scripted provider, not the chat faux transport.
   const classifierProvider = "chungus-fixture-classifier";
   runtime.registerNativeProvider(createProvider({ id: classifierProvider, auth: { apiKey: { name: "Fixture", resolve: async () => ({ auth: {} }) } },

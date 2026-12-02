@@ -121,7 +121,7 @@ test("a malformed receipt remains an ambiguous paid attempt rather than known ze
   assert.equal(events.filter(({ type }) => type === "inference_end").length, 1);
 });
 
-test("a provider failure whose retries ran out ends the run as provider_error, apart from harness errors", async (t) => {
+test("a thrown ProviderFailure ends the run as provider_error, in status.json too, with its message as the reason", async (t) => {
   const output = await mkdtemp(join(tmpdir(), "chungus-provider-failure-"));
   t.after(() => rm(output, { recursive: true, force: true }));
   const handle = await startRun("pi-standard", parseConfig({ output }), {}, async () => { throw new ProviderFailure("x"); });
