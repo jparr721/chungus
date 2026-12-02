@@ -1,71 +1,96 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { TestContext } from "node:test";
-import { openRepository, resolveRepository, WHOLE_REPOSITORY, accessPolicy } from "../src/pi/workspace.ts";
-import type { RepositoryArchive } from "../src/pi/workspace.ts";
+import { accessPolicy, openRepository, resolveRepository, WHOLE_REPOSITORY } from "../src/pi/workspace.ts";
 import { sha256, sha256File } from "../src/storage/runs.ts";
+import { archiveBytes, archiveListing, gitDirectory, gitIn, isolateHome, project } from "./workspace-fixture.ts";
+
+isolateHome();
 
 const binary = Buffer.from([0x00, 0xff, 0x01, 0x7f]);
+const files = {
+  ".gitignore": "*.log\n",
+  "src/value.txt": "original\n",
+  "src/deleted.txt": "delete me\n",
+  "src/switch.txt": "a file\n",
+  "src/tool.bin": { content: binary, mode: 0o755 },
+  "tests/fixture.txt": "expected\n",
+};
+const policy = { allowedPaths: ["src"], protectedPaths: ["tests"] };
+const visible = (paths: readonly string[]) => paths.filter(path => path !== ".git" && !path.startsWith(".git/"));
 
-async function archiveBytes(archive: RepositoryArchive): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of archive.chunks()) chunks.push(chunk);
-  const bytes = Buffer.concat(chunks);
-  assert.equal(bytes.length, archive.byteLength);
-  return bytes;
-}
-
-function gitIn(source: string) {
-  return (...args: string[]) => execFileSync("git", ["-C", source, "-c", "core.hooksPath=/dev/null",
-    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } }).trim();
-}
-
-async function fixture(t: TestContext) {
-  const root = await mkdtemp(join(tmpdir(), "chungus-workspace-test-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const source = join(root, "source");
-  await mkdir(join(source, "src"), { recursive: true });
-  await mkdir(join(source, "tests"));
-  await writeFile(join(source, "src", "value.txt"), "original\n");
-  await writeFile(join(source, "src", "deleted.txt"), "delete me\n");
-  await writeFile(join(source, "src", "switch.txt"), "a file\n");
-  await writeFile(join(source, "src", "tool.bin"), binary, { mode: 0o755 });
-  await writeFile(join(source, "tests", "fixture.txt"), "expected\n");
-  const git = (...args: string[]) => execFileSync("git", ["-C", source, "-c", "core.hooksPath=/dev/null",
-    "-c", "commit.gpgsign=false", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
-  git("init", "--template=");
-  git("add", "src", "tests");
-  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Fixture");
-  const workspace = await openRepository(await resolveRepository(source), join(root, "workspace"), {
-    allowedPaths: ["src"], protectedPaths: ["tests"],
-  });
-  return { source, workspace, git };
-}
-
-test("existing workspace freezes distinct revisions without modifying the source checkout", async (t) => {
-  const { source, workspace, git } = await fixture(t);
-  assert.deepEqual((await workspace.patch()).files, []);
-  await assert.rejects(workspace.write("tests/fixture.txt", "modified\n"));
+test("Chungus edits the project folder itself and records versions in a hidden Git directory in the run store", async t => {
+  const { root, source, store, git } = await project(t, files);
+  const before = await gitDirectory(source);
+  const workspace = await openRepository(await resolveRepository(source), store, policy);
+  assert.equal(workspace.directory, await realpath(source));
+  assert.equal(workspace.base, git("rev-parse", "HEAD").trim());
+  assert.deepEqual(await workspace.patch(), { text: "", digest: sha256(""), files: [] });
+  await assert.rejects(workspace.write("tests/fixture.txt", "modified\n"), /protected/);
+  await assert.rejects(workspace.write("other.txt", "outside the allowed paths\n"), /write policy/);
+  await assert.rejects(workspace.read("src/tool.bin"), /not UTF-8/);
   await workspace.write("src/value.txt", "first\n");
+  assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "first\n", "the edit lands in the folder");
   const first = await workspace.patch();
   await workspace.write("src/value.txt", "second\n");
   const second = await workspace.patch();
   assert.notEqual(first.digest, second.digest);
-  assert.match(first.text, /\+first/);
-  assert.match(second.text, /\+second/);
+  assert.match(first.text, /-original\n\+first\n/);
+  assert.match(second.text, /-original\n\+second\n/);
   assert.deepEqual(second.files, ["src/value.txt"]);
-  assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "original\n");
-  assert.equal(git("status", "--porcelain"), "");
+  assert.equal(second.digest, sha256(second.text));
+  assert.equal(execFileSync("git", ["--git-dir", store, "rev-parse", "--is-bare-repository"], { encoding: "utf8" }).trim(), "true",
+    "the version record is a Git directory in the run store");
+  assert.deepEqual(await gitDirectory(source), before, "the user's .git is untouched");
+  assert.equal(git("status", "--porcelain").trim(), "M src/value.txt");
+  const patchFile = join(root, "candidate.patch");
+  await writeFile(patchFile, second.text);
+  git("apply", "--reverse", "--check", "--", patchFile);
 });
 
-test("checkpoint restoration preserves exact patches, modes, directory changes, and the source checkout", async (t) => {
-  const { source, workspace, git } = await fixture(t);
+test("Chungus starts from the folder exactly as it is, whatever the user's index says", async t => {
+  const { root, source, store, git } = await project(t, { ...files, "src/hidden.txt": "committed\n", "src/assumed.txt": "committed\n" });
+  await writeFile(join(source, "src", "value.txt"), "staged\n");
+  git("add", "--", "src/value.txt");
+  await writeFile(join(source, "src", "switch.txt"), "unstaged\n");
+  await rm(join(source, "src", "deleted.txt"));
+  await writeFile(join(source, "src", "untracked.txt"), "untracked\n");
+  await writeFile(join(source, "debug.log"), "ignored\n");
+  git("update-index", "--skip-worktree", "--", "src/hidden.txt");
+  await writeFile(join(source, "src", "hidden.txt"), "hidden edit\n");
+  git("update-index", "--assume-unchanged", "--", "src/assumed.txt");
+  await writeFile(join(source, "src", "assumed.txt"), "assumed edit\n");
+  const before = await gitDirectory(source);
+
+  const workspace = await openRepository(await resolveRepository(source), store, policy);
+  assert.deepEqual((await workspace.patch()).files, [], "the starting version is the folder, not HEAD");
+  assert.equal(await workspace.read("src/value.txt"), "staged\n");
+  assert.equal(await workspace.read("src/switch.txt"), "unstaged\n");
+  assert.equal(await workspace.read("src/hidden.txt"), "hidden edit\n");
+  assert.equal(await workspace.read("src/assumed.txt"), "assumed edit\n");
+  assert.equal(await workspace.read("src/untracked.txt"), "untracked\n");
+  await assert.rejects(workspace.read("src/deleted.txt"), /does not exist/);
+  const expected = [".gitignore", "src/assumed.txt", "src/hidden.txt", "src/switch.txt", "src/tool.bin", "src/untracked.txt",
+    "src/value.txt"];
+  assert.deepEqual(visible(await workspace.list()), expected, "protected paths stay out of listings");
+  assert.equal(await archiveListing(await workspace.archive(), root), [...expected, "tests/fixture.txt"].join("\n"));
+
+  await workspace.write("src/hidden.txt", "chungus\n");
+  await workspace.write("src/untracked.txt", "edited\n");
+  const patch = await workspace.patch();
+  assert.deepEqual(patch.files, ["src/hidden.txt", "src/untracked.txt"]);
+  assert.match(patch.text, /-hidden edit\n\+chungus\n/);
+  assert.match(patch.text, /-untracked\n\+edited\n/);
+  assert.deepEqual(await gitDirectory(source), before, "index flags and the index itself are untouched");
+});
+
+test("rollback restores the folder's files to the recorded version, including deleted and added files", async t => {
+  const { source, store } = await project(t, files);
+  const before = await gitDirectory(source);
+  const workspace = await openRepository(await resolveRepository(source), store, policy);
   await assert.rejects(workspace.restoreCheckpoint(), /No repository checkpoint/);
   await workspace.write("src/value.txt", "valid\n");
   await workspace.remove("src/deleted.txt");
@@ -82,18 +107,22 @@ test("checkpoint restoration preserves exact patches, modes, directory changes, 
   await workspace.remove("src/switch.txt/nested");
   await workspace.write("src/switch.txt", "file again\n");
   await workspace.remove("src/tool.bin");
+  await workspace.write("src/later/added.txt", "added after the checkpoint\n");
+  await workspace.write("src/scratch.log", "ignored, so never part of a version\n");
   assert.notEqual((await workspace.patch()).digest, valid.digest);
 
   await workspace.restoreCheckpoint();
   assert.deepEqual(await workspace.patch(), valid);
   assert.deepEqual(await archiveBytes(await workspace.archive()), archive);
-  assert.equal(await readFile(join(workspace.directory, "src", "value.txt"), "utf8"), "valid\n");
-  assert.equal(await readFile(join(workspace.directory, "src", "added", "deep.txt"), "utf8"), "new\n");
-  assert.equal(await readFile(join(workspace.directory, "src", "switch.txt", "nested"), "utf8"), "directory\n");
-  assert.deepEqual(await readFile(join(workspace.directory, "src", "tool.bin")), binary);
-  assert.ok((await stat(join(workspace.directory, "src", "tool.bin"))).mode & 0o100);
-  await assert.rejects(readFile(join(workspace.directory, "src", "deleted.txt")), { code: "ENOENT" });
-  assert.equal(await readFile(join(workspace.directory, "tests", "fixture.txt"), "utf8"), "expected\n");
+  assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "valid\n");
+  assert.equal(await readFile(join(source, "src", "added", "deep.txt"), "utf8"), "new\n");
+  assert.equal(await readFile(join(source, "src", "switch.txt", "nested"), "utf8"), "directory\n");
+  assert.deepEqual(await readFile(join(source, "src", "tool.bin")), binary);
+  assert.ok((await stat(join(source, "src", "tool.bin"))).mode & 0o100);
+  await assert.rejects(readFile(join(source, "src", "deleted.txt")), { code: "ENOENT" });
+  await assert.rejects(lstat(join(source, "src", "later")), { code: "ENOENT" }, "a file added after the checkpoint goes, with its directory");
+  assert.equal(await readFile(join(source, "src", "scratch.log"), "utf8"), "ignored, so never part of a version\n");
+  assert.equal(await readFile(join(source, "tests", "fixture.txt"), "utf8"), "expected\n");
 
   await workspace.write("src/value.txt", "later checkpoint\n");
   const later = await workspace.patch();
@@ -101,43 +130,115 @@ test("checkpoint restoration preserves exact patches, modes, directory changes, 
   await workspace.write("src/value.txt", "another regression\n");
   await workspace.restoreCheckpoint();
   assert.deepEqual(await workspace.patch(), later);
+  assert.deepEqual(await gitDirectory(source), before, "the user's .git is untouched by rollback");
+});
+
+test("versions hold the folder's exact bytes, whatever the repository's attributes, filters or local config say", async t => {
+  const { source, store, git } = await project(t, { ".gitattributes": "* text=auto eol=crlf\n*.txt filter=shout ident\n" });
+  await writeFile(join(source, "crlf.txt"), "one\r\ntwo $Id$\r\n");
+  git("config", "filter.shout.clean", "tr a-z A-Z");
+  const before = await gitDirectory(source);
+  const workspace = await openRepository(await resolveRepository(source), store);
+  await workspace.checkpoint();
+  await workspace.write("crlf.txt", "one\r\nchanged\r\n");
+  const patch = await workspace.patch();
+  assert.match(patch.text, /-two \$Id\$\r\n\+changed\r\n/);
+  await workspace.restoreCheckpoint();
+  assert.equal(await readFile(join(source, "crlf.txt"), "utf8"), "one\r\ntwo $Id$\r\n");
+  assert.deepEqual(await gitDirectory(source), before);
+});
+
+test("paths that traverse, leave the folder through a symlink, or collide by case or Unicode are refused", async t => {
+  const { root, source, store } = await project(t, { "src/value.txt": "original\n" });
+  const outside = join(root, "outside");
+  await mkdir(outside);
+  await writeFile(join(outside, "secret.txt"), "secret\n");
+  await symlink(outside, join(source, "src", "escape"));
+  await symlink(join(outside, "secret.txt"), join(source, "src", "secret-link"));
+  const workspace = await openRepository(await resolveRepository(source), store, { allowedPaths: [WHOLE_REPOSITORY], protectedPaths: [] });
+  for (const path of ["../outside/secret.txt", "/etc/hosts", "src/../../outside/secret.txt", "src/./value.txt", "src//value.txt", "src\\value.txt"]) {
+    await assert.rejects(workspace.read(path), /traversal/, path);
+    await assert.rejects(workspace.write(path, "planted\n"), /traversal/, path);
+    await assert.rejects(workspace.list(path), /traversal/, path);
+  }
+  await assert.rejects(workspace.read("src/escape/secret.txt"), /does not exist/);
+  assert.equal(await workspace.readBlob("src/escape/secret.txt"), undefined);
+  await assert.rejects(workspace.write("src/escape/planted.txt", "planted\n"), /not a real directory/);
+  await assert.rejects(workspace.write("src/escape", "planted\n"), /immutable/);
+  await assert.rejects(workspace.write("src/secret-link", "planted\n"), /immutable/);
+  await assert.rejects(workspace.remove("src/secret-link"), /immutable/);
+  assert.equal(await workspace.read("src/secret-link"), join(outside, "secret.txt"), "a link reads as its target, never through it");
+  await assert.rejects(workspace.write("SRC/new.txt", "x\n"), /collide/);
+  await assert.rejects(workspace.write("src/VALUE.txt", "x\n"), /collide/);
+  await assert.rejects(workspace.write("src/ｖａｌｕｅ.txt", "x\n"), /collide/);
+  await assert.rejects(workspace.write(".git/config", "x\n"), /Git metadata/);
+  await assert.rejects(workspace.remove(".git/HEAD"), /Git metadata/);
+  await assert.rejects(workspace.write("src/sub/.GIT/hooks/post-checkout", "x\n"), /Git metadata/);
+  assert.deepEqual(await readdir(outside), ["secret.txt"]);
+  assert.equal(await readFile(join(outside, "secret.txt"), "utf8"), "secret\n");
   assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "original\n");
-  assert.equal(git("status", "--porcelain"), "");
 });
 
-test("clean source verification and patch freezing stream multiple large blobs", async t => {
-  const root = await mkdtemp(join(tmpdir(), "chungus-workspace-batches-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const source = join(root, "source");
-  await mkdir(source);
-  for (const name of ["a", "b", "c"]) await writeFile(join(source, name + ".bin"), Buffer.alloc(3 * 1024 * 1024, name.charCodeAt(0)));
-  await writeFile(join(source, "value.txt"), "original\n");
-  const git = (...args: string[]) => execFileSync("git", ["-C", source, "-c", "core.hooksPath=/dev/null",
-    "-c", "commit.gpgsign=false", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
-  git("init", "--template=");
-  git("add", ".");
-  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Multi-batch fixture");
-  const resolved = await resolveRepository(source);
-  const workspace = await openRepository(resolved, join(root, "workspace"), { allowedPaths: ["value.txt"], protectedPaths: [] });
-  await workspace.write("value.txt", "changed\n");
-  assert.deepEqual((await workspace.patch()).files, ["value.txt"]);
-  assert.equal(git("status", "--porcelain"), "");
+test("symlinks, submodules and nested repositories stay immutable entries in reads, patches and archives", async t => {
+  const { root, source, store, git } = await project(t, { "src/value.txt": "original\n" });
+  await symlink("value.txt", join(source, "src", "link"));
+  git("add", "--", "src/link");
+  git("commit", "--quiet", "-m", "link");
+  const pinned = git("rev-parse", "HEAD").trim();
+  // An uninitialized submodule, as left by a clone without --recurse-submodules.
+  await mkdir(join(source, "vendor", "module"), { recursive: true });
+  git("update-index", "--add", "--cacheinfo", `160000,${pinned},vendor/module`);
+  git("commit", "--quiet", "-m", "pinned submodule");
+  // A nested repository with its own commit, unknown to the user's repository.
+  const nested = join(source, "nested");
+  await mkdir(nested);
+  await writeFile(join(nested, "inner.txt"), "inner\n");
+  const nestedGit = gitIn(nested);
+  nestedGit("init", "--quiet");
+  nestedGit("add", "--all");
+  nestedGit("commit", "--quiet", "-m", "nested");
+  const nestedHead = nestedGit("rev-parse", "HEAD").trim();
+  const before = await gitDirectory(source);
+
+  const workspace = await openRepository(await resolveRepository(source), store,
+    { allowedPaths: ["src", "vendor", "nested"], protectedPaths: [] });
+  assert.deepEqual(visible(await workspace.list()), ["nested", "src/link", "src/value.txt", "vendor/module"]);
+  assert.equal(await workspace.read("src/link"), "value.txt");
+  assert.equal(await workspace.readBlob("src/link"), undefined);
+  assert.deepEqual(await workspace.readBlob("src/value.txt"), Buffer.from("original\n"));
+  assert.match(await workspace.read("vendor/module"), new RegExp(pinned));
+  assert.match(await workspace.read("nested"), new RegExp(nestedHead));
+  await assert.rejects(workspace.write("src/link", "changed"), /immutable/);
+  await assert.rejects(workspace.remove("vendor/module"), /immutable/);
+  await assert.rejects(workspace.write("vendor/module/child", "changed"), /immutable/);
+  await assert.rejects(workspace.write("nested/inner.txt", "changed"), /immutable/);
+  await assert.rejects(workspace.write("src/link/child", "changed"));
+  await workspace.write("src/value.txt", "edited\n");
+  const patch = await workspace.patch();
+  assert.deepEqual(patch.files, ["src/value.txt"]);
+  const patchFile = join(root, "candidate.patch");
+  await writeFile(patchFile, patch.text);
+  git("apply", "--reverse", "--check", "--", patchFile);
+  const listing = await archiveListing(await workspace.archive(), root, true);
+  assert.match(listing, /src\/link -> value\.txt/);
+  assert.match(listing, /src\/value\.txt/);
+  assert.match(listing, /vendor\/module/);
+  assert.doesNotMatch(listing, /inner\.txt/);
+  assert.deepEqual(await gitDirectory(source), before);
+});
+
+test("a dirty folder is never refused, and large blobs stream through versions and patches", async t => {
+  const blobs = Object.fromEntries(["a", "b", "c"].map(name => [name + ".bin", Buffer.alloc(3 * 1024 * 1024, name.charCodeAt(0))]));
+  const { source, store, git } = await project(t, { ...blobs, "value.txt": "original\n" });
   await writeFile(join(source, "value.txt"), "dirty\n");
-  await assert.rejects(resolveRepository(source), /clean tracked files/);
-});
-
-test("immutable disk backing remains private and preserves original checkout bytes", async t => {
-  const { source, workspace } = await fixture(t);
-  assert.ok(!(await workspace.list()).some(path => path.startsWith(".git")));
-  await assert.rejects(workspace.read(".git/chungus-objects/secret"), /without traversal or Git metadata/);
-  const before = await archiveBytes(await workspace.archive());
-  await writeFile(join(source, "src", "value.txt"), "outside changes\n");
-  assert.equal(await workspace.read("src/value.txt"), "original\n");
-  assert.deepEqual(await archiveBytes(await workspace.archive()), before);
-  await workspace.write("src/value.txt", "candidate\n");
-  assert.match((await workspace.patch()).text, /\+candidate/);
-  assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "outside changes\n");
+  await writeFile(join(source, "d.bin"), Buffer.alloc(3 * 1024 * 1024, "d".charCodeAt(0)));
+  const resolved = await resolveRepository(source);
+  assert.deepEqual(resolved, { root: await realpath(source), base: git("rev-parse", "HEAD").trim() });
+  const workspace = await openRepository(resolved, store, { allowedPaths: ["value.txt"], protectedPaths: [] });
+  await workspace.write("value.txt", "changed\n");
+  const patch = await workspace.patch();
+  assert.deepEqual(patch.files, ["value.txt"]);
+  assert.match(patch.text, /-dirty\n\+changed\n/);
 });
 
 test("workspace opens repositories beyond the former file-count, file-size and tree-size caps", async t => {
@@ -151,7 +252,7 @@ test("workspace opens repositories beyond the former file-count, file-size and t
       writeFile(join(many, `${start + i}.txt`), "fixture\n")));
   await writeFile(join(source, "src", "large.txt"), Buffer.alloc(17 * 1024 * 1024, "a"));
   const git = gitIn(source);
-  git("init", "--quiet", "--template=");
+  git("init", "--quiet");
   git("add", "--", "src");
   git("commit", "--quiet", "-m", "large");
   const workspace = await openRepository(await resolveRepository(source), join(root, "workspace"), { allowedPaths: ["src"], protectedPaths: [] });
@@ -160,45 +261,50 @@ test("workspace opens repositories beyond the former file-count, file-size and t
   await workspace.write("src/generated.txt", "b".repeat(5 * 1024 * 1024));
   assert.deepEqual((await workspace.patch()).files, ["src/generated.txt"]);
   assert.ok((await archiveBytes(await workspace.archive())).length > 22 * 1024 * 1024);
+  assert.equal(git("status", "--porcelain").trim(), "?? src/generated.txt");
+});
+
+test("without a settings policy Chungus may write anywhere in the repository except .git", async t => {
+  const { source, store } = await project(t, { "src/value.txt": "original\n" });
+  const workspace = await openRepository(await resolveRepository(source), store);
+  await workspace.write("NEW.md", "new\n");
+  await workspace.write("deep/er/file.txt", "deeper\n");
+  await workspace.write("src/value.txt", "edited\n");
+  assert.deepEqual((await workspace.patch()).files, ["NEW.md", "deep/er/file.txt", "src/value.txt"]);
+  await assert.rejects(workspace.write(".git/config", "x\n"), /Git metadata/);
+});
+
+test("a nested repository without a commit, or an unreadable file, does not stop Chungus", async t => {
+  const { source, store } = await project(t, { "src/value.txt": "original\n" });
+  const scratch = join(source, "scratch-repo");
+  await mkdir(scratch);
+  await writeFile(join(scratch, "draft.txt"), "draft\n");
+  gitIn(scratch)("init", "--quiet");
+  const locked = join(source, "src", "locked.txt");
+  await writeFile(locked, "locked\n");
+  await chmod(locked, 0);
+  const workspace = await openRepository(await resolveRepository(source), store);
+  const listed = visible(await workspace.list());
+  assert.ok(listed.includes("src/value.txt"));
+  assert.ok(!listed.some(path => path.startsWith("scratch-repo")));
+  if (process.getuid?.() !== 0) assert.ok(!listed.includes("src/locked.txt"));
+  await assert.rejects(workspace.write("scratch-repo/draft.txt", "x\n"), /immutable/);
+  await workspace.write("src/value.txt", "edited\n");
+  assert.deepEqual((await workspace.patch()).files, ["src/value.txt"]);
+});
+
+test("the run store must be outside the project folder", async t => {
+  const { source, git } = await project(t, { "value.txt": "original\n" });
+  await assert.rejects(openRepository(await resolveRepository(source), join(source, "run", "workspace")), /outside the source checkout/);
   assert.equal(git("status", "--porcelain"), "");
 });
 
-test("symlinks and submodules are preserved as immutable entries in reads, patches and archives", async t => {
-  const root = await mkdtemp(join(tmpdir(), "chungus-workspace-links-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const source = join(root, "source");
-  await mkdir(join(source, "src"), { recursive: true });
-  await writeFile(join(source, "src", "value.txt"), "original\n");
-  await symlink("value.txt", join(source, "src", "link"));
-  const git = gitIn(source);
-  git("init", "--quiet", "--template=");
-  git("add", "--", "src");
-  git("commit", "--quiet", "-m", "base");
-  const pinned = git("rev-parse", "HEAD");
-  // An uninitialized submodule, as left by a clone without --recurse-submodules.
-  await mkdir(join(source, "vendor", "module"), { recursive: true });
-  git("update-index", "--add", "--cacheinfo", `160000,${pinned},vendor/module`);
-  git("commit", "--quiet", "-m", "pinned submodule");
-  const workspace = await openRepository(await resolveRepository(source), join(root, "workspace"),
-    { allowedPaths: ["src", "vendor"], protectedPaths: [] });
-  assert.deepEqual(await workspace.list(), ["src/link", "src/value.txt", "vendor/module"]);
-  assert.equal(await workspace.read("src/link"), "value.txt");
-  assert.match(await workspace.read("vendor/module"), new RegExp(pinned));
-  await assert.rejects(workspace.write("src/link", "changed"), /immutable/);
-  await assert.rejects(workspace.remove("vendor/module"), /immutable/);
-  await assert.rejects(workspace.write("src/link/child", "changed"));
-  await workspace.write("src/value.txt", "edited\n");
-  const patch = await workspace.patch();
-  assert.deepEqual(patch.files, ["src/value.txt"]);
-  const patchFile = join(root, "candidate.patch");
-  await writeFile(patchFile, patch.text);
-  git("apply", "--check", "--", patchFile);
-  const tarFile = join(root, "workspace.tar");
-  await writeFile(tarFile, await archiveBytes(await workspace.archive()));
-  const listing = execFileSync("tar", ["-tvf", tarFile], { encoding: "utf8" });
-  assert.match(listing, /src\/link -> value\.txt/);
-  assert.match(listing, /src\/value\.txt/);
-  assert.equal(git("status", "--porcelain"), "");
+test("edits made to the folder outside Chungus are part of the next recorded version", async t => {
+  const { source, store } = await project(t, { "src/value.txt": "original\n" });
+  const workspace = await openRepository(await resolveRepository(source), store);
+  await writeFile(join(source, "src", "value.txt"), "edited by the user\n");
+  assert.equal(await workspace.read("src/value.txt"), "edited by the user\n");
+  assert.match((await workspace.patch()).text, /-original\n\+edited by the user\n/);
 });
 
 test("large frozen artifacts use streaming hashes with no default size ceiling", async t => {
@@ -212,21 +318,21 @@ test("large frozen artifacts use streaming hashes with no default size ceiling",
   await assert.rejects(sha256File(path, 4 * 1024 * 1024), /storage budget/);
 });
 
-test("one access policy for both workspaces: allowed containment, protected reads, protected writes in both directions, case-folded", () => {
-  const policy = accessPolicy({ allowedPaths: ["src", "docs/guide.md"], protectedPaths: ["src/Secrets", "tests"] });
-  assert.equal(policy.isAllowed("src/a.ts"), true);
-  assert.equal(policy.isAllowed("src"), true);
-  assert.equal(policy.isAllowed("srcx/a.ts"), false, "a sibling with a common prefix is not inside");
-  assert.equal(policy.isAllowed("docs/guide.md"), true);
-  assert.equal(policy.isAllowed("docs/other.md"), false);
-  assert.equal(policy.isProtected("src/secrets/key.txt"), true, "inside a protected path, compared case-insensitively");
-  assert.equal(policy.isProtected("SRC/ＳＥＣＲＥＴＳ/key.txt"), true, "compatibility forms fold too");
-  assert.equal(policy.isProtected("src"), false, "reads and listings of a parent stay possible");
-  assert.equal(policy.touchesProtected("src"), true, "but a write to a path containing a protected path is refused");
-  assert.equal(policy.touchesProtected("src/secrets/key.txt"), true);
-  assert.equal(policy.touchesProtected("src/other.ts"), false);
-  assert.equal(policy.isProtected("src/other.ts"), false);
-  assert.equal(policy.isProtected("Tests"), true);
+test("one access policy: allowed containment, protected reads, protected writes in both directions, case-folded", () => {
+  const access = accessPolicy({ allowedPaths: ["src", "docs/guide.md"], protectedPaths: ["src/Secrets", "tests"] });
+  assert.equal(access.isAllowed("src/a.ts"), true);
+  assert.equal(access.isAllowed("src"), true);
+  assert.equal(access.isAllowed("srcx/a.ts"), false, "a sibling with a common prefix is not inside");
+  assert.equal(access.isAllowed("docs/guide.md"), true);
+  assert.equal(access.isAllowed("docs/other.md"), false);
+  assert.equal(access.isProtected("src/secrets/key.txt"), true, "inside a protected path, compared case-insensitively");
+  assert.equal(access.isProtected("SRC/ＳＥＣＲＥＴＳ/key.txt"), true, "compatibility forms fold too");
+  assert.equal(access.isProtected("src"), false, "reads and listings of a parent stay possible");
+  assert.equal(access.touchesProtected("src"), true, "but a write to a path containing a protected path is refused");
+  assert.equal(access.touchesProtected("src/secrets/key.txt"), true);
+  assert.equal(access.touchesProtected("src/other.ts"), false);
+  assert.equal(access.isProtected("src/other.ts"), false);
+  assert.equal(access.isProtected("Tests"), true);
   const whole = accessPolicy({ allowedPaths: [WHOLE_REPOSITORY], protectedPaths: [] });
   assert.equal(whole.isAllowed("any/path/at/all.txt"), true);
   assert.equal(whole.isProtected("any/path/at/all.txt"), false);
