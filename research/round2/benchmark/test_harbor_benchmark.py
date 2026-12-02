@@ -813,9 +813,15 @@ class ReviewTest(unittest.TestCase):
                 self.assertEqual(json.loads(out.getvalue())["benchmark"], "fixture")
                 self.assertRegex(err.getvalue(), "Using validated pinned dataset cache|Reading the cohort")
 
-    def prepared(self, root, model="acme/big", identity="frozen", kind="fixture", cohort="cohort.json", **source):
+    def prepared(self, root, model="acme/big", identity="frozen", built=True, kind="fixture", cohort="cohort.json", **source):
         """Review a fixture run (three tasks, one passing its controls) that was prepared from /elsewhere/bench.json for the
-        fixture kind's release d r and cohort.json; `kind`, `cohort` and `source` change what the review or the plan says."""
+        fixture kind's release d r and cohort.json; `kind`, `cohort` and `source` change what the review or the plan says.
+        Chungus here is a fixture package, built unless `built` is false, whose fingerprint is `identity`."""
+        package = root / "chungus"
+        shutil.rmtree(package, ignore_errors=True)
+        if built:
+            (package / harbor_benchmark.BUILT_CLI).parent.mkdir(parents=True)
+            (package / harbor_benchmark.BUILT_CLI).write_text("cli")
         (root / "cohort.json").write_text('{"tasks": []}')
         write_plan(root, plan_fixture(root, benchmark="fixture", settings={"file": "/elsewhere/bench.json"},
                                       source={"dataset": "d", "revision": "r", **source,
@@ -825,7 +831,7 @@ class ReviewTest(unittest.TestCase):
         with mock.patch.dict(harbor_benchmark.SOURCES, {kind: chatty_source([f"task-{i}" for i in range(3)])}), \
              mock.patch("harbor_benchmark.load_settings", return_value=settings), \
              mock.patch("harbor_benchmark.implementation_identity", return_value=identity), \
-             mock.patch("sys.stdout", new_callable=io.StringIO):
+             mock.patch("harbor_benchmark.ROOT", package), mock.patch("sys.stdout", new_callable=io.StringIO):
             return harbor_benchmark.review(None, model, root)
 
     def test_review_of_a_prepared_run_reports_how_its_controls_graded(self):
@@ -841,6 +847,9 @@ class ReviewTest(unittest.TestCase):
             changed = self.prepared(root, identity="other")
             self.assertEqual((changed["controls"], changed["notes"]), ({"tasks": 3, "eligible": 1},
                              ["Chungus changed since this run was prepared; live and resume will refuse it."]))
+            unbuilt = self.prepared(root, built=False)
+            self.assertEqual((unbuilt["controls"], unbuilt["notes"]), ({"tasks": 3, "eligible": 1},
+                             ["Chungus is not built here, so whether it changed since this run was prepared is unknown."]))
             (root / "controls.json").unlink()
             pending = self.prepared(root)
             self.assertNotIn("controls", pending)
@@ -902,6 +911,19 @@ class CommandLineTest(unittest.TestCase):
         self.assertEqual((described["settings"], described["release"], described["runs"]),
                          (str(settings), str(root / "release"), str(root / "runs")))
         self.assertEqual({"review", "cutoffs"} & described.keys(), set())
+
+    def test_a_folder_that_is_not_a_prepared_run_is_refused_in_one_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory).resolve()
+            (folder / "file").write_text("not a folder")
+            for phase in ("resume", "report", "cleanup"):
+                for output in (folder, folder / "file"):
+                    with self.subTest(phase=phase, output=output.name), \
+                         mock.patch("sys.argv", ["harbor_benchmark.py", phase, "--output", str(output)]), \
+                         mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                        with self.assertRaises(SystemExit) as stop:
+                            harbor_benchmark.main()
+                        self.assertEqual((stop.exception.code, err.getvalue()), (1, f"{output} is not a prepared benchmark run\n"))
 
     def test_a_refused_choice_is_one_line_on_stderr_with_exit_status_1(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -56,6 +56,8 @@ import swe_rebench
 
 ROOT = Path(__file__).resolve().parents[3]
 BENCHMARK = ROOT / "research/round2/benchmark"
+# The built Chungus command, relative to the package root: every Chungus trial runs it.
+BUILT_CLI = "dist/src/cli.js"
 PHASES = ("setups", "prepare", "controls", "live", "resume", "report", "cleanup", "review")
 # Each benchmark kind's module. The runner reads a kind only through these four functions:
 #   cohort_ids(settings) -> the cohort's task IDs in order, after the settings' `tasks` filter (unknown IDs refused);
@@ -100,7 +102,7 @@ def runner_sources():
 
 def implementation_identity(root):
     """Every built Chungus file, its lockfile, the runner's sources and the installed Harbor. Resume needs the same."""
-    if not (root / "dist/src/cli.js").is_file():
+    if not (root / BUILT_CLI).is_file():
         raise ValueError("Build Chungus first (npm run build)")
     files = sorted(path for path in (root / "dist/src").rglob("*") if path.is_file() and not hidden(path, root / "dist/src"))
     entries = [[p.relative_to(root).as_posix(), file_sha256(p)] for p in files]
@@ -186,7 +188,7 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
                 raise ValueError(f"Settings file changed while preparing: {setup['settings']}")
             entry["settingsFile"] = copy.relative_to(output).as_posix()
         if setup["agent"] == "chungus":
-            entry["command"] = chungus_argv(model, thinking, setup["mode"], cli="dist/src/cli.js", task_file="TASK_FILE",
+            entry["command"] = chungus_argv(model, thinking, setup["mode"], cli=BUILT_CLI, task_file="TASK_FILE",
                                             repo="REPOSITORY", settings=None if setup["settings"] is None else "SETTINGS_FILE",
                                             output="OUTPUT")
         frozen.append(entry)
@@ -208,12 +210,18 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
     return plan
 
 
-def read_plan(output):
-    """A prepared run's plan, in this runner's format; the run may have been prepared by other code."""
+def open_plan(output):
+    """A prepared run's plan file, opened for reading."""
     try:
-        plan = json.loads((output / "plan.json").read_text())
+        return (output / "plan.json").open("rb")
     except (FileNotFoundError, NotADirectoryError):
         raise ValueError(f"{output} is not a prepared benchmark run") from None
+
+
+def read_plan(output):
+    """A prepared run's plan, in this runner's format; the run may have been prepared by other code."""
+    with open_plan(output) as handle:
+        plan = json.loads(handle.read())
     if not isinstance(plan, dict) or plan.get("schemaVersion") != 3:
         raise ValueError("This run was prepared by a different runner; prepare a new run")
     return plan
@@ -767,7 +775,9 @@ def review(settings_path, model, output=None):
                              f"{plan['source']['revision']}); review it with --settings that file")
         if plan["model"] != model:
             result["notes"].append(f"{output} was prepared with {plan['model']}, not {model}.")
-        if not same_implementation(plan):
+        if not (ROOT / BUILT_CLI).is_file():
+            result["notes"].append("Chungus is not built here, so whether it changed since this run was prepared is unknown.")
+        elif not same_implementation(plan):
             result["notes"].append("Chungus changed since this run was prepared; live and resume will refuse it.")
         if (output / "controls.json").is_file():
             controls = read_controls(output, plan)
@@ -840,7 +850,7 @@ async def run_live(output, parallel):
 @contextmanager
 def inactive_run(output):
     # The frozen plan also serves as an advisory lock, released on process exit.
-    with (output / "plan.json").open("rb") as plan:
+    with open_plan(output) as plan:
         try:
             fcntl.flock(plan, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
