@@ -117,12 +117,12 @@ Runs are written to `~/.cache/chungus/runs/RUN_ID/` (or under `output` or `--out
 
 - Chungus works directly in the repository's folder (the top of the Git worktree Pi's folder is in), starting from it as it is: uncommitted, staged and untracked changes included. It records its versions in the run folder, never in your index or `.git`.
 - Roles change files only through Chungus's file tools or, without tools, through `replyFile`. Their edits stay in the folder when the run ends. Symbolic links and submodules can be read but not changed.
-- Checks run in the folder the way Pi's shell runs a command: with your environment, no sandbox, and no memory or CPU limit, and no time limit unless the check sets `timeoutMs`. Files a check writes stay in the folder.
+- Checks run in the folder the way Pi's shell runs a command: with your environment, no sandbox, and no memory or CPU limit. A check stops at its own `timeoutMs`, at the run's `timeoutMs`, and, when a role runs it with `repo_check`, at `repo.roleTimeoutMs`; with none of these set it runs until it finishes. Files a check writes stay in the folder.
 - Versions, rollback and `change.patch` cover only the files roles wrote or removed, ignored files included. A check's reports and caches are never in them. A check that rewrites a file a role edited (a formatter, say) does change that file's next version.
 - Rollback (pi-single-budgeted and pi-task-driven, `research.rollback`) puts back only files roles edited: each as it was in the version rolled back to, or, if a role first edited it later, as it was just before that first edit. So it never deletes a file you had, and it keeps what a check wrote before a role first edited that file.
-- `change.patch` is measured from the folder as Chungus found it, so it applies to the folder you started from. If a check changed a file before a role edited it, that change is in the file's patch too.
-- `change.patch` can be an earlier candidate than the folder holds: after a limit stops a run with rollback on, or after a reply that breaks its role's reply format.
-- Each role's reply that has text is saved verbatim, settled or not, as `replies/<sequence>-<role>.txt` in the run folder.
+- `change.patch` is measured from the folder as Chungus found it, so it applies to the folder you started from. If a check changed a file before a role edited it, that change is in the file's patch too. A file your ignore rules covered when Chungus started is the exception: its patch starts from the file as it was just before a role first edited it.
+- `change.patch` can differ from what the folder holds: it is an earlier candidate after a limit stops a run with rollback on, or after a reply that breaks its role's reply format; and it is the last candidate as the roles left it, before its checks ran, so a check that rewrites a file on that candidate leaves the folder ahead of the patch.
+- Each model response that has text is saved verbatim, settled or not, as `replies/<sequence>-<role>.txt` in the run folder, so a role session that uses tools saves several. The role name is made file-safe (`worker:1` becomes `worker%3A1`).
 
 ## Configure an experiment
 
@@ -141,7 +141,7 @@ Chungus refuses an unknown setting or a bad value. Before any model call, it als
 | `repo.checks[]` | all | `{ "id", "argv", "timeoutMs" }`: a command run in the folder, without a shell, that passes on exit 0. With `stdout` it is an output check: `stdin` (default empty) is its input, and it passes when its trimmed stdout equals `stdout`, trimmed, and it exits 0, or whatever its exit code with `ignoreExitCode: true` (the paper's sample rule) |
 | `models.default`, `models.roles.<role>` | all | `{ "provider", "id", "thinkingLevel" }` from Pi's catalog. A role instance (`worker:2`) uses its own entry, then its role's, then `models.default`, then Pi's selection |
 | `roles.<role>` | all | `tools: false` runs the role without file tools; `temperature` is 0 to 2, or `null` for none; `systemPrompt` replaces the mode's. `tools` is set per role; an instance (`worker:2`) may set the other two, on top of its role's |
-| `replyFile` | all | The checkout-relative file a writing role without tools writes the code from its reply to. pi-gvs5h also shows it to its roles as the current solution |
+| `replyFile` | all | The checkout-relative file a writing role without tools writes the code from its reply to. pi-gvs5h and pi-task-driven also show it to their roles as the current solution |
 | `maxRounds` | pi-single-budgeted, pi-gvs5h, pi-task-driven | pi-single-budgeted: sessions in all, the first included (default 10). pi-gvs5h: worker rounds (default 10, the paper's). pi-task-driven: worker and finalizer sessions (default: no cap) |
 | `singleReview` | pi-single-budgeted | Default `true`: one review session when the first needed no repair; `false` for repair only |
 | `research.rollback` | pi-single-budgeted, pi-task-driven | Default `true`: when the checks fail at the end, or a limit stops the run, submit the last candidate that passed every check |
@@ -156,7 +156,7 @@ Chungus refuses an unknown setting or a bad value. Before any model call, it als
 | `maxCalls`, `maxTokens`, `maxCostUsd` | all | Optional limits; unset means none |
 | `timeoutMs`, `repo.roleTimeoutMs`, `repo.checks[].timeoutMs` | all | Optional deadlines for a run, a role session and a check. Unset means none |
 | `repo.maxToolCallsPerRole`, `repo.maxToolCallsPerSlot` | all | Optional tool-call budgets for one role session and for all of a run's roles together. Unset means none |
-| `output` | all | Where runs are written (default `~/.cache/chungus/runs`) |
+| `output` | all | Where runs are written. The default, `"runs"`, means `~/.cache/chungus/runs` |
 
 The roles each mode reads, for `models.roles` and `roles`:
 - `pi-standard`: `standard`.
@@ -191,7 +191,7 @@ The decision service scores supplied eligible IDs; deterministic code retains au
 
 It has no mode of its own. The GVS5H paper's LiveCodeBench setup is `pi-gvs5h` with [configs/paper-lcb-gvs5h.json](../configs/paper-lcb-gvs5h.json), and its one-call baseline is `pi-standard` with [configs/paper-lcb-single.json](../configs/paper-lcb-single.json). Both write the program to `solution.py`. The paper's prompts, temperatures and limits are in `src/gvs5h/protocol.json`.
 
-1. Make a Git repository for the problem, with at least one commit. Put the problem text in a file there, worded as the paper words it: `user.codeQuestion`, then `user.codeStdin` or `user.codeStarter`, from `protocol.json`.
+1. Make a Git repository for the problem, with at least one commit. Put the problem text in a file there, worded as the paper words it: `user.codeQuestion`, then `user.codeStdin` or `user.codeStarter` with its `{format}` filled from `prompts.formatStdin` or `prompts.formatStarter`, all from `protocol.json`.
 2. Write the folder's `.chungus.json`: the settings file's contents, plus one output check per public stdin sample. `"timeoutMs": 10000` and `"ignoreExitCode": true` are the paper's sample rule.
 
    ```json
