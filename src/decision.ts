@@ -17,7 +17,7 @@ interface DecisionObserver { onRequest(): void }
 export type DecisionRanker = (purpose: DecisionPurpose, query: string, candidates: readonly DecisionCandidate[],
   signal: AbortSignal, scope?: string, observer?: DecisionObserver) => Promise<DecisionScores>;
 
-// Packing estimate only. Jev also checks state plus each question with its own tokenizer.
+// Packing estimate only. A native classifier also checks state plus each question with its own tokenizer.
 export const CHARS_PER_TOKEN = 3;
 
 function isClassifierOverflow(message?: string): boolean {
@@ -293,7 +293,7 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
       if (reply.stopReason === "aborted") throw new DOMException("Decision provider aborted", "AbortError");
       // Pi returns provider failures (authentication, exhausted credit, rate limits, network) as an error reply
       // rather than throwing. Without a usage receipt the provider never answered: that is infrastructure,
-      // exactly like a failed Luna request, and must not quietly become the heuristic.
+      // exactly like a failed role request, and must not quietly become the heuristic.
       if (reply.stopReason === "error" && (!reply.usage || isClassifierOverflow(reply.errorMessage)))
         return { kind: "failed", stopReason: "error", errorMessage: reply.errorMessage };
       return { kind: "success", value: classifierScores(reply, group) };
