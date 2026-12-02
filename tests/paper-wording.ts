@@ -32,7 +32,23 @@ export function chungusWording(text: string): string {
   }, text);
 }
 
-/** The swaps no replayed request has needed so far: after every parity case, none may be left. */
+// The one parsing difference. Upstream's prompt asks for a ```python block and its parser takes only that or a bare fence;
+// Chungus asks for a block in the solution file's language, so its parser takes any info string (src/gorilla/parse.ts).
+// A replayed reply whose code upstream ignored for its fence keeps upstream's reading: the replay drops that fence.
+const FENCES: readonly (readonly [upstreamIgnores: string, replayed: string])[] = [["```Python\n", "Python\n"]];
+const usedFences = new Set<number>();
+
+/** An upstream reply as Chungus's parser must see it to read what upstream's read. */
+export function upstreamReading(text: string): string {
+  return FENCES.reduce((result, [ignored, replayed], index) => {
+    const next = result.replaceAll(ignored, replayed);
+    if (next !== result) usedFences.add(index);
+    return next;
+  }, text);
+}
+
+/** The swaps and fence readings no replayed case has needed so far: after every parity case, none may be left. */
 export function unusedSwaps(): string[] {
-  return SWAPS.flatMap(([paper], index) => used.has(index) ? [] : [String(paper)]);
+  return [...SWAPS.flatMap(([paper], index) => used.has(index) ? [] : [String(paper)]),
+    ...FENCES.flatMap(([ignored], index) => usedFences.has(index) ? [] : [ignored])];
 }

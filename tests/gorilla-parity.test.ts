@@ -8,7 +8,7 @@ import type { GorillaReason } from "../src/gorilla/loop.ts";
 import { crop, extractPython, extractSubmission, parseBullets, parseSections, sampleFeedback } from "../src/gorilla/parse.ts";
 import type { ReferenceCheckpoint } from "../src/gorilla/types.ts";
 import { buildCodePrompt, oracle } from "./lcb-folder.ts";
-import { chungusWording, unusedSwaps } from "./paper-wording.ts";
+import { chungusWording, unusedSwaps, upstreamReading } from "./paper-wording.ts";
 
 /** The paper's in-memory solution file: a reply's CODE replaces it, and the candidate changed when the code differs. */
 function memoryFile() {
@@ -102,7 +102,7 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "gvs5h-v2")) {
         made += 1;
         // Chungus ends the run on a provider failure (the call port throws); the paper continues with an empty reply.
         if (reply.infraExhausted) throw new Error("provider failed");
-        return { text: reply.text, finishReason: reply.finishReason ?? null };
+        return { text: upstreamReading(reply.text), finishReason: reply.finishReason ?? null };
       },
       settle: memory.settle,
       solution: memory.solution,
@@ -195,6 +195,13 @@ test("uses the upstream section, bullet, worker-code and grader extraction rules
   const response = "<think>```\nignored\n```</think>\n```python\nfirst\n```\n```Python\n last \n```";
   assert.equal(extractPython(response), "first");
   assert.equal(extractSubmission(response), " last ");
+});
+
+// Chungus's prompt asks for one fenced block in the solution file's language, so the block's info string may be any.
+test("a writer's code block may name any language, and a later block in the notes is never taken for it", () => {
+  assert.equal(extractPython("### CODE\n```py\nprint(1)\n```\n### NOTES\n- **Fix:** use\n```\nx = 1\n```"), "print(1)");
+  assert.equal(extractPython("```go\npackage main\n```"), "package main");
+  assert.equal(extractPython("```\nbare\n```"), "bare");
 });
 
 test("crop slices by code point like a Python slice, and a slice at either end of a large text never walks all of it", () => {

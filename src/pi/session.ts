@@ -3,7 +3,7 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentEvent, AgentInitialState, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { clampThinkingLevel, getSupportedThinkingLevels, retryDelayMs } from "@earendil-works/pi-ai";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Context, Model, StopReason } from "@earendil-works/pi-ai";
-import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import type { ModelRegistry, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { forRole } from "../config.ts";
 import type { ModelPolicy, ModelSpec } from "../config.ts";
 import { estimateRequestTokens, fitContextWindow } from "../context.ts";
@@ -18,17 +18,27 @@ export { describePiReply } from "../decision.ts";
 export type RoleTools = NonNullable<AgentInitialState["tools"]>;
 type Registry = Pick<ModelRegistry, "find" | "findOfType" | "classify" | "streamSimple">;
 
+/** Pi's own shell settings (shellCommandPrefix and shellPath), which its bash runs with. */
+export interface ShellSettings {
+  readonly commandPrefix?: string;
+  readonly shellPath?: string;
+}
+
 export interface PiSession {
   readonly model: Model<Api>;
   readonly thinkingLevel: ThinkingLevel;
   readonly stream: ModelRegistry["streamSimple"];
   readonly registry?: Registry;
   readonly supportedThinkingLevels?: (model: Model<Api>) => readonly ThinkingLevel[];
+  readonly shell?: ShellSettings;
 }
 
-export function createPiSession(registry: Registry, model: Model<Api>, thinkingLevel: ThinkingLevel): PiSession {
+export function createPiSession(registry: Registry, model: Model<Api>, thinkingLevel: ThinkingLevel,
+  settings?: Pick<SettingsManager, "getShellCommandPrefix" | "getShellPath">): PiSession {
+  const commandPrefix = settings?.getShellCommandPrefix(), shellPath = settings?.getShellPath();
   return { model, thinkingLevel, stream: registry.streamSimple.bind(registry), registry,
-    supportedThinkingLevels: getSupportedThinkingLevels };
+    supportedThinkingLevels: getSupportedThinkingLevels,
+    ...(commandPrefix || shellPath ? { shell: { ...(commandPrefix ? { commandPrefix } : {}), ...(shellPath ? { shellPath } : {}) } } : {}) };
 }
 
 /** Resolve only explicit overrides through Pi; never substitute an unavailable configured model. */

@@ -38,8 +38,8 @@ test("chungus-gorilla runs the paper's roles: advisors without tools at the pape
   // A worker with file tools makes its code changes with them and is asked for no CODE section; its notes go only in its
   // reply, as in the paper, never in a file in the repository.
   assert.ok(run.requests[3]!.tools.includes("repo_write"));
-  assert.ok(run.requests[3]!.tools.includes("bash"), "a worker can run the project's tests, as standalone Pi can");
-  assert.match(workerSystem, /Make ALL your code changes by editing files with your tools, not in your reply\. The notes are not a file in the repository: write them only in your reply's NOTES section\./);
+  assert.ok(!run.requests[3]!.tools.includes("bash"), "the fixture's settings allow only src, which no shell can be held to");
+  assert.match(workerSystem, /Make ALL your code changes with repo_edit, repo_write and repo_remove, not with bash and not in your reply\. The notes are not a file in the repository: write them only in your reply's NOTES section\./);
   assert.doesNotMatch(workerSystem, /### CODE/);
   assert.equal(run.requests[3]!.system, workerSystem);
   assert.equal(run.requests[4]!.system, workerSystem);
@@ -244,4 +244,26 @@ test("output checks show their sample in the check list pi-single-budgeted and p
   const driven = await fixture.run("pi-task-driven", { settings: outputCheck("1 2\n") },
     [tasks, write("value=BAD\n"), done("Changed"), write("value=GOOD\n"), done("Fixed")]);
   assert.ok(driven.prompt("worker:2")!.includes(sample), driven.prompt("worker:2"));
+});
+
+// A shell can change or read any file, so it is offered only when the settings restrict no path: with allowedPaths or
+// protectedPaths set, writers keep only the file tools, which enforce them.
+test("a writer gets standalone Pi's bash only when the settings restrict no path", async () => {
+  const steps = () => [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")];
+  const tools = async (repo: Record<string, unknown>) =>
+    (await fixture.run("chungus-gorilla", { reasoning: false, settings: { repo } }, steps())).requests.map(({ tools }) => tools.includes("bash"));
+  assert.deepEqual(await tools({ allowedPaths: ["*"] }), [false, false, false, true, true, false], "only the worker, never an advisor");
+  assert.deepEqual(await tools({ allowedPaths: ["src"] }), [false, false, false, false, false, false]);
+  assert.deepEqual(await tools({ allowedPaths: ["*"], protectedPaths: ["check.mjs"] }), [false, false, false, false, false, false]);
+});
+
+// A writer with tools makes its changes with them: a fenced snippet in its notes is not code it wrote, so it gets no
+// verdict for a candidate it did not change.
+test("a worker with tools that edits nothing gets no CHECKS verdict, whatever its reply quotes", async () => {
+  const quoting = say("### NOTES\n- **Idea:** set it like this\n```\nvalue=GOOD\n```\n### NEXT\nnone\n### STATUS\ncontinue");
+  const run = await fixture.run("chungus-gorilla", { reasoning: false, checks: true, maxRounds: 1 },
+    [plan, ideas, manage("continue"), quoting, manage("continue"), workerReply]);
+  const managers = run.requests.filter(({ role }) => role === "primary_manage");
+  assert.equal(managers.length, 2);
+  assert.doesNotMatch(managers[1]!.prompt, /\[CHECKS:/);
 });

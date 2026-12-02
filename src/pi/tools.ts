@@ -3,7 +3,7 @@ import { createBashTool } from "@earendil-works/pi-coding-agent";
 import { RE2JS } from "re2js";
 import { Type } from "typebox";
 import type { TSchema } from "typebox";
-import type { RoleTools } from "./session.ts";
+import type { RoleTools, ShellSettings } from "./session.ts";
 import type { RepositoryWorkspace } from "./workspace.ts";
 
 /** One tool result, matching native Pi's own 50 KB tool-output truncation. Longer content is paged. */
@@ -27,8 +27,9 @@ function nextOffset(end: number, total: number): number | "none" {
   return end < total ? end : "none";
 }
 
-/** A search pattern, compiled by RE2, the engine family ripgrep uses and so Pi's own grep: it runs in time linear in the
- * line, so no pattern can block the process the way a backtracking engine can. Its syntax is ripgrep's, which has no
+/** A search pattern, compiled by RE2, the engine family of ripgrep's default engine and so of Pi's own grep: it runs in
+ * time linear in the line, so no pattern can block the process the way a backtracking engine can. Its syntax is RE2's,
+ * close to ripgrep's (a Unicode escape is \x{e9}, not \u00e9), which has no
  * backreferences or lookaround. */
 function compileSearch(text: string) {
   try { return RE2JS.compile(text); } catch (error) {
@@ -40,23 +41,36 @@ function defineTool<T extends TSchema>(tool: AgentTool<T>): AgentTool<T> {
   return tool;
 }
 
-/** Codex CLI's default shell environment policy: a variable whose name contains KEY, SECRET or TOKEN (in any case) never
- * reaches the shell, so no command can print the model's API key. */
+/** Keys stay out of a role's shell, so a command cannot print one into a transcript: a variable whose name contains KEY,
+ * SECRET or TOKEN, in any case, is left out, as Codex CLI does with its opt-in secret-name exclusion
+ * (shell_environment_policy.ignore_default_excludes = false). The filter goes by name only: a command can still read a
+ * file that holds a key. */
 const SECRET_NAME = /KEY|SECRET|TOKEN/i;
 
-/** Standalone Pi's own bash, run in the project folder. Like Claude Code's checkpoints, a version and the patch hold only
- * the file tools' changes (see openRepository), so the tool sends file changes to them. */
-function shellTool(directory: string, admit: () => void): RoleTools[number] {
-  const bash = createBashTool(directory, { exposeSessionEnvironment: false,
+/** The shell a writing role gets: Pi's settings for it, and a call before each command, which can change the folder
+ * without changing the patch. */
+export interface RoleShell {
+  readonly settings?: ShellSettings;
+  ran(): void;
+}
+
+/** Standalone Pi's own bash with the user's Pi shell settings, run in the project folder. As with Claude Code's
+ * checkpoints, a file only a command changed is in no version or patch (see openRepository), so the tool sends file
+ * changes to the file tools. */
+function shellTool(directory: string, admit: () => void, shell: RoleShell): RoleTools[number] {
+  const { commandPrefix, shellPath } = shell.settings ?? {};
+  const bash = createBashTool(directory, { ...(commandPrefix ? { commandPrefix } : {}), ...(shellPath ? { shellPath } : {}),
+    exposeSessionEnvironment: false,
     spawnHook: (spawn) => ({ ...spawn, env: Object.fromEntries(Object.entries(spawn.env).filter(([name]) => !SECRET_NAME.test(name))) }) });
   return { ...bash, executionMode: "sequential",
-    description: `${bash.description} The working directory is the project folder. Use it to run commands such as the project's tests or build; change files with repo_write, repo_edit and repo_remove, whose changes alone make up the patch.`,
-    async execute(...args) { admit(); return bash.execute(...args); } };
+    description: `${bash.description} The working directory is the project folder. Use it to run commands such as the project's tests or build. Change files with repo_write, repo_edit and repo_remove: a file only a command changed is not part of the patch.`,
+    async execute(...args) { admit(); shell.ran(); return bash.execute(...args); } };
 }
 
 export function repositoryTools(workspace: RepositoryWorkspace, writable: boolean, admit: () => void,
   checkIds: readonly string[], check: (id: string, signal: AbortSignal | undefined) => Promise<unknown>,
-  recall?: { get(id: string): string | undefined; search(query: string): readonly { id: string; text: string }[] }): RoleTools {
+  recall?: { get(id: string): string | undefined; search(query: string): readonly { id: string; text: string }[] },
+  shell?: RoleShell): RoleTools {
   const definitions: RoleTools = [
     defineTool({ name: "repo_list", label: "List files", description: "List permitted checkout-relative files. Supply the next fileOffset to continue a paginated list.",
       parameters: Type.Object({ path: Type.Optional(Type.String()), fileOffset: fileOffsetParameter }),
@@ -96,10 +110,10 @@ export function repositoryTools(workspace: RepositoryWorkspace, writable: boolea
         return result(`${header}\n${characters.slice(start, end).join("")}`);
       } }),
     defineTool({ name: "repo_search", label: "Search files",
-      description: "Find every line matching literal text (or a regular expression in ripgrep's syntax when regex is true) in all permitted files. Results are path:line: text. Supply the next offset to continue a long result.",
+      description: "Find every line matching literal text (or a regular expression in RE2 syntax when regex is true) in all permitted files. Results are path:line: text. Supply the next offset to continue a long result.",
       parameters: Type.Object({
         text: Type.String({ minLength: 1 }), path: Type.Optional(Type.String()),
-        regex: Type.Optional(Type.Boolean({ description: "Treat text as a regular expression in ripgrep's syntax (RE2: no backreferences or lookaround)" })),
+        regex: Type.Optional(Type.Boolean({ description: "Treat text as a regular expression in RE2 syntax, close to ripgrep's: no backreferences or lookaround, and a Unicode escape is \\x{e9}" })),
         offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Zero-based index of the first match to return" })),
       }),
       executionMode: "sequential", async execute(_id, input) {
@@ -169,7 +183,7 @@ export function repositoryTools(workspace: RepositoryWorkspace, writable: boolea
       executionMode: "sequential", async execute(_id, { path }) {
         admit(); await workspace.remove(path); return result(`Removed ${path}`);
       } }),
-    shellTool(workspace.directory, admit),
+    ...(shell ? [shellTool(workspace.directory, admit, shell)] : []),
   );
   if (checkIds.length) definitions.push(defineTool({ name: "repo_check", label: "Run declared check",
     description: `Run a configured check in the project folder. IDs: ${checkIds.join(", ")}`,

@@ -203,3 +203,13 @@ test("a reply that cannot be saved fails the run with a plain message", async (t
   assert.equal(outcome.state, "infra_error", JSON.stringify(outcome.summary));
   assert.match(String((outcome.summary as { reason: string }).reason), /^Could not save the standard reply to replies\/000001-standard\.txt: /);
 });
+
+test("a Pi session carries Pi's shell settings, for the roles' bash, and only those that are set", () => {
+  const registry = { streamSimple: () => undefined } as unknown as Parameters<typeof createPiSession>[0];
+  const model = { provider: "fixture", id: "model" } as Parameters<typeof createPiSession>[1];
+  const settings = (commandPrefix?: string, shellPath?: string) => ({ getShellCommandPrefix: () => commandPrefix, getShellPath: () => shellPath });
+  assert.deepEqual(createPiSession(registry, model, "off", settings("source .venv/bin/activate")).shell, { commandPrefix: "source .venv/bin/activate" });
+  assert.deepEqual(createPiSession(registry, model, "off", settings(undefined, "/bin/zsh")).shell, { shellPath: "/bin/zsh" });
+  assert.equal(createPiSession(registry, model, "off", settings()).shell, undefined);
+  assert.equal(createPiSession(registry, model, "off").shell, undefined);
+});

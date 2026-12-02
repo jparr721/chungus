@@ -18,7 +18,7 @@ Record exact Git commit SHAs, package versions, lockfile hashes, source paths, l
 
 ## 1. Deliverables and scope
 
-> **Note (2026-12-02).** This specification is historical; [docs/usage.md](docs/usage.md) describes Chungus as it is. Chungus now has four modes: `pi-standard`, `chungus-gorilla` (named `pi-gvs5h` until 2026-12-02), `pi-task-driven` and `pi-single-budgeted`. The `single` and `gvs5h-v2` arms are no longer modes: `single` is `pi-standard` with `configs/paper-lcb-single.json`, and `gvs5h-v2` is `pi-gvs5h` with `configs/paper-lcb-gvs5h.json`. Parity with the pinned upstream code is tested in `tests/gvs5h-parity.test.ts` and `tests/paper-parity-pi.test.ts`. Role replies that have text are now always saved verbatim in the run's `replies/` folder, not opt-in and redacted as §9 says.
+> **Note (2026-12-02).** This specification is historical; [docs/usage.md](docs/usage.md) describes Chungus as it is. Chungus now has four modes: `pi-standard`, `chungus-gorilla` (named `pi-gvs5h` until 2026-12-02), `pi-task-driven` and `pi-single-budgeted`. The `single` and `gvs5h-v2` arms are no longer modes: `single` is `pi-standard` with `configs/lcb-single.json`, and `gvs5h-v2` is `chungus-gorilla` with `configs/lcb-chungus-gorilla.json`. Parity with the pinned upstream code is tested in `tests/gorilla-parity.test.ts` and `tests/gorilla-parity-pi.test.ts`. Role replies that have text are now always saved verbatim in the run's `replies/` folder, not opt-in and redacted as §9 says.
 
 Deliver a single repository with these independent execution modes:
 

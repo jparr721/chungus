@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { featureFixture, json, judge, research, say, write } from "./features-harness.ts";
+import { featureFixture, json, judge, research, say, tool, write } from "./features-harness.ts";
 import type { Scorer } from "./features-harness.ts";
 
 const fixture = await featureFixture();
@@ -194,4 +194,14 @@ test("without checks, pi-task-driven never runs the finalizer, rollback or early
   assert.deepEqual(run.decisions, [], "the early-stop decision is never asked");
   assert.deepEqual(run.of("repository_candidate_promoted"), [], "nothing is ever promoted, so there is nothing to roll back to");
   assert.match(run.patch, /\+value=BAD/);
+});
+
+// A shell command can change what a check sees without changing the patch (here, a file only the shell created), so the
+// checks run again after one instead of keeping the verdict of the patch as it was.
+test("checks run again after a shell command, even when the patch did not change", async () => {
+  const flagCheck = { id: "flag", argv: [process.execPath, "-e", "process.exit(require('node:fs').existsSync('src/flag.txt') ? 0 : 1)"] };
+  const run = await fixture.run("pi-single-budgeted", { settings: { repo: { allowedPaths: ["*"], checks: [flagCheck] } } },
+    [write("value=GOOD\n"), say("Done"), tool("bash", { command: "touch src/flag.txt" }), say("Flag added")]);
+  assert.equal(run.summary.verification, "pass", JSON.stringify(run.summary));
+  assert.equal(run.summary.termination, "single_budgeted", JSON.stringify(run.summary));
 });

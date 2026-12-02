@@ -37,7 +37,7 @@ export interface CliHost {
   /** Pi's model registry. Without one the CLI opens Pi's own model runtime and stored logins. */
   readonly registry?: ModelRegistry;
   /** Pi's settings. Without them the CLI reads Pi's global settings.json in Pi's agent directory. */
-  readonly settings?: ThinkingSettings;
+  readonly settings?: ThinkingSettings & Pick<SettingsManager, "getShellCommandPrefix" | "getShellPath">;
 }
 
 /** Run the CLI and return its exit code: 0 when the run completed, 2 when it settled any other way. */
@@ -71,11 +71,13 @@ export async function main(args: readonly string[], host: CliHost = {}): Promise
       if (!model) throw new Error(`Chat model ${provider}/${id} not found in Pi's model catalog`);
       const directory = resolve(values.repo ?? process.cwd());
       // Like /chungus, Chungus gets the session's thinking level. An explicit level must be one the model supports.
-      // Pi reads a project's .pi/settings.json only once the project is trusted, so only global settings apply here.
+      // Pi reads a project's .pi/settings.json only once the project is trusted, so only global settings apply here: the
+      // thinking level and the shell the roles' bash runs with.
+      const settings = host.settings ?? SettingsManager.create(directory, getAgentDir(), { projectTrusted: false });
       const pi = thinking === undefined
-        ? createPiSession(registry, model, piThinkingLevel(model,
-          host.settings ?? SettingsManager.create(directory, getAgentDir(), { projectTrusted: false })))
-        : resolvePiSession(createPiSession(registry, model, thinking as ThinkingLevel), { provider, id, thinkingLevel: thinking as ThinkingLevel });
+        ? createPiSession(registry, model, piThinkingLevel(model, settings), settings)
+        : resolvePiSession(createPiSession(registry, model, thinking as ThinkingLevel, settings),
+          { provider, id, thinkingLevel: thinking as ThinkingLevel });
       const signal = controller.signal;
       signal.throwIfAborted();
       // The same entry as /chungus, as if it were typed inside the repository.

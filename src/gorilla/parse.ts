@@ -113,7 +113,9 @@ export function parseNext(text: string): string {
 }
 
 export function extractPython(text: string): string {
-  const fence = new RegExp("\\x60{3}(?:python)?" + whitespace + "*\\n(.*?)\\x60{3}", "s");
+  // Upstream accepts only ```python or a bare fence; Chungus asks for a block in the solution file's language, so any info
+  // string opens it, and the first fence is always the opening one.
+  const fence = new RegExp("\\x60{3}[^\\n]*\\n(.*?)\\x60{3}", "s");
   return trimPython(fence.exec(stripThink(text))?.[1] ?? "");
 }
 

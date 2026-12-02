@@ -23,7 +23,7 @@ import { createPiRoleRunner, sessionForRole } from "./session.ts";
 import type { PiSession, RoleReply, RoleSessionInput, RunRole } from "./session.ts";
 import { bounded, OUTPUT_LIMIT, repositoryTools } from "./tools.ts";
 import { parseReplyWithProgram, runTaskDriven, TOOL_LESS_WORK } from "./task-driven.ts";
-import { accessPolicy, openRepository, resolveRepository } from "./workspace.ts";
+import { accessPolicy, openRepository, resolveRepository, WHOLE_REPOSITORY } from "./workspace.ts";
 import type { RepositorySource } from "./workspace.ts";
 
 interface RepositoryOptions {
@@ -169,6 +169,12 @@ async function runRepository(mode: Mode, context: RunContext, source: Repository
   let receiptNumber = 0;
   /** How many times the checks have run in the folder; a check may change the files a patch measured. */
   let checkRuns = 0;
+  /** How many shell commands roles have run, and how many had run when the checks last ran: a command can change what a
+   * check sees without changing the patch, so the checks run again after one. */
+  let shellRuns = 0;
+  let checkedShellRuns = 0;
+  /** A shell can read and change any file, so writers get one only when the settings restrict no path. */
+  const shellAllowed = policy.allowedPaths.includes(WHOLE_REPOSITORY) && policy.protectedPaths.length === 0;
   let rounds = 0;
   let baseline: readonly RepoCheckResult[] = [];
   let baselineDigest: string | undefined;
@@ -234,10 +240,11 @@ async function runRepository(mode: Mode, context: RunContext, source: Repository
       committed = candidate;
       context.store.event("repository_candidate", checkpoint);
     }
-    if (restoreDigest !== undefined || checkedDigest !== candidate.digest) {
-      evidence = restoreDigest === undefined && candidate.digest === baselineDigest
+    if (restoreDigest !== undefined || checkedDigest !== candidate.digest || checkedShellRuns !== shellRuns) {
+      evidence = restoreDigest === undefined && candidate.digest === baselineDigest && shellRuns === 0
         ? baseline : await runChecks("candidate", candidate.digest);
       checkedDigest = candidate.digest;
+      checkedShellRuns = shellRuns;
     }
     if (candidate.files.length && gateStatus(evidence) === "pass" && lastPublicValid?.digest !== candidate.digest) {
       await atomicWrite(join(candidateDirectory, "last-public-valid.json"), JSON.stringify({
@@ -303,7 +310,7 @@ async function runRepository(mode: Mode, context: RunContext, source: Repository
       search(query) {
         return retrieveContext(query, [...artifacts.values()], contextPolicy?.retrievalLimit ?? 3);
       },
-    } : undefined);
+    } : undefined, shellAllowed ? { ...(pi.shell ? { settings: pi.shell } : {}), ran: () => { shellRuns += 1; } } : undefined);
     try {
       let thinkingLevel: ThinkingLevel | undefined;
       if (research?.scheduler.effort === "decision" && rank && role !== "standard") {

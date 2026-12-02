@@ -186,7 +186,8 @@ export async function runGorilla(input: GorillaInput, ports: GorillaPorts): Prom
     });
     const { text, finishReason } = await generate(request);
     const sections = parseSections(text);
-    const code = extractPython(sections.get("CODE") ?? "") || extractPython(text);
+    // A writer with tools made its changes with them: a fenced block in its reply is not code it wrote.
+    const code = input.writerTools ? "" : extractPython(sections.get("CODE") ?? "") || extractPython(text);
     const changed = await ports.settle(request.role, code, signal);
     signal.throwIfAborted();
     const solution = await ports.solution(signal);

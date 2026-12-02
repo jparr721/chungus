@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
 import { repositoryTools } from "../src/pi/tools.ts";
+import type { RoleShell } from "../src/pi/tools.ts";
 import { openRepository, resolveRepository } from "../src/pi/workspace.ts";
 
 // Enough matching lines to need more than one 50 KB page of search results.
@@ -16,7 +17,8 @@ async function searchTool(t: TestContext) {
 }
 
 async function repositoryFixture(t: TestContext, extra: Readonly<Record<string, string>> = {},
-  { writable = false, admit = () => undefined }: { writable?: boolean; admit?: () => void } = {}) {
+  { writable = false, admit = () => undefined, shell = writable ? { ran: () => undefined } : null }:
+    { writable?: boolean; admit?: () => void; shell?: RoleShell | null } = {}) {
   const root = await mkdtemp(join(tmpdir(), "chungus-tools-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const source = join(root, "source");
@@ -32,7 +34,7 @@ async function repositoryFixture(t: TestContext, extra: Readonly<Record<string, 
   git("add", "--", "src");
   git("commit", "--quiet", "-m", "fixture");
   const workspace = await openRepository(await resolveRepository(source), join(root, "workspace"), { allowedPaths: ["src"], protectedPaths: [] });
-  const tools = repositoryTools(workspace, writable, admit, [], async () => ({}));
+  const tools = repositoryTools(workspace, writable, admit, [], async () => ({}), undefined, shell ?? undefined);
   return {
     workspace,
     names: tools.map(({ name }) => name),
@@ -134,5 +136,17 @@ test("a file a shell command writes stays in the folder but is not part of the p
   await fixture.tool("repo_write")({ path: "src/tool.txt", text: "from the tool\n" });
   assert.equal(await bash({ command: "cat src/shell.txt" }), "from the shell\n");
   assert.deepEqual((await fixture.workspace.patch()).files, ["src/tool.txt"]);
-  assert.match(fixture.description("bash"), /change files with repo_write, repo_edit and repo_remove/);
+  assert.match(fixture.description("bash"), /Change files with repo_write, repo_edit and repo_remove/);
+});
+
+// Standalone Pi runs its bash with the user's shellCommandPrefix and shellPath settings, and so do Chungus's roles. Each
+// command is reported, since it can change what a check sees.
+test("a role's bash runs with the user's Pi shell settings, and reports each command", async (t) => {
+  let ran = 0;
+  const fixture = await repositoryFixture(t, {}, { writable: true,
+    shell: { settings: { commandPrefix: "export CHUNGUS_FIXTURE_PREFIX=applied" }, ran: () => { ran++; } } });
+  assert.equal(await fixture.tool("bash")({ command: "echo $CHUNGUS_FIXTURE_PREFIX" }), "applied\n");
+  assert.equal(ran, 1);
+  assert.ok(!(await repositoryFixture(t, {}, { writable: true, shell: null })).names.includes("bash"),
+    "without a shell, a writer has only the file tools");
 });
