@@ -46,7 +46,7 @@ Every file is the `full` control plus the change in its row.
 | `decision-retention.json` | `decision-retention` | `selected-mask-retrieval` plus compaction `decision`: old tool outputs the decision model scores at least 0.6 stay in full, the rest are masked. | pi-task-driven | No | **Yes** |
 | `decision-both.json` | `decision-both` | `selected-mask-retrieval` with both selection and compaction set to `decision`. | pi-task-driven | No | **Yes** |
 | `entry.json` | `entry` | Entry routing: before planning, the decision model may send the task to a single standard role (standard must score at least 0.6 and beat task-driven). | pi-task-driven | No | **Yes** |
-| `early-stop.json` | `early-stop` | Early stop: at each passing checkpoint the decision model may stop before the remaining tasks (stop must score at least 0.6 and beat continue). | pi-task-driven | **Yes**. It is never asked without a passing check. It never fires without checks. | **Yes** |
+| `early-stop.json` | `early-stop` | Early stop: at each passing checkpoint the decision model may stop before the remaining tasks (stop must score at least 0.6 and beat continue). | pi-task-driven | **Yes**. The decision model is asked only at a checkpoint whose checks all pass, so without checks early stop never fires. | **Yes** |
 | `heuristic-order.json` | `heuristic-order` | Order `decision` with decision mode `heuristic`: among ready tasks, the one sharing the most words with the notes and task runs first. | pi-task-driven | No | No (local word overlap) |
 | `model-order.json` | `model-order` | Order `decision`: the decision model's highest-scored ready task runs first. The threshold is not applied here. | pi-task-driven | No | **Yes** |
 | `adaptive-effort.json` | `adaptive-effort` | Effort `decision`: the decision model picks each role's thinking level from the listed levels its model supports. Below 0.6 a role keeps its configured level. | pi-task-driven | No | **Yes** |
@@ -97,7 +97,7 @@ local decision model (`tests/features-context.test.ts`, `tests/features-decision
   adaptive effort for that role (the same context and effort handling for `standard`).
 - The finalizer, rollback and early stop act only on check results, so without checks none of them ever runs.
 - With decision mode `heuristic`, entry routing, adaptive effort and early stop always abstain: the heuristic scores
-  every route, level and stop as 0 (`src/decision.ts:177-178`). Ordering uses word overlap with the notes and task,
+  every route, level and stop as 0 (the heuristic fallback in `createDecisionRanker`). Ordering uses word overlap with the notes and task,
   and selection or compaction set to `decision` fall back to `heuristic` selection and `mask`.
 - When every candidate scores below the threshold: selection `decision` hands over no notes, results or retrieved
   items at all; compaction `decision` masks everything it can, as `mask` does; entry routing keeps the task-driven
