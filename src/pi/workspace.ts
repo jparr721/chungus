@@ -32,8 +32,11 @@ export interface Version {
   readonly bases: number;
 }
 
-/** The project folder, with every version Chungus needs recorded in a hidden Git directory outside it. A version is the
- * folder as Chungus found it plus each path written or removed through this workspace, as the folder has it now. */
+/** The project folder, with every version Chungus needs recorded in a hidden Git directory outside it. A version holds
+ * each path written or removed through this workspace as the folder has it now, and every other path as the path was
+ * just before its first edit (its base), so rollback never undoes what a check did. The patch is measured from the
+ * folder as Chungus found it, so it applies to the original checkout; a file the ignore rules hid when Chungus found the
+ * folder is measured from its base instead. */
 export interface RepositoryWorkspace {
   /** The project folder itself. */
   readonly directory: string;
@@ -63,6 +66,12 @@ interface Snapshot {
   readonly tree: string;
   readonly entries: ReadonlyMap<string, VersionEntry>;
   readonly gitlinks: ReadonlySet<string>;
+}
+/** Where a write lands: the file, and when it is new, the parent directories still to create, outermost first. */
+interface Target {
+  readonly path: string;
+  readonly existing?: Stats;
+  readonly missing?: readonly string[];
 }
 interface Change {
   readonly path: string;
@@ -405,7 +414,7 @@ export async function openRepository(
   }
 
   /** The index row that puts a path into a version as the folder has it now: the regular file or symbolic link at exactly
-   * that path, whatever the ignore rules say, or, for anything else, mode 0, which removes it (its object ID is not read). */
+   * that path, whatever the ignore rules say, or, for anything else, a row that removes it. */
   async function folderRow(path: string): Promise<string> {
     const found = await locate(path);
     let bytes: Buffer;
@@ -413,10 +422,20 @@ export async function openRepository(
     else if (found?.stat.isFile()) {
       const handle = await open(found.path, constants.O_RDONLY | constants.O_NOFOLLOW);
       try { bytes = await handle.readFile(); } finally { await handle.close(); }
-    } else return `0 ${"0".repeat(start.length)}\t${path}\0`;
+    } else return absentRow(path);
+    return `${found.stat.isSymbolicLink() ? "120000" : found.stat.mode & 0o100 ? "100755" : "100644"} ${await blob(bytes)}\t${path}\0`;
+  }
+
+  /** The index row that removes a path; its object ID is not read. */
+  function absentRow(path: string): string {
+    return `0 ${"0".repeat(start.length)}\t${path}\0`;
+  }
+
+  /** The object for these bytes, written to the version record exactly as they are. */
+  async function blob(bytes: Buffer): Promise<string> {
     const oid = text(await record.run(["hash-object", "-w", "--no-filters", "--stdin"], { input: bytes })).trim();
     if (!OBJECT_ID.test(oid)) throw new Error("Git did not record the file");
-    return `${found.stat.isSymbolicLink() ? "120000" : found.stat.mode & 0o100 ? "100755" : "100644"} ${oid}\t${path}\0`;
+    return oid;
   }
 
   /** `tree` with these index rows applied: the one way every version is built. A row may replace only its own path;
@@ -431,7 +450,7 @@ export async function openRepository(
     const paths = rows.map((row) => row.slice(row.indexOf("\t") + 1, -1));
     const dropped = (await difference(tree, built)).find(({ path }) => !paths.includes(path));
     if (dropped) {
-      const path = paths.find((name) => containsPath(name, dropped.path) || containsPath(dropped.path, name)) ?? dropped.path;
+      const path = paths.findLast((name) => containsPath(name, dropped.path) || containsPath(dropped.path, name)) ?? dropped.path;
       throw new Error(`Cannot record ${path}: it clashes with ${dropped.path}, which no role changed (a file and a directory with the same name)`);
     }
     return built;
@@ -458,8 +477,8 @@ export async function openRepository(
 
   /** Mark a path as written or removed through this workspace, just before the edit. On its first edit, the path as the
    * folder has it then, file or nothing, becomes its base in the start. A base equal to the start changes no version.
-   * The folder as found has no record of a path the snapshot cannot see, one the ignore rules exclude and the repository
-   * does not track, so that base joins it too, as the best record of how the path was found. */
+   * The folder as found has no record of a path the snapshot could not see when Chungus found the folder, so that base
+   * joins it too, as the best record of how the path was found. */
   async function edit(name: string): Promise<void> {
     if (changed.has(name)) return;
     const row = await folderRow(name);
@@ -468,8 +487,23 @@ export async function openRepository(
       start = based;
       bases.push(row);
     }
-    if (!tracked.has(name) && (await excluded([name])).has(name)) original = await overlay(original, [row]);
+    if (hiddenAtOpen(name)) original = await overlay(original, [row]);
     changed.set(name, row);
+  }
+
+  /** Whether the ignore rules hid the path from the snapshot when Chungus found the folder; a hidden directory hides
+   * everything under it. */
+  function hiddenAtOpen(name: string): boolean {
+    for (let end = name.indexOf("/"); end >= 0; end = name.indexOf("/", end + 1)) if (hidden.has(name.slice(0, end + 1))) return true;
+    return hidden.has(name);
+  }
+
+  /** Refuse, before the folder changes, a role's first write of a file no version could hold: the start has a file at
+   * one of its parent paths, or files under it, that no role changed. Only something else, such as a check, leaves the
+   * folder that way. */
+  async function admit(name: string, bytes: Buffer): Promise<void> {
+    if (changed.has(name)) return;
+    await overlay(start, [...[...changed.keys()].map(absentRow), `100644 ${await blob(bytes)}\t${name}\0`]);
   }
 
   async function difference(from: string, to: string): Promise<Change[]> {
@@ -512,20 +546,22 @@ export async function openRepository(
   }
 
   /** The folder path for a write or removal. Parents must be real directories outside any nested repository, and a
-   * new name may not differ only by case or Unicode compatibility form from one already in its directory. */
-  async function place(name: string, create: boolean): Promise<{ readonly path: string; readonly existing?: Stats }> {
+   * new name may not differ only by case or Unicode compatibility form from one already in its directory. Nothing in the
+   * folder changes until the write is stored. */
+  async function place(name: string, create: boolean): Promise<Target> {
     const { gitlinks } = latest!;
     const parts = name.split("/");
+    const missing: string[] = [];
     let directory = root;
     for (const [index, part] of parts.entries()) {
       const last = index === parts.length - 1;
       if (gitlinks.has(parts.slice(0, index + 1).join("/"))) throw new Error(IMMUTABLE);
       const path = join(directory, part);
-      const names = await readdir(directory);
+      const names = missing.length ? [] : await readdir(directory);
       if (!names.includes(part)) {
         if (names.some((entry) => portable(entry) === portable(part))) throw new Error("Repository paths collide on a portable filesystem");
         if (!create) throw new Error("Repository file does not exist");
-        if (!last) await mkdir(path);
+        if (!last) missing.push(path);
         directory = path;
         continue;
       }
@@ -540,11 +576,12 @@ export async function openRepository(
       if (await isRepository(path)) throw new Error(IMMUTABLE);
       directory = path;
     }
-    return { path: directory };
+    return { path: directory, missing };
   }
 
   /** Write in place, like Pi's own tools, never following a link swapped in at the last moment. */
-  async function store(target: { readonly path: string; readonly existing?: Stats }, bytes: Buffer, mode?: FileMode): Promise<void> {
+  async function store(target: Target, bytes: Buffer, mode?: FileMode): Promise<void> {
+    for (const directory of target.missing ?? []) await mkdir(directory);
     const flags = target.existing ? constants.O_WRONLY | constants.O_TRUNC | constants.O_NOFOLLOW
       : constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
     const handle = await open(target.path, flags, mode === "100755" ? 0o777 : 0o666);
@@ -619,6 +656,8 @@ export async function openRepository(
   let original: string;
   /** The starting version rollback works from: the folder as found, with the base of each path recorded since (see edit). */
   let start: string;
+  /** Paths, and directories ending in "/", that the ignore rules hid from the snapshot when Chungus found the folder. */
+  const hidden = new Set<string>();
   /** The index row of each base that changed the start, in the order they were recorded. */
   const bases: string[] = [];
   /** Every path written or removed through this workspace, with its base row: the only paths in which versions differ
@@ -654,6 +693,10 @@ export async function openRepository(
     if (submodules.length) await record.run(["update-index", "-z", "--index-info"], { input: Buffer.from(submodules.join("")) });
     tracked = await excluded(committed);
     original = start = (await snapshot()).tree;
+    // What that snapshot could not see: untracked files and whole directories the ignore rules excluded.
+    for (const path of gitPathRows(await record.run(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]))) {
+      hidden.add(path);
+    }
   } catch (error) {
     await rm(gitDir, { recursive: true, force: true });
     throw error;
@@ -692,6 +735,7 @@ export async function openRepository(
       const bytes = Buffer.from(contents);
       await serial(async () => {
         const target = await place(name, true);
+        await admit(name, bytes);
         await edit(name);
         await store(target, bytes);
       });

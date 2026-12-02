@@ -130,6 +130,35 @@ test("a linked worktree's .git file is listed and readable, and its repository's
   assert.deepEqual(await gitDirectory(source), before);
 });
 
+/** Edit files after the role rewrites .gitignore, and check the patch applies to a copy of the folder as found. */
+async function changeIgnoreRules(t: TestContext, ignored: string, rules: string, check: Record<string, string>, edits: Record<string, string>) {
+  const { root, source, store } = await project(t, { ".gitignore": ignored, "src/value.txt": "original\n" });
+  await writeFiles(source, { ".env.local": "A=1\nB=2\n", "notes.txt": "one\ntwo\n" });
+  const found = join(root, "as-found");
+  await cp(source, found, { recursive: true });
+  const workspace = await openRepository(await resolveRepository(source), store);
+  await writeFiles(source, check);
+  await workspace.write(".gitignore", rules);
+  for (const [path, text] of Object.entries(edits)) await workspace.write(path, text);
+  const patch = await workspace.patch();
+  await writeFile(join(root, "role.patch"), patch.text);
+  execFileSync("git", ["-C", found, "apply", "--", join(root, "role.patch")], { stdio: "pipe" });
+  for (const file of patch.files) assert.equal(await readFile(join(found, file), "utf8"), await readFile(join(source, file), "utf8"), file);
+  return patch;
+}
+
+test("a file ignored when Chungus found the folder is measured from how the role found it, even after a role un-ignores it", async t => {
+  const patch = await changeIgnoreRules(t, ".env.local\n", "\n", {}, { ".env.local": "A=1\nB=3\n" });
+  assert.deepEqual(patch.files, [".env.local", ".gitignore"]);
+  assert.match(patch.text, /^ A=1\n-B=2\n\+B=3\n/m);
+});
+
+test("a file not ignored when Chungus found the folder is measured from the folder as found, even after a role ignores it", async t => {
+  const patch = await changeIgnoreRules(t, "\n", "notes.txt\n", { "notes.txt": "one\ntwo\ncheck\n" }, { "notes.txt": "ONE\ntwo\ncheck\n" });
+  assert.deepEqual(patch.files, [".gitignore", "notes.txt"]);
+  assert.match(patch.text, /^-one\n\+ONE\n two\n\+check\n/m, "the check's earlier line is part of the change from the file as found");
+});
+
 test("a file the repository tracks stays part of every version even when an ignore rule matches it", async t => {
   const { source, store, git } = await project(t, { ".gitignore": "*.log\nvendor/\n", "src/value.txt": "original\n" });
   await writeFiles(source, { "fixtures/kept.log": "tracked log\n", "vendor/patched.js": "tracked vendor file\n" });

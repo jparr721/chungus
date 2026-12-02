@@ -409,6 +409,42 @@ test("a role's edit where a check put a file in place of a directory, or the rev
   assert.deepEqual((await workspace.patch()).files, []);
 });
 
+test("a role's new file inside a directory a check put where a starting file was is refused, and the workspace goes on", async t => {
+  const { source, store } = await project(t, { "src/file": "file\n", "src/gone": "gone\n", "src/value.txt": "original\n" });
+  const workspace = await openRepository(await resolveRepository(source), store, { allowedPaths: ["src"], protectedPaths: [] });
+  await rm(join(source, "src", "file"));
+  await writeFiles(source, { "src/file/x.txt": "a check's file\n" });
+  await assert.rejects(workspace.write("src/file/new.txt", "role\n"),
+    /^Error: Cannot record src\/file\/new\.txt: it clashes with src\/file, which no role changed \(a file and a directory with the same name\)$/);
+  await assert.rejects(readFile(join(source, "src", "file", "new.txt")), { code: "ENOENT" }, "the refused write leaves the folder as it was");
+  await rm(join(source, "src", "gone"));
+  await assert.rejects(workspace.write("src/gone/new.txt", "role\n"), /^Error: Cannot record src\/gone\/new\.txt: it clashes with src\/gone,/);
+  await assert.rejects(lstat(join(source, "src", "gone")), { code: "ENOENT" }, "not even a directory is left behind");
+  assert.deepEqual((await workspace.patch()).files, []);
+  await workspace.write("src/value.txt", "edited\n");
+  assert.deepEqual((await workspace.patch()).files, ["src/value.txt"]);
+});
+
+test("a write that fails after its base was recorded changes no patch, and rollback keeps the check's content", {
+  skip: process.getuid?.() === 0 ? "root can write a read-only file" : false,
+}, async t => {
+  const { source, store } = await project(t, { "src/value.txt": "original\n" });
+  const workspace = await openRepository(await resolveRepository(source), store, { allowedPaths: ["src"], protectedPaths: [] });
+  const start = await workspace.patch();
+  await writeFile(join(source, "src", "value.txt"), "from a check\n");
+  await chmod(join(source, "src", "value.txt"), 0o444);
+  await assert.rejects(workspace.write("src/value.txt", "role\n"), { code: "EACCES" });
+  const failed = await workspace.patch();
+  assert.deepEqual([failed.text, failed.digest, failed.files], [start.text, start.digest, []]);
+
+  await chmod(join(source, "src", "value.txt"), 0o644);
+  await workspace.write("src/value.txt", "role\n");
+  assert.match((await workspace.patch()).text, /^-original\n\+role\n/m);
+  await workspace.restoreCheckpoint(start.version);
+  assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "from a check\n", "rollback keeps the check's content");
+  assert.equal((await workspace.patch()).digest, start.digest);
+});
+
 test("rollback to a checkpoint taken at the start returns the folder to how Chungus found it, uncommitted work included", async t => {
   const { source, store, git } = await project(t, { "src/value.txt": "committed\n", "src/gone.txt": "committed\n" });
   await writeFile(join(source, "src", "value.txt"), "uncommitted\n");
