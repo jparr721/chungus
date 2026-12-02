@@ -187,7 +187,7 @@ The two branches meet at the merge points M1-M4 below. Before each wave that nee
 
 **One-plugin Task 10's Step 0 gate** (run on core after M2):
 - Once this plan's Tasks 1 and 3 are in, the only hit left is the `gvs5h-v2` help line in `extensions/index.ts` (line 390 at `6ddb343`), which one-plugin Task 12 rewrites.
-- The gate's own path list names `src/benchmark.ts` and `tests/benchmark*.ts`, which Task 3 deletes. grep prints an error for each missing path, and the gate stops on any output. Drop those two paths from the gate. This is an edit to the one-plugin plan.
+- The gate's path list no longer names `src/benchmark.ts` or `tests/benchmark*.ts`, which Task 3 deletes (one-plugin plan, core `5602493`).
 
 **Why this order:**
 - One-plugin Phase B is gated on this plan, and the gate needs only the deletions and the settings files (steps 1-3). Those reach core at M2.
