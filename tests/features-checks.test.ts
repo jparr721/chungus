@@ -1,0 +1,141 @@
+// Rollback, the finalizer's repair and early stopping all act on public check results. These tests run
+// one repository check through a stand-in OCI runtime (no Docker): it passes when src/value.txt says GOOD.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { featureFixture, json, judge, research, say, write } from "./features-harness.ts";
+import type { Scorer } from "./features-harness.ts";
+
+const fixture = await featureFixture();
+
+const done = (summary: string) => json({ status: "done", notes: "", summary });
+// The first task makes the check pass; the second, dependent task breaks it again.
+const regression = [json({ plan: "Fix, then refactor", tasks: [{ id: "fix", description: "Update value file", dependsOn: [] },
+  { id: "refactor", description: "Refactor value file", dependsOn: ["fix"] }] }),
+write("value=GOOD\n"), done("Made the check pass"), write("value=BAD\n"), done("Refactored")];
+const oneTask = json({ plan: "Fix the value", tasks: [{ id: "value", description: "Update value file", dependsOn: [] }] });
+// Two independent tasks: after the first, the candidate already passes its check.
+const twoTasks = json({ plan: "Two changes", tasks: [{ id: "value", description: "Update value file", dependsOn: [] },
+  { id: "zebra", description: "Polish zebra", dependsOn: [] }] });
+const stop = (score: number): Scorer => (purpose, { id }) => purpose !== "continue" ? 0 : id === "stop" ? score : 0.1;
+
+// --- Rollback ----------------------------------------------------------------------------------------
+
+test("rollback, pi-task-driven: a later regression is replaced by the last candidate that passed its checks", async () => {
+  const run = await fixture.run("pi-task-driven", { checks: true,
+    research: research({ rollback: true, scheduler: { finalizer: false } }) }, regression);
+  assert.equal(run.summary.termination, "rolled_back", JSON.stringify(run.summary));
+  assert.equal(run.summary.verification, "pass");
+  assert.match(run.patch, /\+value=GOOD/);
+  assert.equal(run.of("repository_candidate_restored").length, 1);
+
+  const off = await fixture.run("pi-task-driven", { checks: true, research: research({ rollback: false, scheduler: { finalizer: false } }) }, regression);
+  assert.equal(off.summary.termination, "checks_failed", JSON.stringify(off.summary));
+  assert.match(off.patch, /\+value=BAD/);
+});
+
+test("rollback, pi-single-budgeted: a failed review is replaced by the last candidate that passed its checks", async () => {
+  const script = [write("value=GOOD\n"), say("Done"), write("value=BAD\n"), say("Reviewed"), say("Nothing else to change")];
+  const run = await fixture.run("pi-single-budgeted", { checks: true, research: research({ rollback: true }) }, script);
+  assert.equal(run.summary.termination, "single_budgeted_rolled_back", JSON.stringify(run.summary));
+  assert.match(run.patch, /\+value=GOOD/);
+
+  const off = await fixture.run("pi-single-budgeted", { checks: true, research: research({ rollback: false }) }, script);
+  assert.equal(off.summary.termination, "single_budgeted_incomplete", JSON.stringify(off.summary));
+  assert.match(off.patch, /\+value=BAD/);
+});
+
+test("rollback, pi-gvs5h: a later regression is replaced by the last candidate that passed its checks", {
+  todo: "rollback is enabled only for pi-task-driven and pi-single-budgeted (src/pi/repository.ts:155); pi-gvs5h submits the regression",
+}, async () => {
+  const run = await fixture.run("pi-gvs5h", { checks: true, maxRounds: 2, research: research({ rollback: true }) }, [
+    json({ plan: "Fix, then refactor", tasks: ["Make the check pass", "Refactor"] }), json({ notes: "Consider the value file" }),
+    json({ action: "continue", next: "Make the check pass", tasks: ["Refactor"] }), write("value=GOOD\n"), json({ notes: "", summary: "Passing" }),
+    json({ action: "continue", next: "Refactor", tasks: [] }), write("value=BAD\n"), json({ notes: "", summary: "Refactored" }),
+    json({ action: "continue", next: "Polish", tasks: [] }), json({ notes: "", summary: "Finalized" })]);
+  assert.equal(run.summary.termination, "round_limit", JSON.stringify(run.summary));
+  assert.match(run.patch, /\+value=GOOD/, "pi-gvs5h submitted the failing regression");
+});
+
+test("rollback, pi-standard", { skip: "does not apply: pi-standard produces a single candidate, so there is no earlier passing one to return to" });
+
+// --- Finalizer ---------------------------------------------------------------------------------------
+
+test("finalizer, pi-task-driven: failing checks after every task is done get one repair role; finalizer false skips it", async () => {
+  const script = [oneTask, write("value=BAD\n"), done("Attempted"), write("value=GOOD\n"), json({ notes: "", summary: "Repaired" })];
+  const run = await fixture.run("pi-task-driven", { checks: true, research: research() }, script);
+  assert.equal(run.summary.termination, "tasks_done", JSON.stringify(run.summary));
+  assert.deepEqual(run.roles, ["planner", "worker:1", "finalizer"]);
+  assert.match(run.patch, /\+value=GOOD/);
+
+  const off = await fixture.run("pi-task-driven", { checks: true, research: research({ scheduler: { finalizer: false } }) }, script.slice(0, 3));
+  assert.equal(off.summary.termination, "checks_failed", JSON.stringify(off.summary));
+  assert.deepEqual(off.roles, ["planner", "worker:1"]);
+});
+
+const gvs5hRoundLimit = [json({ plan: "Fix the value", tasks: ["Update value file"] }), json({ notes: "Consider the value file" }),
+  json({ action: "continue", next: "Update value file", tasks: [] }), write("value=GOOD\n"), json({ notes: "", summary: "Changed" }),
+  json({ action: "continue", next: "Polish", tasks: [] }), json({ notes: "", summary: "Finalized" })];
+
+test("finalizer, pi-gvs5h: GVS5H's own finalizer runs when the manager loop ends without done, with or without checks", async () => {
+  const run = await fixture.run("pi-gvs5h", { maxRounds: 1, research: research() }, gvs5hRoundLimit);
+  assert.equal(run.summary.termination, "round_limit", JSON.stringify(run.summary));
+  assert.equal(run.roles.at(-1), "finalizer");
+
+  const finished = await fixture.run("pi-gvs5h", { research: research() }, [...gvs5hRoundLimit.slice(0, 5), json({ action: "done", next: "", tasks: [] })]);
+  assert.equal(finished.summary.termination, "manager_done_unverified", JSON.stringify(finished.summary));
+  assert.ok(!finished.roles.includes("finalizer"), "a manager that reports done skips the finalizer");
+});
+
+test("finalizer, pi-gvs5h: scheduler.finalizer false skips the finalizer", {
+  todo: "pi-gvs5h never reads research.scheduler; its finalizer always runs when the manager loop breaks (src/pi/repository.ts:156,428)",
+}, async () => {
+  const run = await fixture.run("pi-gvs5h", { maxRounds: 1, research: research({ scheduler: { finalizer: false } }) }, gvs5hRoundLimit);
+  assert.equal(run.result.state, "completed", JSON.stringify(run.summary));
+  assert.ok(!run.roles.includes("finalizer"), `roles: ${run.roles.join(", ")}`);
+});
+
+test("finalizer, pi-standard", { skip: "does not apply: pi-standard is one session with no finalizer; repair rounds are pi-single-budgeted" });
+
+// --- Early stop (decision purpose "continue") and its threshold --------------------------------------
+
+const early = research({ scheduler: { earlyStop: true }, decision: judge });
+
+test("early stop, pi-task-driven: at a passing checkpoint the decision model can stop before the remaining tasks", async () => {
+  const run = await fixture.run("pi-task-driven", { checks: true, research: early, score: stop(0.9) },
+    [twoTasks, write("value=GOOD\n"), done("Made the check pass")]);
+  assert.equal(run.summary.termination, "early_stop", JSON.stringify(run.summary));
+  assert.deepEqual(run.roles, ["planner", "worker:1"]);
+  assert.deepEqual(run.decisions.map(({ purpose }) => purpose), ["continue"]);
+  assert.match(run.patch, /\+value=GOOD/);
+});
+
+test("threshold, early stop: a stop score below the threshold continues with the remaining tasks", async () => {
+  const run = await fixture.run("pi-task-driven", { checks: true, research: early, score: stop(0.59) },
+    [twoTasks, write("value=GOOD\n"), done("Made the check pass"), done("Polished")]);
+  assert.equal(run.summary.termination, "tasks_done", JSON.stringify(run.summary));
+  assert.deepEqual(run.roles, ["planner", "worker:1", "worker:2"]);
+});
+
+test("early stop with decision.mode heuristic: a run can stop early at a passing checkpoint", {
+  todo: "heuristic decisions score stop and continue 0 (src/decision.ts:177-178), so it never stops; src/config.ts:244 still accepts earlyStop with mode heuristic",
+}, async () => {
+  const run = await fixture.run("pi-task-driven", { checks: true,
+    research: research({ scheduler: { earlyStop: true }, decision: { mode: "heuristic", threshold: 0.6 } }) },
+  [twoTasks, write("value=GOOD\n"), done("Made the check pass"), done("Polished")]);
+  assert.equal(run.summary.termination, "early_stop", JSON.stringify(run.summary));
+});
+
+test("early stop, pi-standard", { skip: "does not apply: pi-standard has no remaining tasks to skip" });
+test("early stop, pi-gvs5h", { skip: "does not apply today: GVS5H's manager decides when to stop and research.scheduler is never read (src/pi/repository.ts:156,408)" });
+
+// --- Without checks ----------------------------------------------------------------------------------
+
+test("without checks, pi-task-driven never runs the finalizer, rollback or early stop, even when all are enabled", async () => {
+  const run = await fixture.run("pi-task-driven", { research: research({ rollback: true, scheduler: { finalizer: true, earlyStop: true }, decision: judge }),
+    score: stop(0.9) }, [twoTasks, write("value=BAD\n"), done("Changed"), done("Polished")]);
+  assert.equal(run.summary.termination, "tasks_done_unverified", JSON.stringify(run.summary));
+  assert.deepEqual(run.roles, ["planner", "worker:1", "worker:2"], "no finalizer");
+  assert.deepEqual(run.decisions, [], "the early-stop decision is never asked");
+  assert.deepEqual(run.of("repository_candidate_promoted"), [], "nothing is ever promoted, so there is nothing to roll back to");
+  assert.match(run.patch, /\+value=BAD/);
+});
