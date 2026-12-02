@@ -1983,6 +1983,8 @@ node -e 'for (const f of require("./package.json").files) if (!require("fs").exi
 Notes on the gates:
 - The first covers `docs/usage.md`, not all of `docs`: `docs/plans/` and `docs/audit/` name the deleted files on purpose.
 - The second is case-insensitive, so it also catches "Harness errors" (`benchmark-history.html`) and `harnessErrors`.
+- The second prints one expected line: `benchmark-history.test.mjs` asserts `result.harnessErrors` is `undefined`, the regression guard that keeps the old field gone. Every other hit is a leftover.
+- The first prints `lcb-smoke.json` until Task 10, which deletes it, is merged.
 
 Run every command: `npm test && npm run typecheck && npm run build`, then the Python suite. Expected: PASS.
 
