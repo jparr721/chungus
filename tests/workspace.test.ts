@@ -162,7 +162,6 @@ test("paths that traverse, leave the folder through a symlink, or collide by cas
     await assert.rejects(workspace.list(path), /traversal/, path);
   }
   await assert.rejects(workspace.read("src/escape/secret.txt"), /does not exist/);
-  assert.equal(await workspace.readBlob("src/escape/secret.txt"), undefined);
   await assert.rejects(workspace.write("src/escape/planted.txt", "planted\n"), /not a real directory/);
   await assert.rejects(workspace.write("src/escape", "planted\n"), /immutable/);
   await assert.rejects(workspace.write("src/secret-link", "planted\n"), /immutable/);
@@ -204,8 +203,6 @@ test("symlinks, submodules and nested repositories stay immutable entries in rea
     { allowedPaths: ["src", "vendor", "nested"], protectedPaths: [] });
   assert.deepEqual(visible(await workspace.list()), ["nested", "src/link", "src/value.txt", "vendor/module"]);
   assert.equal(await workspace.read("src/link"), "value.txt");
-  assert.equal(await workspace.readBlob("src/link"), undefined);
-  assert.deepEqual(await workspace.readBlob("src/value.txt"), Buffer.from("original\n"));
   assert.match(await workspace.read("vendor/module"), new RegExp(pinned));
   assert.match(await workspace.read("nested"), new RegExp(nestedHead));
   await assert.rejects(workspace.write("src/link", "changed"), /immutable/);

@@ -17,7 +17,7 @@ export interface RepositoryArchive {
   readonly byteLength: number;
   chunks(): AsyncIterable<Buffer>;
 }
-export const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const LONE_SURROGATE = /[\ud800-\udfff]/u;
 const EMPTY = Buffer.alloc(0);
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -37,7 +37,6 @@ export interface RepositoryWorkspace {
   readonly directory: string;
   readonly base: string;
   read(path: string): Promise<string>;
-  readBlob(path: string): Promise<Buffer | undefined>;
   list(path?: string): Promise<readonly string[]>;
   write(path: string, text: string): Promise<void>;
   remove(path: string): Promise<void>;
@@ -73,16 +72,12 @@ interface Change {
  * and the patch is not shaped by its diff drivers. This file has the highest attribute precedence. */
 const RECORD_ATTRIBUTES = "* -text !eol -filter -ident -working-tree-encoding !diff\n";
 
-export function gitBlobId(oid: string, bytes: Buffer): string {
-  return createHash(oid.length === 40 ? "sha1" : "sha256").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
-}
-
 interface GitContext {
   readonly environment?: Readonly<Record<string, string>>;
   readonly config?: readonly string[];
 }
 
-function gitInvocation(directory: string, args: readonly string[], index?: string, protocols = "", context: GitContext = {}) {
+function gitInvocation(directory: string, args: readonly string[], index?: string, context: GitContext = {}) {
   return {
     args: [
       "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
@@ -99,7 +94,7 @@ function gitInvocation(directory: string, args: readonly string[], index?: strin
       GIT_NO_REPLACE_OBJECTS: "1",
       GIT_NO_LAZY_FETCH: "1",
       GIT_ATTR_NOSYSTEM: "1",
-      GIT_ALLOW_PROTOCOL: protocols,
+      GIT_ALLOW_PROTOCOL: "",
       ...(index === undefined ? {} : { GIT_INDEX_FILE: index }),
       ...context.environment,
     } },
@@ -109,15 +104,6 @@ function gitInvocation(directory: string, args: readonly string[], index?: strin
 /** Git plumbing with no output-size or wall-clock ceiling unless a caller sets one. */
 export function git(directory: string, args: readonly string[], input: Buffer | Iterable<Buffer> | AsyncIterable<Buffer> = EMPTY, index?: string, maxBuffer = Infinity, timeoutMs = 0): Promise<Buffer> {
   return runGit(gitInvocation(directory, args, index), args[0], input, maxBuffer, timeoutMs);
-}
-
-/** Only snapshot fetching enables transfers. Keep that permission out of repository workspace commands. */
-export function fetchGitCommit(directory: string, remote: URL, commit: string): Promise<Buffer> {
-  const protocol = remote.protocol.slice(0, -1);
-  if (!["https", "file"].includes(protocol) || !OBJECT_ID.test(commit)) throw new Error("Invalid snapshot fetch");
-  const args = ["fetch", "--depth=1", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance", "--no-write-fetch-head",
-    "--", remote.href, `${commit}:refs/chungus/${commit}`];
-  return runGit(gitInvocation(directory, args, undefined, protocol), "fetch", EMPTY, Infinity, 0);
 }
 
 function runGit(invocation: ReturnType<typeof gitInvocation>, command: string | undefined,
@@ -146,10 +132,6 @@ function runGit(invocation: ReturnType<typeof gitInvocation>, command: string | 
 }
 
 /** Stream Git output with backpressure instead of buffering a whole object batch. */
-export function gitStream(directory: string, args: readonly string[], input: Iterable<Buffer>): AsyncIterable<Buffer> {
-  return streamGit(gitInvocation(directory, args), args[0], input);
-}
-
 async function* streamGit(invocation: ReturnType<typeof gitInvocation>, command: string | undefined,
   input: Iterable<Buffer> | AsyncIterable<Buffer>): AsyncIterable<Buffer> {
   const child = spawn("git", invocation.args, { ...invocation.options, stdio: ["pipe", "pipe", "pipe"] });
@@ -176,7 +158,7 @@ function portable(path: string): string {
 }
 
 /** A checkout-relative path Chungus may edit: no traversal, no absolute path, and nothing inside Git metadata. */
-export function repositoryPath(path: string): string {
+function repositoryPath(path: string): string {
   return checkedPath(path, false);
 }
 
@@ -233,7 +215,7 @@ function containsDirectory(parent: string, child: string): boolean {
   return !suffix || (!isAbsolute(suffix) && suffix !== ".." && !suffix.startsWith(".." + sep));
 }
 
-export function gitPathRows(data: Buffer): string[] {
+function gitPathRows(data: Buffer): string[] {
   if (!data.length) return [];
   const lines = utf8.decode(data).split("\0");
   if (lines.pop() !== "") throw new Error("Incomplete Git path listing");
@@ -439,7 +421,7 @@ function tarEntries(entries: ReadonlyMap<string, VersionEntry>, targets: Readonl
 function versionRecord(gitDir: string, root: string, excludesFile: string) {
   const config = ["-c", "core.excludesFile=" + excludesFile, "-c", "core.autocrlf=false", "-c", "core.safecrlf=false",
     "-c", "core.precomposeUnicode=false", "-c", "core.splitIndex=false", "-c", "gc.auto=0", "-c", "advice.addEmbeddedRepo=false"];
-  const invocation = (args: readonly string[], index?: string, literal = false) => gitInvocation(root, args, index, "",
+  const invocation = (args: readonly string[], index?: string, literal = false) => gitInvocation(root, args, index,
     { config, environment: { GIT_DIR: gitDir, GIT_WORK_TREE: root, ...(literal ? { GIT_LITERAL_PATHSPECS: "1" } : {}) } });
   return {
     run(args: readonly string[], options: { input?: Buffer; index?: string; accept?: readonly number[]; literal?: boolean } = {}) {
@@ -719,19 +701,6 @@ export async function openRepository(
         }
         if (!found?.stat.isFile()) throw new Error("Repository file does not exist");
         return readText(found.path);
-      });
-    },
-    async readBlob(path) {
-      const name = readPath(path);
-      return serial(async () => {
-        const found = await locate(name);
-        if (!found?.stat.isFile()) return undefined;
-        const handle = await open(found.path, constants.O_RDONLY | constants.O_NOFOLLOW);
-        try {
-          return await handle.readFile();
-        } finally {
-          await handle.close();
-        }
       });
     },
     async list(path) {

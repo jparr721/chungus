@@ -75,7 +75,6 @@ test(".git shows up and reads as Pi's tools show it, but is never written or rec
   assert.ok(!metadata.some(path => path.startsWith(".git/logs/")), "the repository's ignore rules apply inside .git too, as for fd and rg");
   assert.deepEqual(await workspace.list(".git"), metadata);
   assert.match(await workspace.read(".git/HEAD"), /^ref: refs\/heads\//);
-  assert.deepEqual(await workspace.readBlob(".git/HEAD"), await readFile(join(source, ".git", "HEAD")));
   await assert.rejects(workspace.read(".git/index"), /not UTF-8/);
   await assert.rejects(workspace.write(".git/HEAD", "ref: refs/heads/other\n"), /Git metadata/);
   await assert.rejects(workspace.remove(".git/config"), /Git metadata/);

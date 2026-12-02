@@ -10,23 +10,21 @@ import { sha256 } from "./storage/runs.ts";
 import { priceTokens } from "./usage.ts";
 import type { PriceRates, PriceSource } from "./usage.ts";
 
-export type DecisionPurpose = "file_relevance" | "handoff_relevance" | "context_relevance" | "context_compaction" | "next_action" | "continue" | "entry_route" | "reasoning_effort";
+export type DecisionPurpose = "context_relevance" | "context_compaction" | "next_action" | "continue" | "entry_route" | "reasoning_effort";
 export type DecisionCandidate = { readonly id: string; readonly text: string };
 export type DecisionScores = Readonly<Record<string, number>>;
 interface DecisionObserver { onRequest(): void }
 export type DecisionRanker = (purpose: DecisionPurpose, query: string, candidates: readonly DecisionCandidate[],
-  signal: AbortSignal, scope?: string, observer?: DecisionObserver) => Promise<DecisionScores>;
+  signal: AbortSignal, scope?: string) => Promise<DecisionScores>;
 
 // Packing estimate only. A native classifier also checks state plus each question with its own tokenizer.
-export const CHARS_PER_TOKEN = 3;
+const CHARS_PER_TOKEN = 3;
 
 function isClassifierOverflow(message?: string): boolean {
   return /"error_type"\s*:\s*"max_tokens_exceeded"/.test(message ?? "");
 }
 
 const instructions: Record<DecisionPurpose, string> = {
-  file_relevance: "Is this file likely to need reading or changing to complete the task?",
-  handoff_relevance: "Would giving this file entry or prior finding to the next role help it complete its assignment?",
   context_relevance: "Is this information useful to the current task or role?",
   context_compaction: "Is this observation valuable enough to keep its full content in the immediate context?",
   next_action: "Is this eligible action appropriate and useful as the next step?",
@@ -171,7 +169,7 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
     return true;
   }
 
-  return async (purpose, query, candidates, cancellation, scope, observer) => {
+  return async (purpose, query, candidates, cancellation, scope) => {
     const signal = AbortSignal.any([run.signal, cancellation]);
     signal.throwIfAborted();
     // Snapshot exactly the data keyed in the cache and forwarded to the provider.
@@ -180,8 +178,6 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
     if (ids.some((id) => !id || id.length > 120) || new Set(ids).size !== ids.length) throw new Error("Invalid decision candidate IDs");
     const fallback = (reason: string) => {
       signal.throwIfAborted();
-      if (purpose === "file_relevance") throw new Error(`System Control localization could not obtain model scores (${reason})`);
-      if (purpose === "handoff_relevance") throw new Error(`System Control handoff could not obtain model scores (${reason})`);
       // Lexical relevance is meaningful for context and task order. For cost/effort/routing decisions it is not
       // evidence of utility: abstain rather than accidentally stop work or choose an execution mode.
       // An empty context score set explicitly delegates to that policy's own baseline, without applying model thresholds.
@@ -206,7 +202,7 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
     // Do not catch dispatch errors: cancellation and run-level budgets must stop the run.
     const merged: Record<string, number> = Object.create(null);
     let requests = 0;
-    const countRequest = { onRequest() { requests++; observer?.onRequest(); } };
+    const countRequest = { onRequest() { requests++; } };
     const pending = groups.reverse();
     while (pending.length) {
       const group = pending.pop()!;

@@ -356,7 +356,7 @@ test("a native classifier gets to score even a singleton beyond the local token 
   const seen: string[][] = [];
   const { result, events } = await fixture(t, async (run) => {
     const rank = createDecisionRanker(windowedHost(1000, seen), run, { ...nativePolicy, maxCalls: undefined })!;
-    assert.deepEqual(await rank("file_relevance", query, [...candidates, { id: "huge", text: "x".repeat(20_000) }], signal),
+    assert.deepEqual(await rank("context_relevance", query, [...candidates, { id: "huge", text: "x".repeat(20_000) }], signal),
       { a: 0.75, b: 0.75, huge: 0.75 });
   }, 1000);
   assert.equal(result.state, "completed");
@@ -390,7 +390,7 @@ test("an indivisible rejected request gets one more attempt only with overflow-r
       ? nativeResult({ item_0: { type: "bool", probability: 0.8 } }) : providerOverflow;
   });
   const plain = await fixture(t, async run => {
-    await createDecisionRanker(adapter, run, { ...nativePolicy, maxCalls: undefined })!("file_relevance", query, single, signal);
+    await createDecisionRanker(adapter, run, { ...nativePolicy, maxCalls: undefined })!("context_relevance", query, single, signal);
   });
   assert.equal(plain.result.state, "infra_error");
   assert.deepEqual(seen, [undefined], "no retry without configured headers, whatever the provider");
@@ -400,7 +400,7 @@ test("an indivisible rejected request gets one more attempt only with overflow-r
   const configured = await fixture(t, async run => {
     const rank = createDecisionRanker(adapter, run, { ...nativePolicy, maxCalls: undefined, headers: route,
       overflowRetryHeaders: longContext })!;
-    assert.deepEqual(await rank("file_relevance", query, single, signal), { a: 0.8 });
+    assert.deepEqual(await rank("context_relevance", query, single, signal), { a: 0.8 });
   });
   assert.equal(configured.result.state, "completed", JSON.stringify(configured.result.summary));
   assert.deepEqual(seen, [route, { ...route, ...longContext }]);
@@ -427,9 +427,9 @@ test("settings reproduce the earlier extended-context retry through Pi's TypeSaf
     overflowRetryHeaders: { "TypeSafe-Danger-Zone-Long-Context": "true" } } } }).research!.decision;
   const { result } = await fixture(t, async run => {
     const rank = createDecisionRanker(adapter, run, policy)!;
-    assert.deepEqual(await rank("file_relevance", query, candidates.slice(0, 1), signal), { a: 0.8 });
+    assert.deepEqual(await rank("context_relevance", query, candidates.slice(0, 1), signal), { a: 0.8 });
     rejectExtended = true;
-    await assert.rejects(rank("file_relevance", "another task", candidates.slice(0, 1), signal), /max_tokens_exceeded/);
+    await assert.rejects(rank("context_relevance", "another task", candidates.slice(0, 1), signal), /max_tokens_exceeded/);
   });
   assert.equal(result.state, "completed", JSON.stringify(result.summary));
   assert.deepEqual(headers, [null, "true", null, "true"]);
@@ -471,16 +471,13 @@ test("provider token overflow splits only rejected groups and caches the complet
     if (group.length > 2) return providerOverflow;
     return nativeResult(Object.fromEntries(group.map((c, i) => [`item_${i}`, { type: "bool", probability: Number(c.text) }])));
   });
-  let requests = 0;
   const { result, events } = await fixture(t, async run => {
     const rank = createDecisionRanker(adapter, run, { ...nativePolicy, maxCalls: undefined })!;
     for (let i = 0; i < 2; i++)
-      assert.deepEqual(await rank("file_relevance", query, many, signal, undefined, { onRequest() { requests++; } }),
-        { a: 0, b: 0.1, c: 0.2, d: 0.3, e: 0.4 });
+      assert.deepEqual(await rank("context_relevance", query, many, signal), { a: 0, b: 0.1, c: 0.2, d: 0.3, e: 0.4 });
   });
   assert.equal(result.state, "completed", JSON.stringify(result.summary));
   assert.deepEqual(seen, [["a", "b", "c", "d", "e"], ["a", "b", "c"], ["a", "b"], ["c"], ["d", "e"]]);
-  assert.equal(requests, seen.length);
   assert.equal(events.filter(e => e.type === "inference_end").length, seen.length);
   assert.equal(events.find(e => e.reason === "model")?.requests, seen.length);
 });
