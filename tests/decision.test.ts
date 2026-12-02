@@ -206,8 +206,85 @@ test("an unpriced native classifier cannot bypass the settled cost gate", async 
   assert.equal(result.state, "budget_exhausted");
   assert.equal(events.filter(({ type }) => type === "inference_end").length, 1);
   assert.equal(events.filter(({ type }) => type === "decision").length, 0);
-  const receipt = events.find(({ type }) => type === "inference_end")?.usage;
-  assert.deepEqual(receipt, describeUsage(unpriced, false));
+  const receipt = events.find(({ type }) => type === "inference_end")?.usage as ReturnType<typeof describeUsage>;
+  assert.deepEqual(receipt, describeUsage(unpriced));
+  assert.equal(receipt.priceSource, "catalog lists no price");
+  assert.equal(receipt.estimatedUsd, null);
+  assert.equal(receipt.inputTokens, 10, "its tokens are still reported");
+});
+
+test("every usage receipt names its price source and an unpriced model is never free", () => {
+  const free = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const tokens: Usage = { input: 1_000_000, output: 2_000, cacheRead: 0, cacheWrite: 0, totalTokens: 1_002_000,
+    cost: { ...free, total: 0 } };
+  for (const catalog of [free, undefined]) {
+    const receipt = describeUsage(tokens, catalog);
+    assert.equal(receipt.priceSource, "catalog lists no price");
+    assert.equal(receipt.estimatedUsd, null);
+    assert.equal(receipt.billedUsd, null);
+    assert.equal(receipt.inputTokens, 1_000_000);
+    assert.equal(receipt.outputTokens, 2_000);
+  }
+  // Wherever the catalog has a real price, the receipt is exactly Pi's catalog estimate, as before.
+  const catalog = { input: 2, output: 10, cacheRead: 0, cacheWrite: 0 };
+  const priced = { ...tokens, cost: { input: 2, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 2.02 } };
+  assert.deepEqual([describeUsage(priced, catalog).priceSource, describeUsage(priced, catalog).estimatedUsd], ["catalog", 2.02]);
+  const tiered = { ...free, tiers: [{ ...free, input: 3, inputTokensAbove: 200_000 }] };
+  assert.equal(describeUsage(priced, tiered).priceSource, "catalog", "a tier price is a real catalog price");
+  assert.deepEqual([describePiReply({ ...chatResult("ok"), usage: priced }, catalog).usage],
+    [{ ...describeUsage(priced, catalog) }]);
+
+  // A price given in settings replaces the catalog's rates.
+  const settings = { input: 0.04, output: 0.5, cacheRead: 0, cacheWrite: 0 };
+  for (const base of [free, catalog, undefined]) {
+    const receipt = describeUsage(tokens, base, settings);
+    assert.equal(receipt.priceSource, "settings");
+    assert.ok(Math.abs(receipt.estimatedUsd! - (0.04 + 0.001)) < 1e-12, String(receipt.estimatedUsd));
+  }
+  assert.equal(describeUsage(undefined, catalog, settings).estimatedUsd, null, "no measured tokens, no cost");
+  assert.equal(describeUsage(undefined, catalog, settings).priceSource, "settings");
+
+  // A provider's bill is a measurement, not a price.
+  const billed = { ...tokens, cost: { ...tokens.cost, total: 0.3, totalFromProvider: true } };
+  assert.deepEqual([describeUsage(billed, free, settings).priceSource, describeUsage(billed, free, settings).billedUsd,
+    describeUsage(billed, free, settings).estimatedUsd], ["provider", 0.3, null]);
+});
+
+test("a decision-model price given in settings prices its receipts and lets a cost budget run", async t => {
+  const unpriced = { ...usage, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const price = { input: 1000, output: 2000, cacheRead: 0, cacheWrite: 0 };
+  const expected = (10 * 1000 + 2 * 2000) / 1e6;
+  const adapter = host(() => ({ ...nativeResult(), usage: unpriced }),
+    () => ({ ...chatResult('[{"id":"a","score":0.3},{"id":"b","score":0.8}]'), usage: unpriced }));
+  const { result, events } = await fixture(t, async run => {
+    assert.deepEqual(await createDecisionRanker(adapter, run, { ...nativePolicy, price })!("next_action", query, candidates, signal),
+      { a: 0.2, b: 0.9 });
+    assert.deepEqual(await createDecisionRanker(adapter, run, { ...chatPolicy, price })!("next_action", query, candidates, signal),
+      { a: 0.3, b: 0.8 });
+  }, 12, 1);
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  const receipts = events.filter(({ type }) => type === "inference_end").map(({ usage }) => usage as ReturnType<typeof describeUsage>);
+  assert.equal(receipts.length, 2);
+  for (const receipt of receipts) {
+    assert.equal(receipt.priceSource, "settings");
+    assert.ok(Math.abs(receipt.estimatedUsd! - expected) < 1e-15, String(receipt.estimatedUsd));
+  }
+});
+
+test("decision settings accept a complete price and never fill in a missing rate", () => {
+  const model = { provider: "fixture", id: "native" };
+  const price = { input: 0.04, output: 0, cacheRead: 0, cacheWrite: 0 };
+  assert.deepEqual(parseConfig({ research: { decision: { mode: "native-classifier", model, price } } }).research?.decision.price, price);
+  assert.deepEqual(parseConfig({ research: { decision: { mode: "chat-json", model, price } } }).research?.decision.price, price);
+  assert.equal(parseConfig({ research: { decision: { mode: "native-classifier", model } } }).research?.decision.price, undefined);
+  for (const bad of [
+    { mode: "native-classifier", model, price: { input: 0.04, output: 0 } },
+    { mode: "native-classifier", model, price: { ...price, input: -1 } },
+    { mode: "native-classifier", model, price: { ...price, output: "free" } },
+    { mode: "native-classifier", model, price: { ...price, tiers: [] } },
+    { mode: "native-classifier", model, price: 0.04 },
+    { mode: "heuristic", price },
+  ]) assert.throws(() => parseConfig({ research: { decision: bad } }), /decision/, JSON.stringify(bad));
 });
 
 test("aborted native response stops and does not score candidates", async (t) => {
@@ -290,7 +367,46 @@ test("a native classifier gets to score even a singleton beyond the local token 
 const providerOverflow = { ...nativeResult({}), usage: undefined, stopReason: "error" as const,
   errorMessage: 'System One API error (400): {"detail":{"error_type":"max_tokens_exceeded"}}' };
 
-test("Pi's TypeSafe adapter retries an indivisible rejected request once with extended context", async t => {
+test("extra decision request headers are sent only when the decision settings give them", async t => {
+  const native: unknown[] = [], chat: unknown[] = [];
+  const adapter = host((_context, options) => { native.push(options?.headers); return nativeResult(); },
+    (_context, options) => { chat.push(options?.headers); return chatResult('[{"id":"a","score":0.3},{"id":"b","score":0.8}]'); });
+  const headers = { "X-Fixture-Route": "decisions" };
+  const { result } = await fixture(t, async run => {
+    for (const policy of [nativePolicy, { ...nativePolicy, headers }, chatPolicy, { ...chatPolicy, headers }])
+      await createDecisionRanker(adapter, run, policy)!("next_action", query, candidates, signal);
+  });
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  assert.deepEqual(native, [undefined, headers]);
+  assert.deepEqual(chat, [undefined, headers]);
+});
+
+test("an indivisible rejected request gets one more attempt only with overflow-retry headers from the settings", async t => {
+  const single = candidates.slice(0, 1);
+  const seen: unknown[] = [];
+  const adapter = host((_context, options) => {
+    seen.push(options?.headers);
+    return options?.headers?.["X-Fixture-Long-Context"] === "yes"
+      ? nativeResult({ item_0: { type: "bool", probability: 0.8 } }) : providerOverflow;
+  });
+  const plain = await fixture(t, async run => {
+    await createDecisionRanker(adapter, run, { ...nativePolicy, maxCalls: undefined })!("file_relevance", query, single, signal);
+  });
+  assert.equal(plain.result.state, "infra_error");
+  assert.deepEqual(seen, [undefined], "no retry without configured headers, whatever the provider");
+
+  seen.length = 0;
+  const route = { "X-Fixture-Route": "decisions" }, longContext = { "X-Fixture-Long-Context": "yes" };
+  const configured = await fixture(t, async run => {
+    const rank = createDecisionRanker(adapter, run, { ...nativePolicy, maxCalls: undefined, headers: route,
+      overflowRetryHeaders: longContext })!;
+    assert.deepEqual(await rank("file_relevance", query, single, signal), { a: 0.8 });
+  });
+  assert.equal(configured.result.state, "completed", JSON.stringify(configured.result.summary));
+  assert.deepEqual(seen, [route, { ...route, ...longContext }]);
+});
+
+test("settings reproduce the earlier extended-context retry through Pi's TypeSafe adapter", async t => {
   const model = TYPESAFE_CLASSIFIER_MODELS["jev-latest"];
   const headers: (string | null)[] = [];
   let rejectExtended = false;
@@ -307,14 +423,33 @@ test("Pi's TypeSafe adapter retries an indivisible rejected request once with ex
       if (!extended || rejectExtended) return Response.json({ detail: { error_type: "max_tokens_exceeded" } }, { status: 400 });
       return Response.json({ answers: { item_0: { type: "noul", noul: 0.8 } } });
     } }));
+  const policy = parseConfig({ research: { decision: { mode: "native-classifier", model: { provider: model.provider, id: model.id },
+    overflowRetryHeaders: { "TypeSafe-Danger-Zone-Long-Context": "true" } } } }).research!.decision;
   const { result } = await fixture(t, async run => {
-    const rank = createDecisionRanker(adapter, run, { ...nativePolicy, model, maxCalls: undefined })!;
+    const rank = createDecisionRanker(adapter, run, policy)!;
     assert.deepEqual(await rank("file_relevance", query, candidates.slice(0, 1), signal), { a: 0.8 });
     rejectExtended = true;
     await assert.rejects(rank("file_relevance", "another task", candidates.slice(0, 1), signal), /max_tokens_exceeded/);
   });
   assert.equal(result.state, "completed", JSON.stringify(result.summary));
   assert.deepEqual(headers, [null, "true", null, "true"]);
+});
+
+test("decision settings validate extra request headers", () => {
+  const model = { provider: "fixture", id: "native" };
+  const decision = { mode: "native-classifier", model, headers: { "X-Route": "a" }, overflowRetryHeaders: { "X-Long": "true" } };
+  assert.deepEqual(parseConfig({ research: { decision } }).research?.decision,
+    { mode: "native-classifier", model, threshold: 0.5, headers: { "X-Route": "a" }, overflowRetryHeaders: { "X-Long": "true" } });
+  assert.equal(parseConfig({ research: { decision: { mode: "native-classifier", model } } }).research?.decision.headers, undefined);
+  for (const bad of [
+    { ...decision, headers: { "bad header": "x" } },
+    { ...decision, headers: { "X-Route": "a\r\nInjected: 1" } },
+    { ...decision, headers: { "X-Route": 1 } },
+    { ...decision, headers: ["X-Route"] },
+    { ...decision, overflowRetryHeaders: { "": "x" } },
+    { mode: "chat-json", model, overflowRetryHeaders: { "X-Long": "true" } },
+    { mode: "heuristic", headers: { "X-Route": "a" } },
+  ]) assert.throws(() => parseConfig({ research: { decision: bad } }), /decision/, JSON.stringify(bad));
 });
 
 test("a caller's explicit request budget applies to provider-driven splits", async t => {
