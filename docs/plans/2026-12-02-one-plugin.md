@@ -1428,6 +1428,7 @@ git commit -m "pi-task-driven: tool-less writing roles return a program that bec
   - `tests/pi.integration.test.ts:277-292` (delete the `startReference` case);
   - `tests/task-driven.test.ts:45` (the four modes);
   - `tests/run.test.ts:24` (`mode: "pi-standard"`);
+  - `tests/reply-file.test.ts:8` imports `rawSystemPrompts` from `src/run-raw.ts` for the settings-file test (`:115-121`). Write the two prompts in as string literals, copied byte for byte from `src/run-raw.ts` before deleting it. That test is then the only guard of the finalizer's prompt bytes, because the side-by-side test goes with `tests/raw.test.ts`;
   - every import of `src/reference/` → `src/gvs5h/`.
 
 **Step 0: Gate. Stop if this prints anything.**
@@ -1833,6 +1834,8 @@ The owner, 2026-12-02: when something is still unsure after reading the paper an
    - with the research entry-routing setting, the task can go to one `standard` session, where run-raw.ts ran its single-budgeted loop;
    - the run no longer records `rawReplyProtocol`;
    - a program error is reported before a metadata error (only the reason text differs).
+   - the checkpoint ledger has no `solution.py` entry; the program is in the folder and its patch;
+   - the candidate is saved as `change.patch` (the patch of the reply file), where run-raw.ts saved `candidate/solution.py`.
    Matching these would need a parser and routing just for this setup, which goes against one codebase. The raw settings (`configs/lcb-task-driven-raw.json`) set no temperatures, under the owner's temperature decision, and the equivalence test adds run-raw.ts's 0.3/0.2 as a user would.
 
 ## Benchmark-side dependencies on the deleted modes (for the follow-up plan)
