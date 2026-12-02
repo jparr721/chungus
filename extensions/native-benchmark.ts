@@ -5,7 +5,6 @@ import { constants, existsSync } from "node:fs";
 import { access, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit } from "../research/round2/benchmark/swe-rebench-review.ts";
 import type { AuthContext } from "@earendil-works/pi-ai";
 
 // Resolve assets relative to this installed extension, never the model's or user's current directory.
@@ -40,42 +39,6 @@ export async function harborPython() {
     return interpreter;
   }
   throw new Error("Harbor is not installed on Pi's PATH");
-}
-
-/** Read the actual downloaded release, with no Docker, network or inference. */
-export async function inspectSweRebenchInventory(directory: string, cutoffs: Readonly<Record<string, string>> = {}) {
-  const relativeHelper = "research/round2/benchmark/swe_rebench.py";
-  const provenanceFile = "research/round2/benchmark/swe-rebench-2026-07-r4-provenance.json";
-  const scopeFile = "research/round2/benchmark/swe-rebench-control-cohort.json";
-  const workspaceFile = "research/round2/benchmark/swe-rebench-workspace-audit.json";
-  const root = benchmarkRoot(import.meta.dirname, [relativeHelper, provenanceFile, scopeFile, workspaceFile]);
-  const helper = join(root, relativeHelper);
-  const python = await harborPython();
-  const { stdout } = await promisify(execFile)(python, ["-B", helper, directory], {
-    env: preparationEnvironment(), timeout: 60_000, maxBuffer: 2 * 1024 * 1024, encoding: "utf8",
-  });
-  const provenance: unknown = JSON.parse(await readFile(join(root, provenanceFile), "utf8"));
-  const snapshot = checkReleaseIdentity(JSON.parse(stdout), provenance);
-  const tasks = snapshot.tasks as unknown[];
-
-  const bound = bindSweRebenchProvenance(snapshot, provenance, cutoffs);
-  const workspace = bindSweRebenchWorkspaceAudit(bound.snapshot, await readFile(join(root, workspaceFile)), await readFile(join(root, scopeFile)));
-  return { bytes: Buffer.from(JSON.stringify(workspace.snapshot), "utf8"), revision: snapshot.revision as string, tasks: tasks.length,
-    workspace: workspace.summary,
-    sourceTreeSha256: snapshot.sourceTreeSha256 as string, dateEligible: bound.dateEligible,
-    offlineDeclared: tasks.filter(task => obj(task, "Harbor task").offlineDeclared === true).length };
-}
-
-/** The inspected release must be the one its shipped provenance data describes: the same dataset, revision and
- * number of tasks, with an exact source tree digest. No Harbor version or task count is fixed in code. */
-export function checkReleaseIdentity(rawSnapshot: unknown, rawProvenance: unknown): Record<string, unknown> {
-  const snapshot = obj(rawSnapshot, "Harbor inventory"), provenance = obj(rawProvenance, "release provenance");
-  if (typeof snapshot.dataset !== "string" || snapshot.dataset !== provenance.dataset ||
-      typeof snapshot.revision !== "string" || snapshot.revision !== provenance.revision ||
-      !Array.isArray(snapshot.tasks) || !Array.isArray(provenance.tasks) || snapshot.tasks.length !== provenance.tasks.length ||
-      typeof snapshot.sourceTreeSha256 !== "string" || !/^[a-f0-9]{64}$/.test(snapshot.sourceTreeSha256))
-    throw new Error("Unexpected inspected SWE-rebench release identity");
-  return snapshot;
 }
 
 /** Pass no model keys, authentication material or arbitrary environment secrets to the preparation child. */
@@ -191,11 +154,6 @@ export async function runWithHarborDockerWatch<T>(signal: AbortSignal, run: (sig
 
 const DOCKER_UNAVAILABLE = "Docker is not accessible to the Pi process";
 
-function obj(value: unknown, what: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`Invalid ${what}`);
-  return value as Record<string, unknown>;
-}
-
 /** A run label safe in file names, Docker names and reports. */
 export function isVersionLabel(version: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(version);
@@ -234,10 +192,6 @@ export interface BenchmarkDescription {
   readonly release: string;
   /** Where the Pi commands create runs. */
   readonly runs: string;
-  /** The readiness review's folder, if the settings name one. */
-  readonly review: string | null;
-  /** Known training cutoffs by provider/id, for the readiness review. */
-  readonly cutoffs: Readonly<Record<string, string>>;
   readonly setups: readonly { readonly id: string; readonly decisionModel: DecisionModel | null }[];
   readonly tasks: number; readonly attempts: number; readonly parallel: number; readonly trials: number;
 }
@@ -268,34 +222,90 @@ export function benchmarkDescription(value: string): BenchmarkDescription {
         ? { mode, ...splitModel(model) } : undefined;
     return text(setup.id) && decisionModel !== undefined ? { id: setup.id, decisionModel } : undefined;
   }) : [];
-  const cutoffs = row.cutoffs && typeof row.cutoffs === "object" && !Array.isArray(row.cutoffs) ? row.cutoffs as Record<string, unknown> : undefined;
   const counts = [row.tasks, row.attempts, row.parallel, row.trials];
-  if (!text(row.benchmark) || !text(row.settings) || !text(row.release) || !text(row.runs) || !(row.review === null || text(row.review)) ||
-      !cutoffs || !Object.entries(cutoffs).every(([model, day]) => modelName.test(model) && text(day)) ||
+  if (!text(row.benchmark) || !text(row.settings) || !text(row.release) || !text(row.runs) ||
       !setups.length || setups.some(setup => setup === undefined) || !counts.every(positive) ||
       row.trials !== (row.tasks as number) * setups.length * (row.attempts as number))
     throw new Error("The benchmark runner did not describe the benchmark settings. Nothing started.");
   const [tasks, attempts, parallel, trials] = counts as number[];
   return { benchmark: row.benchmark as string, settings: row.settings as string, release: row.release as string, runs: row.runs as string,
-    review: row.review as string | null, cutoffs: cutoffs as Record<string, string>,
     setups: setups as { id: string; decisionModel: DecisionModel | null }[],
     tasks: tasks!, attempts: attempts!, parallel: parallel!, trials: trials! };
+}
+
+const RUNNER_ANSWER_SEC = 60;
+
+/** The error for a runner phase that failed: one line after `failure`, the runner's last error line or, when it was
+ * stopped for taking too long, that. */
+export function runnerFailure(failure: string, error: unknown): Error {
+  if ((error as { killed?: unknown }).killed === true)
+    return new Error(`${failure}: the runner did not answer within ${RUNNER_ANSWER_SEC} s`);
+  const last = String((error as { stderr?: unknown }).stderr ?? "").split("\n").filter(line => line.trim()).at(-1);
+  return new Error(`${failure}: ${textLine(last ?? (error instanceof Error ? error.message : String(error)))}`);
+}
+
+/** Run a runner phase that makes no model calls and writes nothing, and return its reply. It gets no keys. */
+async function askRunner(args: readonly string[], failure: string): Promise<string> {
+  const { root, script } = harborRunner();
+  const python = await harborPython();
+  try {
+    return (await promisify(execFile)(python, ["-B", script, ...args], { cwd: root, env: preparationEnvironment(),
+      timeout: RUNNER_ANSWER_SEC * 1000, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" })).stdout;
+  } catch (error) {
+    throw runnerFailure(failure, error);
+  }
 }
 
 /** Ask the runner what a benchmark settings file runs; `settings` undefined means the runner's defaults. The runner
  * is the one reader of benchmark settings. It makes no model calls and writes nothing. */
 export async function describeHarborBenchmark(settings?: string): Promise<BenchmarkDescription> {
-  const { root, script } = harborRunner();
-  const python = await harborPython();
-  let stdout: string;
-  try {
-    ({ stdout } = await promisify(execFile)(python, ["-B", script, "setups", ...(settings === undefined ? [] : ["--settings", settings])],
-      { cwd: root, env: preparationEnvironment(), timeout: 60_000, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" }));
-  } catch (error) {
-    const last = String((error as { stderr?: unknown }).stderr ?? "").split("\n").filter(line => line.trim()).at(-1);
-    throw new Error(`The benchmark settings were refused: ${textLine(last ?? (error instanceof Error ? error.message : String(error)))}`);
-  }
-  return benchmarkDescription(stdout);
+  return benchmarkDescription(await askRunner(["setups", ...(settings === undefined ? [] : ["--settings", settings])],
+    "The benchmark settings were refused"));
+}
+
+/** The runner's readiness review (`harbor_benchmark.py review`): the release checked against its inventory and cohort,
+ * the cohort tasks published after the model's training cutoff in the settings, and a prepared run's controls. */
+export interface BenchmarkReview {
+  readonly benchmark: string; readonly settings: string; readonly dataset: string; readonly revision: string;
+  readonly tasks: number;
+  /** The model reviewed, as provider/id, and its training cutoff from the settings (null when they give none). */
+  readonly model: string; readonly cutoff: string | null;
+  /** How many cohort tasks with known dates were published after the cutoff, and which were not; null without a cutoff. */
+  readonly afterCutoff: number | null; readonly notAfterCutoff: readonly string[] | null;
+  /** The cohort tasks without a known publication date: neither after nor before any cutoff. */
+  readonly dateUnknown: readonly string[];
+  readonly notes: readonly string[];
+  /** A prepared run's controls: how many of its tasks passed them. */
+  readonly controls?: { readonly tasks: number; readonly eligible: number };
+}
+
+const upTo = (value: unknown, most: unknown): value is number =>
+  Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= (most as number);
+const texts = (value: unknown): value is string[] => Array.isArray(value) && value.every(text);
+
+/** Check the runner's `review` reply. */
+export function benchmarkReview(value: string): BenchmarkReview {
+  const row = reply(value);
+  const controls = row.controls === undefined ? undefined
+    : row.controls !== null && typeof row.controls === "object" ? row.controls as Record<string, unknown> : {};
+  const cutoff = row.cutoff === null ? row.afterCutoff === null && row.notAfterCutoff === null
+    : text(row.cutoff) && upTo(row.afterCutoff, row.tasks) && texts(row.notAfterCutoff);
+  if (!text(row.benchmark) || !text(row.settings) || !text(row.dataset) || !text(row.revision) || !positive(row.tasks) ||
+      !text(row.model) || !modelName.test(row.model) || !cutoff || !texts(row.dateUnknown) || !texts(row.notes) ||
+      (controls !== undefined && (!positive(controls.tasks) || !upTo(controls.eligible, controls.tasks))))
+    throw new Error("The benchmark runner did not report a review.");
+  return { benchmark: row.benchmark as string, settings: row.settings as string, dataset: row.dataset as string,
+    revision: row.revision as string, tasks: row.tasks as number, model: row.model as string, cutoff: row.cutoff as string | null,
+    afterCutoff: row.afterCutoff as number | null, notAfterCutoff: row.notAfterCutoff as string[] | null,
+    dateUnknown: row.dateUnknown as string[], notes: row.notes as string[],
+    ...(controls === undefined ? {} : { controls: { tasks: controls.tasks as number, eligible: controls.eligible as number } }) };
+}
+
+/** The runner's readiness review: data only, no model calls. `settings` undefined means the runner's defaults; `output`
+ * is a prepared run whose controls to report. */
+export async function reviewHarborBenchmark(settings: string | undefined, model: string, output?: string): Promise<BenchmarkReview> {
+  return benchmarkReview(await askRunner(["review", ...(settings === undefined ? [] : ["--settings", settings]), "--model", model,
+    ...(output === undefined ? [] : ["--output", output])], "The benchmark review failed"));
 }
 
 /** Each decision model the setups use, listed once. */

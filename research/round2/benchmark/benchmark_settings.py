@@ -3,8 +3,8 @@
 A benchmark settings file names its benchmark kind (`benchmark`; without one, swe-rebench). The kind's shipped
 data file holds the defaults (`harbor-benchmark.json` for swe-rebench), and the settings file overrides any of
 their top-level values; a relative path resolves against the file that names it. The run plan records the
-values used and the hash of each file they came from. `runs`, `review` and `cutoffs` are read only by the Pi
-commands, through the `setups` phase: where they create runs, and the readiness review's folder and training cutoffs.
+values used and the hash of each file they came from. `runs` is read only by the Pi commands, through the `setups`
+phase: where they create runs. `cutoffs` (training cutoffs by provider/id) is read only by the review phase.
 """
 from datetime import date
 import hashlib
@@ -16,12 +16,12 @@ HERE = Path(__file__).resolve().parent
 # Each benchmark kind's shipped defaults; a settings file names its kind and overrides any value.
 DEFAULTS = {"swe-rebench": HERE / "harbor-benchmark.json"}
 PATHS = ("release", "releaseInventory", "cohort", "runs")
-COMMON = ("benchmark", *PATHS, "review", "tasks", "attempts", "parallel", "taskTimeLimits", "setupHosts", "prices",
-          "cutoffs", "setups")
+COMMON = ("benchmark", *PATHS, "tasks", "attempts", "parallel", "taskTimeLimits", "setupHosts", "prices", "cutoffs",
+          "setups")
 # The settings only one kind reads.
 KIND_KEYS = {"swe-rebench": ()}
 # Settings that do not change what a run executes (where runs are created, training cutoffs), so a run plan does not record them.
-UNRECORDED = ("runs", "review", "cutoffs")
+UNRECORDED = ("runs", "cutoffs")
 PRICE_PARTS = ("input", "output", "cacheRead", "cacheWrite")
 HOST = re.compile(r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
 MODEL = re.compile(r"[^/\s]+/\S+")
@@ -69,7 +69,7 @@ def _apply(settings, raw, base, keys):
     if unknown:
         raise ValueError(f"Unknown benchmark setting {unknown[0]}")
     for key, value in raw.items():
-        if key in PATHS or (key == "review" and value is not None):
+        if key in PATHS:
             settings[key] = _path(value, base, key)
         elif key == "setups":
             if not isinstance(value, list) or not value:

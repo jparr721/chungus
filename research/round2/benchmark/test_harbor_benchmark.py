@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -765,6 +766,124 @@ class ControlsAndResumeTest(unittest.TestCase):
                                   **FROZEN_SELECTION})
 
 
+def chatty_source(rows, dates=None):
+    """A benchmark kind that prints progress to stdout while it reads its data, as a dataset download does."""
+    def load(settings, fetch):
+        print("Using validated pinned dataset cache.")
+        return {"dataset": "d", "revision": "r", "rows": [{"id": row} for row in rows]}
+
+    def cohort_ids(settings):
+        print("Reading the cohort.")
+        return list(rows)
+    return SimpleNamespace(load=load, cohort_ids=cohort_ids,
+                           published=lambda found: dates or {row: ["2026-05-20", "2026-05-21"] for row in rows})
+
+
+class ReviewTest(unittest.TestCase):
+    def test_review_reads_cutoffs_and_dates_from_data_and_never_refuses_a_missing_cutoff(self):
+        fetched = []
+        source = SimpleNamespace(load=lambda settings, fetch: fetched.append(fetch) or {"dataset": "d", "revision": "r",
+                                                                                        "rows": [{"id": t} for t in "abcd"]},
+                                 published=lambda found: {"a": ["2026-05-20", "2026-05-21"], "b": ["2026-05-01", "2026-05-02"],
+                                                          "c": [None, "2026-05-20"], "d": []})
+        settings = {"benchmark": "fixture", "cutoffs": {"acme/big": "2026-05-10"}, "file": "s.json"}
+        with mock.patch.dict(harbor_benchmark.SOURCES, {"fixture": source}), \
+             mock.patch("harbor_benchmark.load_settings", return_value=settings):
+            known = harbor_benchmark.review(None, "acme/big")
+            unknown = harbor_benchmark.review(None, "acme/other")
+        self.assertEqual(fetched, [False, False], "the review downloads nothing")
+        # A task without a known issue or fix date is neither after nor before the cutoff.
+        self.assertEqual((known["tasks"], known["afterCutoff"], known["notAfterCutoff"], known["dateUnknown"]),
+                         (4, 1, ["b"], ["c", "d"]))
+        self.assertEqual((known["benchmark"], known["dataset"], known["revision"], known["cutoff"], known["notes"]),
+                         ("fixture", "d", "r", "2026-05-10", []))
+        self.assertEqual((unknown["afterCutoff"], unknown["notAfterCutoff"], unknown["dateUnknown"]), (None, None, ["c", "d"]))
+        self.assertRegex(unknown["notes"][0], "No training cutoff for acme/other")
+        self.assertNotIn("controls", known)
+
+    def test_progress_a_kind_prints_while_reading_its_data_does_not_reach_a_json_reply(self):
+        settings = {"benchmark": "fixture", "cutoffs": {}, "file": "s.json", "release": "/release", "runs": "/runs",
+                    "attempts": 1, "parallel": 1, "setups": [{"agent": "pi"}]}
+        for phase in (["review", "--model", "acme/big"], ["setups"]):
+            with self.subTest(phase=phase[0]), mock.patch.dict(harbor_benchmark.SOURCES, {"fixture": chatty_source(["a"])}), \
+                 mock.patch("harbor_benchmark.load_settings", return_value=settings), \
+                 mock.patch("sys.argv", ["harbor_benchmark.py", *phase]), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO) as out, mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                harbor_benchmark.main()
+                self.assertEqual(json.loads(out.getvalue())["benchmark"], "fixture")
+                self.assertRegex(err.getvalue(), "Using validated pinned dataset cache|Reading the cohort")
+
+    def prepared(self, root, model="acme/big", identity="frozen", built=True, kind="fixture", cohort="cohort.json", **source):
+        """Review a fixture run (three tasks, one passing its controls) that was prepared from /elsewhere/bench.json for the
+        fixture kind's release d r and cohort.json; `kind`, `cohort` and `source` change what the review or the plan says.
+        Chungus here is a fixture package, built unless `built` is false, whose fingerprint is `identity`."""
+        package = root / "chungus"
+        shutil.rmtree(package, ignore_errors=True)
+        if built:
+            (package / harbor_benchmark.BUILT_CLI).parent.mkdir(parents=True)
+            (package / harbor_benchmark.BUILT_CLI).write_text("cli")
+        (root / "cohort.json").write_text('{"tasks": []}')
+        write_plan(root, plan_fixture(root, benchmark="fixture", settings={"file": "/elsewhere/bench.json"},
+                                      source={"dataset": "d", "revision": "r", **source,
+                                              "cohort": {"path": str(root / "cohort.json"),
+                                                         "sha256": sha((root / "cohort.json").read_bytes())}}))
+        settings = {"benchmark": kind, "cutoffs": {model: "2026-05-10"}, "file": "s.json", "cohort": str(root / cohort)}
+        with mock.patch.dict(harbor_benchmark.SOURCES, {kind: chatty_source([f"task-{i}" for i in range(3)])}), \
+             mock.patch("harbor_benchmark.load_settings", return_value=settings), \
+             mock.patch("harbor_benchmark.implementation_identity", return_value=identity), \
+             mock.patch("harbor_benchmark.ROOT", package), mock.patch("sys.stdout", new_callable=io.StringIO):
+            return harbor_benchmark.review(None, model, root)
+
+    def test_review_of_a_prepared_run_reports_how_its_controls_graded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            write_control_fixture(root, plan_fixture(root))
+            reviewed = self.prepared(root)
+            self.assertEqual((reviewed["tasks"], reviewed["controls"], reviewed["notes"]), (3, {"tasks": 3, "eligible": 1}, []))
+            other = self.prepared(root, model="acme/other")
+            self.assertEqual((other["controls"], other["notes"]),
+                             ({"tasks": 3, "eligible": 1}, [f"{root} was prepared with acme/big, not acme/other."]))
+            # A run prepared by other code can still be reviewed; only live and resume refuse it.
+            changed = self.prepared(root, identity="other")
+            self.assertEqual((changed["controls"], changed["notes"]), ({"tasks": 3, "eligible": 1},
+                             ["Chungus changed since this run was prepared; live and resume will refuse it."]))
+            unbuilt = self.prepared(root, built=False)
+            self.assertEqual((unbuilt["controls"], unbuilt["notes"]), ({"tasks": 3, "eligible": 1},
+                             ["Chungus is not built here, so whether it changed since this run was prepared is unknown."]))
+            (root / "controls.json").unlink()
+            pending = self.prepared(root)
+            self.assertNotIn("controls", pending)
+            self.assertEqual(pending["notes"], [f"The controls of {root} have not finished; run /chungus benchmark resume {root}."])
+
+    def test_review_refuses_a_run_prepared_from_other_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "other-cohort.json").write_text('{"tasks": ["x"]}')
+            for changes in ({"kind": "other-kind"}, {"cohort": "other-cohort.json"}, {"dataset": "other"}, {"revision": "r2"}):
+                revision = changes.get("revision", "r")
+                refusal = f"{root} was prepared from /elsewhere/bench.json (fixture {revision}); review it with --settings that file"
+                with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "^" + re.escape(refusal) + "$"):
+                    self.prepared(root, **changes)
+
+    def test_review_refuses_a_folder_that_is_not_a_prepared_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            settings = {"benchmark": "fixture", "cutoffs": {}, "file": "s.json", "cohort": str(root / "cohort.json")}
+            with mock.patch.dict(harbor_benchmark.SOURCES, {"fixture": chatty_source(["a"])}), \
+                 mock.patch("harbor_benchmark.load_settings", return_value=settings), mock.patch("sys.stdout", new_callable=io.StringIO), \
+                 self.assertRaisesRegex(ValueError, "^" + re.escape(f"{root} is not a prepared benchmark run") + "$"):
+                harbor_benchmark.review(None, "acme/big", root)
+
+    def test_review_takes_its_settings_model_and_run_from_the_command_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            argv = ["harbor_benchmark.py", "review", "--settings", "s.json", "--model", "acme/big", "--output", directory]
+            with mock.patch("harbor_benchmark.review", return_value={"benchmark": "fixture"}) as review, \
+                 mock.patch("sys.argv", argv), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                harbor_benchmark.main()
+        self.assertEqual(review.call_args.args, (Path("s.json"), "acme/big", Path(directory).resolve()))
+        self.assertEqual(json.loads(out.getvalue()), {"benchmark": "fixture"})
+
+
 class CommandLineTest(unittest.TestCase):
     def test_setups_lists_what_a_settings_file_would_run_without_preparing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -776,7 +895,7 @@ class CommandLineTest(unittest.TestCase):
                 "decision": {"mode": "chat-json", "model": {"provider": "ranker", "id": "small"}}}}))
             settings = root / "bench.json"
             settings.write_text(json.dumps({"cohort": "cohort.json", "attempts": 1, "tasks": ["b"], "release": "release",
-                                            "runs": "runs", "review": "reviewed", "cutoffs": {"acme/big": "2026-05-18"},
+                                            "runs": "runs", "cutoffs": {"acme/big": "2026-05-18"},
                                             "setups": [{"agent": "pi"}, {"mode": "pi-gvs5h", "settings": "s.json"}]}))
             with mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
                  mock.patch("sys.argv", ["harbor_benchmark.py", "setups", "--settings", str(settings)]):
@@ -788,10 +907,23 @@ class CommandLineTest(unittest.TestCase):
         self.assertEqual([(s["decisionModel"], s["decisionMode"]) for s in described["setups"]],
                          [(None, None), ("ranker/small", "chat-json")])
         self.assertEqual((described["decisionModels"], described["tasks"], described["trials"]), (["ranker/small"], 1, 2))
-        # What the Pi commands read: where runs go, the release, and the readiness review's folder and cutoffs.
-        self.assertEqual((described["settings"], described["release"], described["runs"], described["review"]),
-                         (str(settings), str(root / "release"), str(root / "runs"), str(root / "reviewed")))
-        self.assertEqual(described["cutoffs"], {"acme/big": "2026-05-18"})
+        # What the Pi commands read: where runs go and the release. The review phase reads the cutoffs itself.
+        self.assertEqual((described["settings"], described["release"], described["runs"]),
+                         (str(settings), str(root / "release"), str(root / "runs")))
+        self.assertEqual({"review", "cutoffs"} & described.keys(), set())
+
+    def test_a_folder_that_is_not_a_prepared_run_is_refused_in_one_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory).resolve()
+            (folder / "file").write_text("not a folder")
+            for phase in ("resume", "report", "cleanup"):
+                for output in (folder, folder / "file"):
+                    with self.subTest(phase=phase, output=output.name), \
+                         mock.patch("sys.argv", ["harbor_benchmark.py", phase, "--output", str(output)]), \
+                         mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                        with self.assertRaises(SystemExit) as stop:
+                            harbor_benchmark.main()
+                        self.assertEqual((stop.exception.code, err.getvalue()), (1, f"{output} is not a prepared benchmark run\n"))
 
     def test_a_refused_choice_is_one_line_on_stderr_with_exit_status_1(self):
         with tempfile.TemporaryDirectory() as directory:

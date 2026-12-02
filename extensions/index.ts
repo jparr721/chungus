@@ -5,10 +5,9 @@ import { locateRun, startChungus } from "../src/application.ts";
 import type { RunHandle } from "../src/run.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import { cancelRun, inspectRun, readStatus } from "../src/storage/runs.ts";
-import { BENCHMARK_SETTINGS_FILE, benchmarkSettingsFile, decisionModelsOf, describeHarborBenchmark, frozenKeys, inspectSweRebenchInventory,
-  isVersionLabel, resolveHarborSelection, resumeNativeHarborBenchmark, startNativeHarborBenchmark } from "./native-benchmark.ts";
-import type { HarborBenchmarkHandle } from "./native-benchmark.ts";
-import { reviewSweRebenchDirectory } from "../research/round2/benchmark/swe-rebench-review.ts";
+import { BENCHMARK_SETTINGS_FILE, benchmarkSettingsFile, decisionModelsOf, describeHarborBenchmark, frozenKeys, isVersionLabel,
+  resolveHarborSelection, resumeNativeHarborBenchmark, reviewHarborBenchmark, startNativeHarborBenchmark } from "./native-benchmark.ts";
+import type { BenchmarkReview, HarborBenchmarkHandle } from "./native-benchmark.ts";
 
 function wordsOf(input: string): string[] {
   const pattern = /(?:[^\s"'\\]+|\\.|"[^"]*"|'[^']*')+/g;
@@ -16,6 +15,17 @@ function wordsOf(input: string): string[] {
   return (input.match(pattern) ?? []).map((word) =>
     word.replace(/"([^"]*)"|'([^']*)'|\\(.)/g, (_token, double?: string, single?: string, escaped?: string) =>
       double ?? single ?? escaped ?? ""));
+}
+
+/** One block: the release and its task count, the tasks published after the model's training cutoff (or why none was
+ * checked) and those without a known publication date, and a prepared run's controls. */
+function reviewNotice(review: BenchmarkReview): string {
+  const after = review.cutoff === null ? ""
+    : `; ${review.afterCutoff}/${review.tasks} published after ${review.model}'s cutoff ${review.cutoff}`;
+  const unknown = review.dateUnknown.length ? `; ${review.dateUnknown.length} without a known publication date` : "";
+  return [`${review.benchmark} ${review.revision}: ${review.tasks} tasks${after}${unknown}`, ...review.notes,
+    ...(review.controls ? [`controls: ${review.controls.eligible}/${review.controls.tasks} pass`] : []),
+    "No model calls were made."].join("\n");
 }
 
 function argumentsOf(input: string): { args: string[]; task?: string } {
@@ -26,11 +36,11 @@ function argumentsOf(input: string): { args: string[]; task?: string } {
   return { args: wordsOf(flags), ...(separator < 0 ? {} : { task: text.slice(separator + 4) }) };
 }
 
-export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebench?: typeof inspectSweRebenchInventory;
+export default function chungus(pi: ExtensionAPI, dependencies: {
   startBenchmarkFull?: typeof startNativeHarborBenchmark;
   startBenchmarkResume?: typeof resumeNativeHarborBenchmark;
   describeBenchmark?: typeof describeHarborBenchmark;
-  reviewSweRebench?: typeof reviewSweRebenchDirectory } = {}): void {
+  reviewBenchmark?: typeof reviewHarborBenchmark } = {}): void {
   const describeBenchmark = dependencies.describeBenchmark ?? describeHarborBenchmark;
   let active: RunHandle | undefined;
   let recent: RunHandle | undefined;
@@ -133,12 +143,6 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
 
   function defaultVersion() { return "chungus-" + new Date().toISOString().replace(/[:.]/g, "-"); }
 
-  /** What the runner says the benchmark settings run, for a command that takes only `[--settings FILE]`. */
-  function describeSettings(args: string, ctx: ExtensionCommandContext) {
-    const { values } = parseArgs({ args: wordsOf(args), options: { settings: { type: "string" } }, strict: true });
-    return describeBenchmark(benchmarkSettingsFile(ctx.cwd, values.settings));
-  }
-
   /** Every task × every setup in the benchmark settings × attempts, all with the model selected in Pi. With
    * `controlsOnly`, the run is prepared and only its no-model controls run; resume continues it with the paid trials. */
   async function startFullBenchmark(args: string, ctx: ExtensionCommandContext, { controlsOnly }: { controlsOnly?: true } = {}) {
@@ -215,49 +219,32 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
     });
   }
 
+  /** The runner's readiness review with the model selected in Pi: data only, no model calls and no keys. With DIR, it
+   * also reports how that prepared run's controls graded. */
+  async function reviewBenchmark(args: string, ctx: ExtensionCommandContext) {
+    const chosen = selectedModel(ctx);
+    if (!chosen) return;
+    starting = true;
+    try {
+      const { values, positionals } = parseArgs({ args: wordsOf(args), options: { settings: { type: "string" } },
+        strict: true, allowPositionals: true });
+      if (positionals.length > 1) throw new Error("Use /chungus benchmark review [DIR] [--settings FILE]");
+      const model = `${chosen.model.provider}/${chosen.model.id}`;
+      const review = await (dependencies.reviewBenchmark ?? reviewHarborBenchmark)(benchmarkSettingsFile(ctx.cwd, values.settings), model,
+        positionals[0] === undefined ? undefined : resolve(ctx.cwd, positionals[0]));
+      if (!shutdown) ctx.ui.notify(reviewNotice(review), "info");
+    } catch (error) {
+      if (!shutdown) ctx.ui.notify(`${error instanceof Error ? error.message : "The benchmark review failed"}\nNo model calls were made.`, "warning");
+    } finally { starting = false; }
+  }
+
   async function startBenchmark(raw: string, ctx: ExtensionCommandContext) {
     if (active || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
     const [word = "", rest = ""] = raw.trim().split(/\s+(.*)/s);
     if (word === "full") return startFullBenchmark(rest, ctx);
     if (word === "controls") return startFullBenchmark(rest, ctx, { controlsOnly: true });
     if (word === "resume") return resumeFullBenchmark(rest, ctx);
-    if (raw.trim() === "swe-rebench" || raw.trim().startsWith("swe-rebench --")) {
-      if (!ctx.hasUI || !ctx.model) { ctx.ui.notify("Select the study model in Pi first.", "warning"); return; }
-      const model = ctx.model;
-      starting = true;
-      let inspected: Awaited<ReturnType<typeof inspectSweRebenchInventory>> | undefined;
-      const summary = (inspection: NonNullable<typeof inspected>) => `Inspected ${inspection.tasks} real tasks (${inspection.offlineDeclared} declared offline-compatible, ` +
-        `${inspection.dateEligible[`${model.provider}/${model.id}`] ?? "unknown"} date-eligible for this model) in ${inspection.revision}; ` +
-        `${inspection.workspace.metadataCompatible}/${inspection.workspace.controlCandidates} control tasks pass workspace metadata checks ` +
-        `(${inspection.workspace.compatibleRepositories} distinct repositories)`;
-      try {
-        const described = await describeSettings(raw.trim().slice("swe-rebench".length), ctx);
-        inspected = await (dependencies.inspectSweRebench ?? inspectSweRebenchInventory)(described.release, described.cutoffs);
-        if (shutdown) return;
-        if (described.review === null) {
-          ctx.ui.notify(`SWE-rebench blocked: ${summary(inspected)}. There is no review folder in the benchmark settings (review), ` +
-            "so no cohort review or control receipts were checked. No paid attempts started.", "warning");
-          return;
-        }
-        // The training cutoff comes from the benchmark settings; without one the review says so.
-        const cutoff = described.cutoffs[`${model.provider}/${model.id}`];
-        const result = await (dependencies.reviewSweRebench ?? reviewSweRebenchDirectory)(described.review, {
-          provider: model.provider, id: model.id, thinkingLevel: ctx.thinkingLevel ?? pi.getThinkingLevel(),
-          ...(cutoff === undefined ? {} : { cutoff }),
-        }, inspected.bytes);
-        ctx.ui.notify(`SWE-rebench ${inspected.revision}: ${result.eligible.length}/${result.publishedTasks} eligible, ${result.attempts} planned attempts, nominal ${result.nominalUsd.toFixed(2)}.\n` +
-          `${inspected.workspace.metadataCompatible}/${inspected.workspace.controlCandidates} control tasks pass workspace metadata checks.\n` +
-          (result.blockers.length ? result.blockers.join("\n") + "\n" : "") +
-          (result.notes.length ? result.notes.join("\n") + "\n" : "") +
-          "Readiness review only: independent evaluator integration must be verified before live execution. No paid attempts started.", "warning");
-      } catch (error) {
-        const reason = inspected && (error as NodeJS.ErrnoException).code === "ENOENT"
-          ? `${summary(inspected)}. A bound cohort review and official control receipts are still missing`
-          : error instanceof Error ? error.message : "Review failed";
-        ctx.ui.notify(`SWE-rebench blocked: ${reason}. No paid attempts started.`, "warning");
-      } finally { starting = false; }
-      return;
-    }
+    if (word === "review") return reviewBenchmark(rest, ctx);
     ctx.ui.notify("Use /chungus benchmark full|controls|resume|review [--settings FILE]. The settings file says which benchmark runs.", "info");
   }
 
@@ -270,7 +257,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
       if (!raw.trim()) {
         ctx.ui.notify("For a benchmark, run /chungus benchmark full [--settings FILE]; the settings file says which benchmark runs.\n" +
           "For only its no-model controls, run /chungus benchmark controls; to continue either, run /chungus benchmark resume [DIR].\n" +
-          "For the readiness review, run /chungus benchmark swe-rebench.\n" +
+          "For the readiness review (data only, no model calls), run /chungus benchmark review [DIR] [--settings FILE].\n" +
           "For a repository task, run /chungus TASK, or /chungus --mode MODE --config FILE -- TASK.\n" +
           "Without a settings file (--config, $CHUNGUS_CONFIG or .chungus.json) Chungus may edit any file and runs no checks.\n" +
           "For a reference task, run /chungus --mode gvs5h-v2 --task-file FILE.", "info");

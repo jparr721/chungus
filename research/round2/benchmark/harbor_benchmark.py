@@ -14,15 +14,18 @@ Phases:
   resume   --output DIR                         what a live run would still do, and the frozen selection; changes nothing
   report   --output DIR                         rewrite summary.json, trials.json and report.html
   cleanup  --output DIR                         remove this run's leftover Docker containers and networks
+  review   --model PROVIDER/ID [--settings FILE] [--output DIR]
+           readiness from data only: the release against its inventory and cohort, publication dates against the
+           model's training cutoff in the settings, and a prepared run's controls; nothing is written
 
-Preparation and the controls make no model calls. Live trials run only on tasks whose controls pass (the
+Preparation, the review and the controls make no model calls. Live trials run only on tasks whose controls pass (the
 untouched task scores 0 and its reference solution scores 1), and only with --confirm-live. A trial Harbor
 finished is final unless it failed on the model provider; resume runs those again. After a provider failure, live
 starts no further trials. Keys are read by name from the environment of the live phase and are never written anywhere.
 """
 import argparse
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -35,6 +38,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 from uuid import uuid4
 import warnings
 
@@ -52,7 +56,9 @@ import swe_rebench
 
 ROOT = Path(__file__).resolve().parents[3]
 BENCHMARK = ROOT / "research/round2/benchmark"
-PHASES = ("setups", "prepare", "controls", "live", "resume", "report", "cleanup")
+# The built Chungus command, relative to the package root: every Chungus trial runs it.
+BUILT_CLI = "dist/src/cli.js"
+PHASES = ("setups", "prepare", "controls", "live", "resume", "report", "cleanup", "review")
 # Each benchmark kind's module. The runner reads a kind only through these four functions:
 #   cohort_ids(settings) -> the cohort's task IDs in order, after the settings' `tasks` filter (unknown IDs refused);
 #   load(settings, fetch) -> {"dataset", "revision", "rows", ...}: the checked source. Every row has an `id`, the task
@@ -61,7 +67,7 @@ PHASES = ("setups", "prepare", "controls", "live", "resume", "report", "cleanup"
 #       entry: id, baseCommit, instructionSha256, agentTimeoutSec, taskName, taskChecksum, reference (the task has a
 #       reference solution for the oracle control) and answerFile (the workspace file holding an agent's answer, or
 #       None). The runner adds taskTreeSha256 and package;
-#   published(source) -> each cohort task's source publication dates (YYYY-MM-DD).
+#   published(source) -> each cohort task's source publication dates (YYYY-MM-DD, or None when unknown).
 SOURCES = {"swe-rebench": swe_rebench}
 # Harbor agent and the name its receipts carry, for each kind of setup.
 AGENTS = {"pi": ("harbor_agent:NativePi", "pi"), "chungus": ("harbor_agent:ChungusPi", "chungus")}
@@ -96,7 +102,7 @@ def runner_sources():
 
 def implementation_identity(root):
     """Every built Chungus file, its lockfile, the runner's sources and the installed Harbor. Resume needs the same."""
-    if not (root / "dist/src/cli.js").is_file():
+    if not (root / BUILT_CLI).is_file():
         raise ValueError("Build Chungus first (npm run build)")
     files = sorted(path for path in (root / "dist/src").rglob("*") if path.is_file() and not hidden(path, root / "dist/src"))
     entries = [[p.relative_to(root).as_posix(), file_sha256(p)] for p in files]
@@ -134,13 +140,11 @@ def check_selection(model, thinking, allowed_hosts, key_env, decision_key_env, d
 
 def describe_setups(settings_path=None):
     """What a settings file would run, without preparing anything. The Pi commands read every benchmark setting they
-    use from this: model hosts from the decision models, the release, where runs go, and the readiness review's
-    folder and training cutoffs."""
+    use from this: model hosts from the decision models, the release, and where runs go."""
     settings = load_settings(settings_path)
     setups = resolve_setups(settings)
     tasks = SOURCES[settings["benchmark"]].cohort_ids(settings)
     return {"benchmark": settings["benchmark"], "settings": settings["file"], "release": settings["release"], "runs": settings["runs"],
-            "review": settings["review"], "cutoffs": settings["cutoffs"],
             "setups": [{key: setup[key] for key in ("id", "agent", "mode", "settings", "decisionModel", "decisionMode")}
                        for setup in setups],
             "decisionModels": sorted({s["decisionModel"] for s in setups if s["decisionModel"]}),
@@ -184,7 +188,7 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
                 raise ValueError(f"Settings file changed while preparing: {setup['settings']}")
             entry["settingsFile"] = copy.relative_to(output).as_posix()
         if setup["agent"] == "chungus":
-            entry["command"] = chungus_argv(model, thinking, setup["mode"], cli="dist/src/cli.js", task_file="TASK_FILE",
+            entry["command"] = chungus_argv(model, thinking, setup["mode"], cli=BUILT_CLI, task_file="TASK_FILE",
                                             repo="REPOSITORY", settings=None if setup["settings"] is None else "SETTINGS_FILE",
                                             output="OUTPUT")
         frozen.append(entry)
@@ -206,11 +210,31 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
     return plan
 
 
-def load_plan(output):
-    plan = json.loads((output / "plan.json").read_text())
-    if plan.get("schemaVersion") != 3:
+def open_plan(output):
+    """A prepared run's plan file, opened for reading."""
+    try:
+        return (output / "plan.json").open("rb")
+    except (FileNotFoundError, NotADirectoryError):
+        raise ValueError(f"{output} is not a prepared benchmark run") from None
+
+
+def read_plan(output):
+    """A prepared run's plan, in this runner's format; the run may have been prepared by other code."""
+    with open_plan(output) as handle:
+        plan = json.loads(handle.read())
+    if not isinstance(plan, dict) or plan.get("schemaVersion") != 3:
         raise ValueError("This run was prepared by a different runner; prepare a new run")
-    if implementation_identity(ROOT) != plan["implementationSha256"]:
+    return plan
+
+
+def same_implementation(plan):
+    return implementation_identity(ROOT) == plan["implementationSha256"]
+
+
+def load_plan(output):
+    """A prepared run's plan, when the code that prepared it is the code here: what controls, live and resume need."""
+    plan = read_plan(output)
+    if not same_implementation(plan):
         raise ValueError("The implementation changed since preparation; prepare a new run")
     return plan
 
@@ -719,6 +743,50 @@ def resume_plan(output):
     return {**result, "remaining": sum(1 for _ in work_items(output, plan, eligible))}
 
 
+def review(settings_path, model, output=None):
+    """Readiness from data only: the release matches its inventory and cohort (the same check prepare makes), which
+    cohort tasks were published after the model's training cutoff in the settings, and how a prepared run (`output`,
+    prepared from the same release and cohort) graded in its controls. Makes no model calls, downloads nothing and
+    writes nothing."""
+    settings = load_settings(settings_path)
+    source = SOURCES[settings["benchmark"]]
+    found = source.load(settings, fetch=False)
+    cutoff = settings["cutoffs"].get(model)
+    dates = source.published(found)
+    # A task with a missing date is neither after nor before the cutoff: it is listed as unknown.
+    unknown = sorted(task for task, days in dates.items() if not days or None in days)
+    known = {task: days for task, days in dates.items() if task not in unknown}
+    after = sorted(task for task, days in known.items() if cutoff is not None and min(days) > cutoff)
+    result = {"benchmark": settings["benchmark"], "settings": settings["file"], "dataset": found["dataset"],
+              "revision": found["revision"], "tasks": len(found["rows"]), "model": model, "cutoff": cutoff,
+              "afterCutoff": None if cutoff is None else len(after),
+              "notAfterCutoff": None if cutoff is None else sorted(set(known) - set(after)), "dateUnknown": unknown,
+              "notes": []}
+    if cutoff is None:
+        result["notes"].append(f"No training cutoff for {model} in the benchmark settings (cutoffs); "
+                               "no task was checked against one.")
+    if output is not None:
+        plan = read_plan(output)
+        # The run must come from the same release and cohort. The settings file's own hash is not compared: it also
+        # holds the cutoffs, which a run does not record.
+        if (plan["benchmark"], plan["source"]["dataset"], plan["source"]["revision"], plan["source"]["cohort"]["sha256"]) != (
+                settings["benchmark"], found["dataset"], found["revision"], file_sha256(settings["cohort"])):
+            raise ValueError(f"{output} was prepared from {plan['settings']['file']} ({plan['benchmark']} "
+                             f"{plan['source']['revision']}); review it with --settings that file")
+        if plan["model"] != model:
+            result["notes"].append(f"{output} was prepared with {plan['model']}, not {model}.")
+        if not (ROOT / BUILT_CLI).is_file():
+            result["notes"].append("Chungus is not built here, so whether it changed since this run was prepared is unknown.")
+        elif not same_implementation(plan):
+            result["notes"].append("Chungus changed since this run was prepared; live and resume will refuse it.")
+        if (output / "controls.json").is_file():
+            controls = read_controls(output, plan)
+            result["controls"] = {"tasks": len(controls), "eligible": sum(entry["eligible"] for entry in controls.values())}
+        else:
+            result["notes"].append(f"The controls of {output} have not finished; run /chungus benchmark resume {output}.")
+    return result
+
+
 def require_keys(plan):
     names = [plan["keyEnv"]]
     if any(setup["decisionModel"] for setup in plan["setups"]):
@@ -782,7 +850,7 @@ async def run_live(output, parallel):
 @contextmanager
 def inactive_run(output):
     # The frozen plan also serves as an advisory lock, released on process exit.
-    with (output / "plan.json").open("rb") as plan:
+    with open_plan(output) as plan:
         try:
             fcntl.flock(plan, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -826,6 +894,10 @@ def parser():
             phase.add_argument("--confirm-live", action="store_true", help="Explicitly approve paid model calls")
     for name in ("resume", "report", "cleanup"):
         phases.add_parser(name).add_argument("--output", required=True, type=Path)
+    review_phase = phases.add_parser("review", help="Readiness from data only; no model calls, nothing written")
+    review_phase.add_argument("--settings", type=Path, help="Benchmark settings file (default: harbor-benchmark.json)")
+    review_phase.add_argument("--model", required=True, help="provider/id, whose training cutoff the settings may give")
+    review_phase.add_argument("--output", type=Path, help="A prepared run whose controls to report")
     return parser
 
 
@@ -838,11 +910,22 @@ def main():
         arguments.exit(1, f"{error}\n")
 
 
+def json_reply(work):
+    """Print work()'s result as the phase's whole stdout, which the Pi extension parses as one JSON value. Anything
+    work() prints, such as a dataset download's progress, goes to stderr."""
+    with redirect_stdout(sys.stderr):
+        result = work()
+    print(json.dumps(result), flush=True)
+
+
 def run_phase(arguments, args):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         if args.phase == "setups":
-            print(json.dumps(describe_setups(args.settings)), flush=True)
+            json_reply(lambda: describe_setups(args.settings))
+            return
+        if args.phase == "review":
+            json_reply(lambda: review(args.settings, args.model, None if args.output is None else args.output.resolve()))
             return
         output = args.output.resolve()
         if args.phase == "prepare":

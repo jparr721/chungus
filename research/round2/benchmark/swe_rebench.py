@@ -10,7 +10,6 @@ and hashes only. The official task instruction, solution and private verifier co
 import json
 import re
 import shutil
-import sys
 import tomllib
 import warnings
 from datetime import datetime, timezone
@@ -54,12 +53,9 @@ def load_inventory(path):
     return inventory
 
 
-def inspect(root, inventory_path=None):
+def inspect(root, inventory_path):
     # Do not fetch or install anything. The operator supplies the downloaded release;
     # the installed Harbor distribution supplies its own checksum.
-    if inventory_path is None:
-        from benchmark_settings import load_settings
-        inventory_path = load_settings()["releaseInventory"]
     inventory = load_inventory(inventory_path)
     if version("harbor") != inventory["harborVersion"]:
         raise ValueError(f"The release inventory was taken with Harbor {inventory['harborVersion']}; "
@@ -158,7 +154,7 @@ def load_scope(path):
     return scope
 
 
-def validate_source(root, scope, inventory_path=None):
+def validate_source(root, scope, inventory_path):
     inventory = inspect(root, inventory_path)
     if any(inventory[key] != scope[key] for key in ("dataset", "revision", "sourceTreeSha256")):
         raise ValueError("Downloaded release does not match the cohort's release")
@@ -275,13 +271,7 @@ def package(source, row, destination, settings):
 
 
 def published(source):
-    """Each cohort task's source publication dates (YYYY-MM-DD): its issue's and its fix's, from the inventory."""
-    return {row["id"]: [day for day in (source["inventory"][row["id"]].get(key) for key in ("issuePublished", "solutionPublished"))
-                        if day is not None] for row in source["rows"]}
-
-
-if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3):
-        raise SystemExit("Usage: swe_rebench.py DOWNLOADED_RELEASE [RELEASE_INVENTORY]")
-    print(json.dumps(inspect(Path(sys.argv[1]), sys.argv[2] if len(sys.argv) == 3 else None),
-                     ensure_ascii=True, sort_keys=True, separators=(",", ":")))
+    """Each cohort task's source publication dates from the inventory: its issue's and its fix's (YYYY-MM-DD, or None
+    when unknown)."""
+    return {row["id"]: [source["inventory"][row["id"]].get(key) for key in ("issuePublished", "solutionPublished")]
+            for row in source["rows"]}

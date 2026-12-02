@@ -4,7 +4,6 @@
   "releaseInventory": "swe-rebench-2026-07-r4-provenance.json",
   "cohort": "swe-rebench-control-cohort.json",
   "runs": "~/.cache/chungus/benchmarks/swe-rebench-runs",
-  "review": null,
   "tasks": null,
   "attempts": 3,
   "parallel": 12,
