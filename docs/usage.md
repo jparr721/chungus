@@ -1,13 +1,12 @@
 # Using Chungus
 
 - [Load the plugin](#load-the-plugin)
-- [Run or resume SWE-rebench](#swe-rebench-july-2026)
-- [Run the LiveCodeBench diagnostic](#livecodebench-in-pi)
+- [Run a benchmark (SWE-rebench or LiveCodeBench)](#benchmarks)
 - [Fix a bug in your own repository](#run-a-repository-task)
 - [How Chungus changes your folder](#how-chungus-changes-your-folder)
 - [Configure an experiment](#configure-an-experiment)
 - [Run the paper's LiveCodeBench setup](#run-the-papers-livecodebench-setup)
-- [Use the command line and run checks](#headless-runs-and-evaluation)
+- [Use the command line and run the tests](#command-line-and-tests)
 
 ## Load the plugin
 
@@ -21,72 +20,47 @@ pi -e "$PWD/dist/extensions/index.js"
 
 To make Chungus available in later Pi sessions, run `pi install "$PWD"` from the built checkout.
 
-## SWE-rebench July 2026
+## Benchmarks
 
-Run the full benchmark from interactive Pi with the model and thinking level to
-test selected, after logging in (`/login`) to its provider and to the provider of
-any decision model the setups use:
+Run a benchmark from interactive Pi with the model and thinking level to test selected, after logging in (`/login`) to its provider and to the provider of any decision model the setups use. Standalone Pi and every Chungus setup run that model and thinking level. Harbor runs the trials in Docker: Pi needs Harbor on its `PATH` and access to Docker. SWE-rebench also needs its downloaded release in the settings' `release` folder and Harbor 0.27.0, the version its release inventory was taken with.
 
 ```text
-/chungus benchmark swe-rebench full [--settings FILE] [--parallel N] [--version LABEL]
+/chungus benchmark full [--settings FILE] [--parallel N] [--version LABEL]
+/chungus benchmark controls [--settings FILE] [--parallel N] [--version LABEL]
+/chungus benchmark resume [DIR | --settings FILE] [--parallel N]
+/chungus benchmark review [DIR] [--settings FILE]
 ```
 
-What runs comes from a benchmark settings file: `--settings FILE`, else
-`.chungus-benchmark.json` in Pi's folder if there is one, else the runner's own
-defaults (standalone Pi, every Chungus mode and every research settings file, on
-every cohort task, 3 attempts, 12 trials at a time). Chungus hands the file to the
-Harbor runner, its only reader; the [benchmark settings](../research/round2/benchmark/README.md#benchmark-settings)
-table lists every key. `--parallel N` overrides the trials at a time and
-`--version LABEL` names the run, which is created in the settings' `runs` folder.
-Every setup runs the model and thinking level selected in Pi.
-Preparation makes no model calls; it then asks for confirmation with the exact
-trial count (tasks × setups × attempts). The official no-model controls run
-next, two per task (the untouched checkout and the reference fix), and only
-tasks that pass them get paid trials. No trial has a turn or dollar limit, and
-no time limit unless the settings turn on the tasks' own. Transient provider errors
-(throttling, overload, 5xx) get the same three backed-off retries standalone Pi
-makes by default. An errored trial counts as Harbor graded it and is never run
-again. Pi's own logins supply the keys, and only the paid phase receives them.
-Open the reported `report.html`, or `summary.json` beside it, for solve rate,
-cost and tokens per setup, plus every comparison against standalone Pi.
-`node research/round2/benchmark/benchmark-history.mjs RUNS_FOLDER` builds a page
-of every run in a runs folder.
+The benchmark settings file chooses the benchmark and what runs: `--settings FILE` (a relative path is resolved from Pi's folder), else `.chungus-benchmark.json` in Pi's folder if there is one, else the runner's defaults, SWE-rebench ([harbor-benchmark.json](../research/round2/benchmark/harbor-benchmark.json)). `--settings research/round2/benchmark/livecodebench.json` is LiveCodeBench's LCB-100, the paper's 100 problems, with standalone Pi and the paper's two arms: `pi-standard` with [configs/paper-lcb-single.json](../configs/paper-lcb-single.json) and `pi-gvs5h` with [configs/paper-lcb-gvs5h.json](../configs/paper-lcb-gvs5h.json). `livecodebench-smoke.json` beside it runs the same setups on five problems that have reference programs. Chungus hands the file to the Harbor runner, its only reader; the [benchmark settings](../research/round2/benchmark/README.md#benchmark-settings) table lists every key.
 
-The runner pauses the full benchmark if Docker fails two consecutive health
-checks. Each phase also verifies that Docker can allocate a bridge network for
-each concurrent trial. Every control must return a valid grade before paid
-trials begin. A control without a grade runs again on resume.
-The launcher clears the run's Docker trial containers and networks after an
-interrupted phase, and the runner clears them again when resuming.
-Use `/chungus benchmark swe-rebench resume [DIR | --settings FILE] [--parallel N]`
-after Docker recovers or to continue a cancelled run. Omit `DIR` to use the
-latest prepared run in the settings' `runs` folder. Resume needs the model and
-thinking level the run was prepared with, checks the original implementation
-fingerprint and uses the run's original parallelism unless you override it. It
-skips settled trials and completes any unfinished controls before starting paid
-trials. `/chungus benchmark swe-rebench controls [--settings FILE]` runs only the
-official no-model controls on the settings' `release`.
+- `full` prepares every task and setup (no model calls), then asks for confirmation with the exact trial count (tasks × setups × attempts). The official no-model controls run next: each task as given must score 0, and its reference solution, when it has one, must score 1. Only tasks that pass get paid trials. `--parallel N` overrides the trials at a time, and `--version LABEL` names the run, which is created in the settings' `runs` folder.
+- `controls` prepares a run the same way and runs only its no-model controls, with no keys. `resume` continues it with the paid trials.
+- `resume` continues the run in `DIR`, or else the latest prepared run in the settings' `runs` folder. It needs the model and thinking level the run was prepared with and the same built Chungus and runner, and it uses the run's parallelism unless `--parallel` overrides it. It first finishes any control without a valid grade. It reruns trials cancelled by stopping the benchmark, interrupted trials and provider-failed ones, the provider-failed ones first, runs the trials not yet started, and keeps every other finished trial.
+- `review` reads only data and makes no model calls. It checks the release against its inventory and cohort, as preparation does, and counts the cohort tasks published after the selected model's training cutoff in the settings' `cutoffs`; a model without one is noted, not refused. It also counts tasks without a known publication date. With `DIR`, it reports how many of that run's tasks passed their controls, and notes when the run was prepared with another model or Chungus has changed since.
 
-`/chungus benchmark swe-rebench [--settings FILE]` on its own reviews the July 2026 inventory and its official control receipts. It reads `release`, `review` (the review folder) and `cutoffs` (training cutoffs by `provider/id`) from the same benchmark settings; a model with no cutoff is reported, not refused. The published run used the `full` command and Harbor's official verifier. All 24 included tasks scored zero on the untouched checkout and one with the reference fix.
+Pi's own logins supply the keys, and only the paid phase receives them. The benchmark adds no turn or dollar limit, and lifts the tasks' declared time limits unless the settings set `taskTimeLimits`. After a provider failure, live starts no new trials, lets the running ones finish, writes the report and asks you to resume. Pi checks Docker during the controls and the paid trials, and stops the phase after two failed checks in a row; resume after Docker recovers. Before the controls and before the paid trials, the runner checks that Docker can create a network for each trial running at once and removes the run's leftover trial containers and networks; Pi removes them again after an interrupted phase. `/chungus-status` shows the latest benchmark's stage and folder, and `/chungus-cancel` stops a running one.
 
-The review binds the selected model and thinking level to the model's cutoff in the settings, when there is one, requires an explicit disposition for all 111 published problems, checks dates of the original issue and solution PR, and checks pinned task, verifier, image and control receipt identities. Only reviewed ordinary non-security engineering tasks are eligible. The cost-tier plan reports the number of paired attempts and nominal settled cost against the declared approval; identical ceilings are not evidence of identical realized compute.
+Each finished trial has one of four outcomes (`outcomes.py`):
 
-## LiveCodeBench in Pi
+- solved: Harbor's verifier gave reward 1.
+- provider failure: the model provider kept failing until the agent's retries ran out. Chungus records this as its run state `provider_error`; standalone Pi writes it to its JSON event stream (`pi.txt`). Resume runs these again.
+- model failure: the agent ended normally and Harbor graded the result 0. For Chungus this is the run state `completed` or `budget_exhausted`, whatever error Harbor recorded; for standalone Pi, Harbor recorded no error and Pi's last reply ended normally.
+- harness failure: everything else, so that every trial counts. Harbor gave no grade; Chungus ended `infra_error`, `unsupported` or `cancelled`, or left no state; or, for standalone Pi, Harbor recorded an error, or Pi's last reply ended in an error (a 401, a 400, a context overflow, retries that stopped early) or was aborted, or Pi recorded no reply.
 
-The primary study is blocked until a reviewed, full-test, post-cutoff cohort is ready. The public LiveCodeBench v6 release predates the published Luna training cutoffs. The default `/chungus benchmark livecodebench` command refuses to spend credits on the old diagnostic cohort. Select a model and reasoning effort inside Pi; the explicit diagnostic command remains available for infrastructure checks only:
+Every trial counts in the solve rate: solved trials out of every finished trial. Open the reported `report.html`, or `summary.json` and `trials.json` beside it, for each setup's solve rate, outcomes, cost and tokens, and every comparison against standalone Pi on the same task and attempt. The runner rewrites them after every settled trial. Each Chungus trial keeps its saved role replies in the trial's agent logs (`chungus-replies/`). `node research/round2/benchmark/benchmark-history.mjs RUNS_FOLDER` builds a page of every run in a runs folder.
 
-```text
-/chungus benchmark livecodebench smoke
-/chungus-status
-/chungus-cancel
-/chungus-inspect
-```
+### LiveCodeBench
 
-The benchmark command presents the selected model, reasoning level and nominal $10 inference ceiling (20 attempts, $0.50 per attempt). Accepting it prepares the pinned five-problem LiveCodeBench v6 smoke cohort, pulls a Python Docker image if required, independently checks known-good and known-bad solutions, then runs the four native Chungus capability controls. No model inference starts if preparation or grading validation fails. Python 3, Node and a working Docker daemon are required; no separate model login or benchmark script is needed. The first preparation downloads approximately 134 MB.
+Each problem is a Harbor task. The folder the agents work in holds the problem as `task.md`, an empty `solution.py`, the problem's `.chungus.json` and one Git commit. Every agent gets the paper's problem prompt word for word, and the answer is `solution.py`. Chungus writes the last fenced code block of each writing role's reply there (`replyFile`). For standalone Pi, the benchmark writes the last fenced code block of Pi's final reply there after Pi finishes, replacing whatever Pi's tools wrote; a final reply without one leaves `solution.py` empty.
 
-The progress widget shows per-condition grades, in-flight and settled model calls, observed input/output/reasoning/cache tokens, billed and catalog-estimated costs, and elapsed time. Unknown or in-flight receipts are not treated as zero. `/chungus-inspect` displays the final comparison and report path. Frozen inputs, outputs and usage artifacts are stored under `~/.cache/chungus/benchmarks/livecodebench-smoke/`. Cancelling retains settled results. The nominal spend is a settled-usage ceiling, not a hard pre-dispatch maximum.
+The problem's `.chungus.json` has one output check per stdin public sample, and Chungus runs with the setup's settings plus this file. Chungus's sample checks run in the task container, the project folder, as on your own machine; a LiveCodeBench task needs no Docker inside it. A separate verifier image grades `solution.py` on every official test, with the official evaluator and the paper's corrected grader. LCB-100 has no reference programs, so its tasks run only the untouched-task control, and the report lists the tasks eligible without a reference control.
 
-This fixed cohort uses genuine competition problems and a small, independent slice of their hidden tests. It is for end-to-end validation, **not** a full LiveCodeBench score or a GVS5H paper replication. No general benchmark source or repository target is accepted by this native command.
+LiveCodeBench cannot run yet. `full`, `controls` and `review` refuse a LiveCodeBench settings file whose images are not pinned by digest, or whose evaluator has no pinned files or no `timeoutSec`. Pinning them is two of the owner's approval steps (steps 1 and 3 of the benchmark plan in the source repository, [docs/plans/2026-12-02-benchmarks-on-harbor.md](plans/2026-12-02-benchmarks-on-harbor.md#steps-that-cost-money-or-need-docker-each-needs-the-owners-approval)):
+
+1. Pin `images.task` and `images.verifier` in `livecodebench.json` by digest (`NAME@sha256:DIGEST`).
+2. Pin the evaluator in `reference/manifest.json` under `liveCodeBench.evaluator`: its files with their SHA-256, the verifier's pip requirements with their hashes, and `timeoutSec`.
+
+The first `full` or `controls` downloads the two pinned dataset shards (about 692 MB) before it checks these pins. Until then, `review` stops with "Download the dataset first: run prepare"; `full` and `controls` are what run prepare.
 
 ## Run a repository task
 
@@ -212,15 +186,19 @@ No role has tools in this setup. The code in a worker's or finalizer's reply (th
 
 See the [upstream source and license](../THIRD_PARTY_NOTICES.md).
 
-## Headless runs and evaluation
+## Command line and tests
 
-After building, run `bun run chungus -- --help`. The CLI's provider/model arguments name an available Pi chat model; configuration can override it per condition or role. Live inference always requires `--live` (and repository work requires `--allow-private-repo`).
+After building, `bun run chungus -- --help` shows the command line. `run` starts the same run as `/chungus` in `--repo DIR` (default: the current folder), prints its outcome as JSON, and exits 0 when the run completed and 2 when it ended any other way. `--provider` and `--model` name a chat model in Pi's catalog; the settings' `models.default` and `models.roles` override it.
 
 ```sh
-bun run chungus -- run --provider PROVIDER --model MODEL --mode pi-task-driven --repo /path/to/repo --task-file /path/to/task.txt --config /path/to/research.json --live --allow-private-repo
-bun run chungus -- benchmark --provider PROVIDER --model MODEL --manifest /path/to/manifest.json --output /path/to/runs --live
+bun run chungus -- run --provider PROVIDER --model MODEL --mode pi-task-driven --repo /path/to/repo --task-file /path/to/task.txt --config /path/to/research.json
 ```
 
-The benchmark runner freezes task/config bytes, model/runner identity, repository commits and grading identity, pairs independent attempts across conditions, persists frozen candidates and resumes without re-dispatching claimed attempts. The CLI's built-in `candidate-sha256-v1` grader is for exact expected-artifact fixtures; real external coding benchmarks must supply an independent grader through `runBenchmark`. Hidden labels are never passed to agent calls. A manifest has `schemaVersion: 1`, `repetitions`, `graderId`, `tasks` (`id`, `taskFile`, `expectedCandidateSha256`; also `repo` and `baseCommit` for repository tasks) and `conditions` (`id`, `mode`, `configFile`). Use actual SHA-256 hashes and paths relative to the manifest; keep raw and repository tasks separate.
+Run `bun run test` for offline fixtures (core and research tests) and `bun run typecheck && bun run build` with the pinned dependencies installed. The benchmark runner's Python tests need the build first, because one reads `dist/src/gvs5h/protocol.json`, and Harbor's Python, here in Harbor's uv tool environment:
 
-Run `bun run test` for offline fixtures (core and research tests) and `bun run typecheck && bun run build` with the pinned dependencies installed. The Harbor runner's Python tests use Harbor 0.27.0's interpreter: `cd research/round2/benchmark && <harbor python> -B -m unittest discover -p 'test_*.py'`. Tests never make live model requests. The real Pi faux integration test explicitly skips only when the required packages are absent.
+```sh
+bun run build
+cd research/round2/benchmark && ~/.local/share/uv/tools/harbor/bin/python -B -m unittest discover -p 'test_*.py'
+```
+
+Tests never make live model requests. The real Pi faux integration test explicitly skips only when the required packages are absent.

@@ -716,10 +716,11 @@ Solved: Harbor's verifier gave reward 1.
 Provider failure: the model provider kept failing until the agent's retries ran out; Chungus records this as its run state
 <code>provider_error</code>, and standalone Pi writes it to its JSON event stream.
 Model failure: the agent ended normally and Harbor graded the result 0; for Chungus this is the run state <code>completed</code>
-or <code>budget_exhausted</code>, and for standalone Pi, Harbor recorded no error and Pi's last reply ended normally.
-Harness failure: everything else. Harbor recorded an error or gave no grade; Chungus ended <code>infra_error</code>,
-<code>unsupported</code> or <code>cancelled</code>, or left no state; or standalone Pi's last reply ended in an error (a 401, a 400,
-a context overflow, retries that stopped early) or was aborted, or Pi recorded no reply.
+or <code>budget_exhausted</code>, whatever error Harbor recorded, and for standalone Pi, Harbor recorded no error and Pi's last
+reply ended normally.
+Harness failure: everything else. Harbor gave no grade; Chungus ended <code>infra_error</code>, <code>unsupported</code> or
+<code>cancelled</code>, or left no state; or, for standalone Pi, Harbor recorded an error, or Pi's last reply ended in an error
+(a 401, a 400, a context overflow, retries that stopped early) or was aborted, or Pi recorded no reply.
 Resume runs provider failures again and keeps every other finished trial. An attempt that was interrupted or failed on the
 provider is kept apart, with its spend, under 'Rerun attempts'.
 Each call's cost comes from the provider's bill, a price in the benchmark settings, or Pi's catalog, in that order; a call with
