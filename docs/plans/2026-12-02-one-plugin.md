@@ -1210,12 +1210,12 @@ This task is tests and settings files only. The paper's single baseline maps to 
 
 **Step 1: Write the settings files and the failing tests**
 
-`configs/paper-lcb-single.json`. The `systemPrompt` value is `protocol.prompts.solver`, copied byte for byte; a test pins it.
+`configs/paper-lcb-single.json`. The `systemPrompt` value is `protocol.prompts.solver`, copied byte for byte; a test pins it. It sets no temperature: the owner made temperature a setting that is off by default (see "Amendment: temperature and saved replies"). A user who wants the paper's 0.2 adds `"temperature": 0.2` to `roles.standard`.
 
 ```json
 {
   "replyFile": "solution.py",
-  "roles": { "standard": { "tools": false, "temperature": 0.2, "systemPrompt": "You are an elite competitive programmer. Solve the given problem in Python. Think carefully about algorithmic complexity and edge cases. Output EXACTLY ONE complete, self-contained Python program inside a single ```python ...``` fenced block, and nothing else after it." } }
+  "roles": { "standard": { "tools": false, "systemPrompt": "You are an elite competitive programmer. Solve the given problem in Python. Think carefully about algorithmic complexity and edge cases. Output EXACTLY ONE complete, self-contained Python program inside a single ```python ...``` fenced block, and nothing else after it." } }
 }
 ```
 
@@ -1237,11 +1237,17 @@ The benchmark adds per-problem `repo.checks` and `sandbox` to these files (follo
 ```ts
 const settings = (name: string) => JSON.parse(readFileSync(new URL(`../configs/${name}`, import.meta.url), "utf8")) as Record<string, unknown>;
 
-test("the single-arm settings carry the paper's solver prompt and temperature exactly", () => {
+test("the single-arm settings carry the paper's solver prompt exactly and set no temperature", () => {
   const standard = (settings("paper-lcb-single.json").roles as any).standard;
   assert.equal(standard.systemPrompt, protocol.prompts.solver);
-  assert.equal(standard.temperature, protocol.roles.single.temperature);
+  assert.equal(Object.hasOwn(standard, "temperature"), false);
 });
+
+// The upstream oracle ran a model that does not reason, at the paper's 0.2. Parity adds that one setting, exactly as a user would.
+const withPaperTemperature = (file: Record<string, unknown>) => {
+  const roles = file.roles as any;
+  return { ...file, roles: { ...roles, standard: { ...roles.standard, temperature: protocol.roles.single.temperature } } };
+};
 
 for (const fixture of oracle.cases.filter(({ mode }) => mode === "single")) {
   test("upstream single baseline through pi-standard / " + fixture.id, async (t) => {
@@ -1250,7 +1256,7 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "single")) {
     const seen: { context: Context; options?: SimpleStreamOptions }[] = [];
     const [reply] = fixture.replies;
     faux.setResponses([(context, options) => { seen.push({ context, options }); return toFaux(reply!); }]);
-    const handle = await startRepository("pi-standard", parseConfig({ ...settings("paper-lcb-single.json"), output }), { repo: folder, task: problem, pi });
+    const handle = await startRepository("pi-standard", parseConfig({ ...withPaperTemperature(settings("paper-lcb-single.json")), output }), { repo: folder, task: problem, pi });
     const outcome = await handle.result;
     const [expected] = fixture.expected.requests;
     assert.equal(systemText(seen[0]!.context), expected!.messages[0]!.content);
