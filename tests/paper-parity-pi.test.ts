@@ -61,6 +61,7 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "single")) {
     assert.equal(outcome.state, fixture.expected.benchmarkStatus === "infra" ? "infra_error" : "completed", JSON.stringify(outcome.summary));
     const [expected] = fixture.expected.requests;
     assert.equal(seen.length, 1);
+    assert.deepEqual(seen[0]!.messages.map(({ role }) => role), expected!.messages.map(({ role }) => role));
     assert.equal(seen[0]!.system, expected!.messages[0]!.content);
     assert.equal(seen[0]!.prompt, expected!.messages[1]!.content);
     assert.equal(seen[0]!.temperature, expected!.temperature);
@@ -89,8 +90,10 @@ for (const id of ["repeated", "cutoff-empty-digest", "round-cap"]) {
     assert.equal(outcome.state, "completed", JSON.stringify(outcome.summary));
     const { requests } = fixture.expected;
     // In the paper's setup no role is offered tools.
-    assert.deepEqual(seen.map(({ system, prompt, temperature, tools }) => ({ system, prompt, temperature, tools })),
-      requests.map(({ messages, temperature }) => ({ system: messages[0]!.content, prompt: messages[1]!.content, temperature, tools: [] })));
+    assert.deepEqual(seen.map(({ messages, system, prompt, temperature, tools }) =>
+      ({ messages: messages.map(({ role }) => role), system, prompt, temperature, tools })),
+    requests.map(({ messages, temperature }) =>
+      ({ messages: messages.map(({ role }) => role), system: messages[0]!.content, prompt: messages[1]!.content, temperature, tools: [] })));
     const roles = (await events(outcome)).filter(({ type }) => type === "inference_start").map(({ role }) => role);
     assert.deepEqual(roles, requests.map(({ role }) => role));
     assert.equal(faux.getPendingResponseCount(), 0, "unused replies");

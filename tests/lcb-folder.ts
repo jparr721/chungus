@@ -1,12 +1,11 @@
-// The paper's LiveCodeBench setup as a Chungus user has it: a Git folder with the problem and an empty solution.py, output
-// checks from the public stdin samples, and a faux Pi that replays the upstream oracle's scripted replies. No network.
+// The paper's LiveCodeBench setup as a Chungus user has it: a Git folder with the problem and an empty solution.py, and a faux
+// Pi that replays the upstream oracle's scripted replies. No network.
 import { readFileSync } from "node:fs";
 import { mock } from "node:test";
 import type { TestContext } from "node:test";
 import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import type { CheckSpec } from "../src/config.ts";
 import type { PublicSample, ReferenceReply, SampleResult } from "../src/reference/index.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import type { PiSession } from "../src/pi/session.ts";
@@ -50,13 +49,6 @@ export const oracle = JSON.parse(readFileSync(new URL("../reference/fixtures/ups
 /** A committed Git folder holding the problem as task.md and an empty solution.py, as the paper's workspace starts. */
 export async function lcbFolder(t: TestContext, problem: string): Promise<string> {
   return (await project(t, { "task.md": problem, "solution.py": "" })).source;
-}
-
-/** The public stdin samples as output checks on solution.py, the way the paper's verifier runs them. */
-export function sampleChecks(samples: readonly PublicSample[]): CheckSpec[] {
-  return samples.filter(({ testtype }) => testtype.toLowerCase().includes("stdin")).map(({ input, output }, index) => ({
-    id: `sample-${index + 1}`, argv: ["python3", "solution.py"], stdin: input, stdout: output, ignoreExitCode: true, timeoutMs: 10_000,
-  }));
 }
 
 /** A faux provider `offline` with one model per oracle model id (`offline/<id>`), none of them reasoning, as the oracle's. */
