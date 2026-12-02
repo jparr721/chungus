@@ -335,9 +335,9 @@ type VersionRecord = ReturnType<typeof versionRecord>;
  * plus each path written or removed through this workspace, ignored or not. Files changed any other way, such as the
  * reports and caches a check writes, stay in the folder and are never part of a version, rolled back or in the patch.
  * A check that rewrites a file Chungus changed (a formatter, say) does change that file's next version. Like Claude
- * Code, Chungus keeps a file as it was before its first edit: when the starting version has no entry for the path but
- * the folder has a file there (an ignored file, or one a check wrote), that file becomes the path's base, so the patch
- * shows only Chungus's change and rollback puts the file back instead of deleting it.
+ * Code, Chungus keeps each path as it was just before its first edit, file or nothing, whatever wrote it (an ignored
+ * file, or a check): that is the path's base in the starting version, so the patch shows only Chungus's changes and
+ * rollback never undoes a check's.
  *
  * What Chungus sees follows Pi's own tools. Like Pi's read, any file in the folder can be read, ignored files and
  * .git included. Like Pi's find and grep, listings leave out what .gitignore files, the repository's info/exclude
@@ -400,27 +400,23 @@ export async function openRepository(
     return latest;
   }
 
-  /** The mode and object of the regular file or symbolic link at exactly this path in the folder, whatever the ignore
-   * rules say; nothing for anything else. */
-  async function folderEntry(path: string): Promise<string | undefined> {
+  /** The index row that puts a path into a version as the folder has it now: the regular file or symbolic link at exactly
+   * that path, whatever the ignore rules say, or, for anything else, mode 0, which removes it (its object ID is not read). */
+  async function folderRow(path: string): Promise<string> {
     const found = await locate(path);
     let bytes: Buffer;
     if (found?.stat.isSymbolicLink()) bytes = await readlink(found.path, { encoding: "buffer" });
     else if (found?.stat.isFile()) {
       const handle = await open(found.path, constants.O_RDONLY | constants.O_NOFOLLOW);
       try { bytes = await handle.readFile(); } finally { await handle.close(); }
-    } else return undefined;
+    } else return `0 ${"0".repeat(start.length)}\t${path}\0`;
     const oid = text(await record.run(["hash-object", "-w", "--no-filters", "--stdin"], { input: bytes })).trim();
     if (!OBJECT_ID.test(oid)) throw new Error("Git did not record the file");
-    return `${found.stat.isSymbolicLink() ? "120000" : found.stat.mode & 0o100 ? "100755" : "100644"} ${oid}`;
+    return `${found.stat.isSymbolicLink() ? "120000" : found.stat.mode & 0o100 ? "100755" : "100644"} ${oid}\t${path}\0`;
   }
 
-  /** The index row that puts a path as the folder has it now into a version; mode 0 removes it, and its object ID is not read. */
-  async function folderRow(path: string): Promise<string> {
-    return `${await folderEntry(path) ?? "0 " + "0".repeat(start.length)}\t${path}\0`;
-  }
-
-  /** `tree` with these index rows applied: the one way every version is built. */
+  /** `tree` with these index rows applied: the one way every version is built. A row may replace only its own path;
+   * Git would silently drop another path that is a file where the row needs a directory, or the reverse. */
   async function overlay(tree: string, rows: readonly string[]): Promise<string> {
     if (!rows.length) return tree;
     const index = join(gitDir, "version-index");
@@ -428,6 +424,12 @@ export async function openRepository(
     await record.run(["update-index", "-z", "--index-info"], { input: Buffer.from(rows.join("")), index });
     const built = text(await record.run(["write-tree"], { index })).trim();
     if (!OBJECT_ID.test(built)) throw new Error("Git did not record the version");
+    const paths = rows.map((row) => row.slice(row.indexOf("\t") + 1, -1));
+    const dropped = (await difference(tree, built)).find(({ path }) => !paths.includes(path));
+    if (dropped) {
+      const path = paths.find((name) => containsPath(name, dropped.path) || containsPath(dropped.path, name)) ?? dropped.path;
+      throw new Error(`Cannot record ${path}: it clashes with ${dropped.path}, which no role changed (a file and a directory with the same name)`);
+    }
     return built;
   }
 
@@ -445,18 +447,15 @@ export async function openRepository(
     return overlay(version.tree, bases.slice(version.bases));
   }
 
-  /** Mark a path as written or removed through this workspace, just before the edit. On its first edit, a file the start
-   * has no entry for but the folder has becomes the path's base: it joins the start as it is now. */
+  /** Mark a path as written or removed through this workspace, just before the edit. On its first edit, the path as the
+   * folder has it then, file or nothing, becomes its base in the start. A base equal to the start changes no version. */
   async function edit(name: string): Promise<void> {
     if (changed.has(name)) return;
-    if (!startPaths.has(name)) {
-      const entry = await folderEntry(name);
-      if (entry) {
-        const row = `${entry}\t${name}\0`;
-        start = await overlay(start, [row]);
-        bases.push(row);
-        startPaths.add(name);
-      }
+    const row = await folderRow(name);
+    const based = await overlay(start, [row]);
+    if (based !== start) {
+      start = based;
+      bases.push(row);
     }
     changed.add(name);
   }
@@ -598,9 +597,8 @@ export async function openRepository(
     return next;
   }
 
-  /** The starting version: the folder as found, plus the bases recorded since (see edit). */
+  /** The starting version: the folder as found, with the base of each path recorded since (see edit). */
   let start: string;
-  const startPaths = new Set<string>();
   /** The index row of each base, in the order they were recorded. */
   const bases: string[] = [];
   /** Every path written or removed through this workspace: the only paths in which versions differ from the start. */
@@ -637,9 +635,7 @@ export async function openRepository(
       tracked = gitPathRows(await record.run(["check-ignore", "--no-index", "-z", "--stdin"],
         { input: Buffer.from(committed.join("\0") + "\0"), accept: [1] }));
     }
-    const found = await snapshot();
-    start = found.tree;
-    for (const path of found.entries.keys()) startPaths.add(path);
+    start = (await snapshot()).tree;
   } catch (error) {
     await rm(gitDir, { recursive: true, force: true });
     throw error;
