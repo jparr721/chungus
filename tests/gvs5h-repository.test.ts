@@ -1,11 +1,14 @@
 // pi-gvs5h runs the paper's loop (src/reference/loop.ts) on a repository: the paper's roles, prompts, reply format,
 // temperatures and verifier, plus only the workers' file tools and the repository's own checks.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { featureFixture, json, say, TASK, tool, write } from "./features-harness.ts";
+import { featureFixture, json, say, TASK, write } from "./features-harness.ts";
 import { fill, protocol } from "../src/reference/protocol.ts";
 
 const fixture = await featureFixture();
@@ -126,21 +129,30 @@ test("a replyFile that does not exist yet is shown as no solution", async () => 
   assert.deepEqual(run.summary.changedFiles, ["src/solution.py"]);
 });
 
-test("a worker with file tools keeps its own edit: the CODE in its reply is not written to replyFile", async () => {
-  const run = await fixture.run("pi-gvs5h", { settings: { replyFile: "src/value.txt" } },
-    [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
-  assert.ok(run.requests[3]!.tools.includes("repo_write"));
-  assert.match(run.last("primary_manage")!.prompt, /CURRENT SOLUTION:\nvalue=GOOD\n/);
-  assert.equal(await readFile(join(fixture.source, "src", "value.txt"), "utf8"), "value=GOOD\n");
-  assert.doesNotMatch(run.patch, /print\(1\)/);
+test("pi-gvs5h starts only in the paper's two setups: writers without tools and a replyFile, or writers with tools and none", async () => {
+  const why = "pi-gvs5h shows its planners one solution: the reply file when worker and finalize have no tools (the paper's setup), " +
+    "or the patch of every edit when they have tools. Remove replyFile, or set tools: false for worker and finalize.";
+  const refused = [
+    [{ replyFile: "src/value.txt" }, "worker and finalize have"],
+    [{ replyFile: "src/value.txt", roles: { worker: { tools: false } } }, "finalize has"],
+    [{ replyFile: "src/value.txt", roles: { finalize: { tools: false } } }, "worker has"],
+  ] as const;
+  for (const [settings, which] of refused) {
+    await assert.rejects(fixture.run("pi-gvs5h", { settings }, []), { message: `replyFile is set while ${which} tools. ${why}` },
+      JSON.stringify(settings));
+  }
+  // Without replyFile, a writer without tools is refused by the general rule.
+  await assert.rejects(fixture.run("pi-gvs5h", { settings: { roles: { worker: { tools: false }, finalize: { tools: false } } } }, []),
+    /^Error: roles.worker.tools false needs replyFile in mode pi-gvs5h$/);
 });
 
-test("a new candidate is a new revision even when the solution file the roles are shown did not change", async () => {
-  const run = await fixture.run("pi-gvs5h", { settings: { replyFile: "src/value.txt" } },
-    [plan, ideas, manage("continue"), tool("repo_write", { path: "src/other.txt", text: "other\n" }), workerReply, manage("done")]);
-  assert.deepEqual(run.of("checkpoint").filter(({ phase }) => phase === "worker:1").map(({ candidateRevision }) => candidateRevision), [1]);
-  assert.match(run.last("primary_manage")!.prompt, /CURRENT SOLUTION:\nvalue=BASE\n/);
-  assert.deepEqual(run.summary.changedFiles, ["src/other.txt"]);
+test("the plan's paper setup starts: worker and finalize without tools, replyFile solution.py", async () => {
+  const settings = { replyFile: "solution.py", roles: { worker: { tools: false }, finalize: { tools: false } }, repo: { allowedPaths: ["*"] } };
+  const code = say("### CODE\n```python\nprint('GOOD')\n```\n### NOTES\n- **Value:** set\n### NEXT\nnone\n### STATUS\nsolved");
+  const run = await fixture.run("pi-gvs5h", { settings }, [plan, ideas, manage("continue"), code, manage("done")]);
+  assert.equal(run.summary.termination, "manager_done_unverified", JSON.stringify(run.summary));
+  assert.deepEqual(run.summary.changedFiles, ["solution.py"]);
+  assert.match(run.last("primary_manage")!.prompt, /CURRENT SOLUTION:\nprint\('GOOD'\)\n/);
 });
 
 test("the other modes still tell a role with file tools how to use them", async () => {
@@ -154,6 +166,40 @@ test("the other modes still tell a role with file tools how to use them", async 
   assert.ok(driven.requests[0]!.system.endsWith(line), "a role with read-only tools gets the line too");
   const standard = await fixture.run("pi-standard", {}, [write("value=GOOD\n"), say("Done.")]);
   assert.equal(standard.requests[0]!.system, "You are a repository coding assistant. Complete the task and verify the changes when possible." + line);
+});
+
+test("the roles are shown the patch the candidate's check just took, without a second git diff, while nothing has run since", async (t) => {
+  // A git on PATH that logs each command, so the test can count the patches Chungus takes.
+  const bin = await mkdtemp(join(tmpdir(), "chungus-git-log-"));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  const log = join(bin, "log");
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  await writeFile(join(bin, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = bin + delimiter + path;
+  t.after(() => { process.env.PATH = path; });
+  const run = await fixture.run("pi-gvs5h", {}, [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
+  assert.match(run.last("primary_manage")!.prompt, /CURRENT SOLUTION:\ndiff --git a\/src\/value.txt b\/src\/value.txt\n/);
+  const diffs = (await readFile(log, "utf8")).split("\n").filter((line) => / diff --binary /.test(line));
+  assert.equal(diffs.length, 1, "one patch of the worker's candidate");
+});
+
+test("a check that rewrites the role's file is in the solution the roles are shown next", async () => {
+  const run = await fixture.run("pi-gvs5h", { checks: true, checkFormats: true },
+    [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
+  assert.match(run.last("primary_manage")!.prompt, /CURRENT SOLUTION:\n[^]*\n\+value=GOOD\n\+# formatted\n/);
+  assert.equal(run.summary.termination, "manager_done");
+});
+
+test("a pi-gvs5h run has one init checkpoint, the paper loop's", async () => {
+  const run = await fixture.run("pi-gvs5h", {}, [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
+  const inits = run.of("checkpoint").filter(({ phase }) => phase === "init");
+  assert.equal(inits.length, 1);
+  const hashes = inits[0]!.hashes as Record<string, string>;
+  const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+  assert.deepEqual(Object.keys(hashes).sort(), ["answer.md", "notes.md", "plan.md", "solution.py", "task.md", "tasks.json"]);
+  assert.equal(hashes["tasks.json"], sha256(""));
+  assert.equal(inits[0]!.candidateRevision, 0);
 });
 
 test("roles.<role>.temperature null sends no temperature for that role", async () => {

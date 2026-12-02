@@ -69,6 +69,14 @@ function checkReplySettings(mode: RepositoryMode, config: Config, policy: RepoPo
   // Task 9 removes this line when pi-task-driven gains its tool-less reply protocol.
   if (mode === "pi-task-driven" && withoutTools.length) throw new Error(`roles.${withoutTools[0]}.tools false is not yet supported in mode ${mode}`);
   if (withoutTools.length && !config.replyFile) throw new Error(`roles.${withoutTools[0]}.tools false needs replyFile in mode ${mode}`);
+  // As in the paper, pi-gvs5h's planners see one solution, and it is what every writing role writes: the reply file when the
+  // writing roles have no tools, or the patch of their edits when they have tools.
+  const withTools = writingRoles[mode].filter((role) => !withoutTools.includes(role));
+  if (config.replyFile && mode === "pi-gvs5h" && withTools.length) {
+    throw new Error(`replyFile is set while ${withTools.join(" and ")} ${withTools.length > 1 ? "have" : "has"} tools. pi-gvs5h shows its ` +
+      "planners one solution: the reply file when worker and finalize have no tools (the paper's setup), or the patch of every edit " +
+      "when they have tools. Remove replyFile, or set tools: false for worker and finalize.");
+  }
   if (config.replyFile && mode !== "pi-gvs5h" && !withoutTools.length) {
     throw new Error(`replyFile is not used by mode ${mode} while every writing role has tools`);
   }
@@ -141,6 +149,8 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   const recordedRevisions = new Set<string>();
   let committed: Awaited<ReturnType<typeof workspace.patch>> | undefined;
   let receiptNumber = 0;
+  /** How many times the checks have run in the folder; a check may change the files a patch measured. */
+  let checkRuns = 0;
   let rounds = 0;
   let baseline: readonly RepoCheckResult[] = [];
   let baselineDigest: string | undefined;
@@ -166,6 +176,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
 
   async function runChecks(label: "baseline" | "candidate", digest: string): Promise<readonly RepoCheckResult[]> {
     if (!policy.checks.length) return [];
+    checkRuns += 1;
     const results: RepoCheckResult[] = [];
     for (const check of policy.checks) {
       context.signal.throwIfAborted();
@@ -181,8 +192,11 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     return results;
   }
 
-  async function checkCandidate(role: string, restoreDigest?: string): Promise<void> {
+  /** Record and check the folder's candidate. Resolves to its patch while the folder is still as that patch measured it (no
+   * check ran after it), so a caller that needs the current patch right away can use it instead of taking another. */
+  async function checkCandidate(role: string, restoreDigest?: string): Promise<Awaited<ReturnType<typeof workspace.patch>> | undefined> {
     const candidate = await workspace.patch();
+    const runs = checkRuns;
     context.signal.throwIfAborted();
     if (restoreDigest !== undefined && restoreDigest !== candidate.digest) {
       throw new Error("Restored candidate does not match its checkpoint");
@@ -213,6 +227,7 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
       lastPublicValid = candidate;
       context.store.event("repository_candidate_promoted", { candidateSha256: candidate.digest });
     }
+    return checkRuns === runs ? candidate : undefined;
   }
 
   async function restorePublicValid(): Promise<boolean> {
@@ -333,9 +348,12 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
    * tools, and the repository's checks are its verifier. */
   async function paper(): Promise<string> {
     const replyFile = config.replyFile;
+    /** The patch settle just took, while nothing has run in the folder since: the solution() call right after it uses it once. */
+    let settled: string | undefined;
     const result = await runGvs5h({ problem: task, maxRounds: config.maxRounds, model: pi.model.id,
       hasChecks: policy.checks.length > 0, signal: context.signal }, {
       async call(request) {
+        settled = undefined;
         const [system, user] = request.messages;
         const writes = protocol.roles[baseRole(request.role) as keyof typeof protocol.roles].writes === true;
         const reply = await call({ role: request.role, prompt: user!.content, systemPrompt: system!.content,
@@ -346,13 +364,15 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
         const before = committed?.digest ?? baselineDigest;
         // Only a writing role without tools writes its reply's code: one with tools has made its own edits.
         if (code && toolless(config, role)) await workspace.write(replyFile!, code);
-        await checkCandidate(role);
+        settled = (await checkCandidate(role))?.text;
         return committed?.digest !== before;
       },
       // The solution the roles are shown: replyFile's content (none yet while it does not exist), or else the candidate patch.
       async solution(signal) {
         signal.throwIfAborted();
-        if (!replyFile) return (await workspace.patch()).text;
+        const latest = settled;
+        settled = undefined;
+        if (!replyFile) return latest ?? (await workspace.patch()).text;
         try { return await workspace.read(replyFile); } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
           throw error;
@@ -369,7 +389,8 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   }
 
   try {
-    await writeLedger("init", { plan: "", notes: "", tasks: [] });
+    // pi-gvs5h's paper loop writes its own ledger, its init included.
+    if (mode !== "pi-gvs5h") await writeLedger("init", { plan: "", notes: "", tasks: [] });
     const base = await workspace.patch();
     baseline = await runChecks("baseline", base.digest);
     baselineDigest = base.digest;

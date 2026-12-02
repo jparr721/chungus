@@ -30,8 +30,30 @@ function splitPythonLines(text: string): string[] {
   return lines;
 }
 
+/** Python's text[start:end], counting code points as Python does. A negative bound counts from the end. It walks only from
+ * the end a bound counts from, so a short slice at either end of a long text stays cheap. */
 export function crop(text: string, start: number, end?: number): string {
-  return [...text].slice(start, end).join("");
+  const from = codePointOffset(text, start);
+  const to = end === undefined ? text.length : codePointOffset(text, end);
+  return from < to ? text.slice(from, to) : "";
+}
+
+const isHigh = (unit: number) => unit >= 0xd800 && unit <= 0xdbff;
+const isLow = (unit: number) => unit >= 0xdc00 && unit <= 0xdfff;
+
+/** The UTF-16 offset of code point `bound`, clamped to the text; a surrogate pair is one code point, a lone surrogate one. */
+function codePointOffset(text: string, bound: number): number {
+  let offset = bound < 0 ? text.length : 0;
+  if (bound < 0) {
+    for (let count = -bound; count > 0 && offset > 0; count -= 1) {
+      offset -= isLow(text.charCodeAt(offset - 1)) && isHigh(text.charCodeAt(offset - 2)) ? 2 : 1;
+    }
+  } else {
+    for (let count = bound; count > 0 && offset < text.length; count -= 1) {
+      offset += isHigh(text.charCodeAt(offset)) && isLow(text.charCodeAt(offset + 1)) ? 2 : 1;
+    }
+  }
+  return offset;
 }
 
 export function stripThink(text: string): string {

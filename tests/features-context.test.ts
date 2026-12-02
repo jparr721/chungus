@@ -84,7 +84,7 @@ test("threshold, context selection decision: when every score is below minScore 
   assert.deepEqual(selection?.included, []);
 });
 
-test("context selection decision, pi-gvs5h", { skip: "pi-gvs5h never reads research.context or builds a decision model (src/pi/repository.ts:95,156); see the heuristic todo above" });
+test("context selection decision, pi-gvs5h", { skip: "pi-gvs5h follows the paper; research.context does not apply and it builds no decision model" });
 test("context selection decision, pi-standard", { skip: "does not apply: pi-standard has no handoff" });
 
 // --- Compaction (mask) -------------------------------------------------------------------------------
@@ -148,7 +148,7 @@ test("threshold, compaction decision: when every score is below minScore every e
 });
 
 test("compaction decision, pi-standard", { skip: "pi-standard never applies research.context; see the compaction mask todo above" });
-test("compaction decision, pi-gvs5h", { skip: "pi-gvs5h never applies research.context; see the compaction mask todo above" });
+test("compaction decision, pi-gvs5h", { skip: "pi-gvs5h follows the paper; research.context does not apply" });
 
 // --- Retrieval ---------------------------------------------------------------------------------------
 
