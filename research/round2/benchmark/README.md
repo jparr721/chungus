@@ -3,10 +3,14 @@
 This directory adapts the existing Chungus benchmark runner; it does not
 change implementation code or make model requests on its own.
 
-**Current state:** 9 offline preparation, grader-interface and result-analysis tests pass. The actual
-LiveCodeBench and SWE-bench graders, provider requests, and budget accounting
-on live receipts have not been tested in this environment. The local dependency
-install failed with npm DNS resolution, and Docker access was denied.
+**Current state (December 2, 2026):** This page was first written before any live
+run, when provider requests, Docker and the official graders were untested here.
+That is out of date for SWE-rebench. The Harbor runner described under
+[Full Harbor benchmark](#full-harbor-benchmark) has made paid runs in Docker,
+graded by each task's official verifier through Harbor. Its controls scored the
+untouched checkout 0 and the reference fix 1 on all 24 cohort tasks. This update
+does not re-check the `run.ts` driver or the LiveCodeBench (`lcb-oci.ts`) and
+SWE-bench Verified (`swe-grader.ts`) grader modules described in sections 1–4.
 
 ## 1. Freeze the datasets
 
@@ -266,7 +270,15 @@ combined into the same version history.
 
 ### Multi-task benchmark history
 
-The [December 1 snapshot](snapshots/2026-12-01/README.md) includes the six-configuration comparison, a cost plot and a downloadable dashboard with the underlying measurements.
+The [December 1 snapshot](snapshots/2026-12-01/README.md), corrected on December 2, has the six-configuration comparison. It counts Harbor's grade for every run of the published run, including the ten that ended in an error (each graded 0), and counts no retries. Standalone Pi solved 10 of 24 bugs; the best Chungus setups solved 9.
+
+**These results are superseded.** The benchmark path ran a different Chungus from the one a user runs, and the run had other limits: benchmark-only settings; no checks or compaction in any setup and the context-selection setting `full` (nothing excluded), and no decision model in Standard and Task-driven; one attempt per setup; the 3,000-second agent time limit lifted; and the same 24 bugs also used to debug and tune Chungus. See the [audit](../../../docs/audit/2026-12-02-what-went-wrong.md). The snapshot's cost plot, PNG grid and dashboard are from the December 1 version, which counted retries, and are superseded too.
+
+Three statements elsewhere on this page do not describe the published run:
+
+- The published run used six setups with one attempt each, not every ablation. The planned run of every ablation (`chungus-2026-11-29T05-40-30-039Z`, 21 setups × 3 attempts) stopped after about 130 trials.
+- In the published run, two trials stopped because Jev rejected a request as too large, although requests were already split using an estimate of Jev's window. Re-splitting a request after Jev rejects it was added afterwards (commit `3e308da`) and was not part of the published run.
+- The runner and its dashboard treat a run that ends in an error as ungraded. The corrected snapshot counts Harbor's recorded grade of 0 for those runs instead.
 
 Run `node research/round2/benchmark/benchmark-history.mjs` to rebuild
 `~/.cache/chungus/benchmarks/swe-rebench-july-2026/benchmarks/history.html`
