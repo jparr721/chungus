@@ -51,6 +51,13 @@
       "problems": 100,
       "stdin": 73,
       "functional": 27
+    },
+    "evaluator": {
+      "repository": "https://github.com/slee-persis/GVS5H",
+      "commit": "40ec3d29a809e0c0a64a4f360fae3085d8f2464f",
+      "files": {},
+      "requirements": {},
+      "timeoutSec": null
     }
   },
   "oracle": {
