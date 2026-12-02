@@ -69,14 +69,21 @@ def plan_fixture(root, **overrides):
     (root / "settings").mkdir(exist_ok=True)
     (root / setups[2]["settingsFile"]).write_text("{}")
     tasks = [{"id": f"task-{i}", "baseCommit": str(i) * 40, "package": f"tasks/task-{i}/package", "taskName": f"fixture/task-{i}",
-              "taskChecksum": f"checksum-{i}", "instructionSha256": "c" * 64, "agentTimeoutSec": 100.0} for i in range(3)]
+              "taskChecksum": f"checksum-{i}", "instructionSha256": "c" * 64, "agentTimeoutSec": 100.0, "reference": True,
+              "answerFile": None} for i in range(3)]
     for task in tasks:
         (root / task["package"]).mkdir(parents=True, exist_ok=True)
         task["taskTreeSha256"] = tree_digest(root / task["package"])
-    return {"schemaVersion": 3, "version": "fixture", "runNamespace": "123456789abc", "attempts": 2, "parallel": 4,
+    return {"schemaVersion": 3, "benchmark": "swe-rebench", "version": "fixture", "runNamespace": "123456789abc",
+            "attempts": 2, "parallel": 4,
             "model": "acme/big", "thinking": "high", "keyEnv": "ACME_KEY", "decisionKeyEnv": "RANKER_KEY",
             "allowedHosts": ["api.acme.test", "api.ranker.test"], "decisionModels": ["ranker/small"], "piVersion": "1.2.3", "taskTimeLimits": False, "prices": {},
             "implementationSha256": "frozen", "tasks": tasks, "setups": setups, **overrides}
+
+
+INVENTORY = {"schemaVersion": 1, "dataset": "d", "revision": "r", "sourceTreeSha256": "0" * 64, "harborVersion": "9.9.9",
+             "networkRequired": [], "tasks": [{"id": "task-a", "issuePublished": "2026-05-01", "solutionPublished": "2026-05-02"},
+                                              {"id": "task-b", "solutionPublished": "2026-05-03"}]}
 
 
 # What resume reports of the frozen selection: the model and thinking level, and the variables live reads keys from.
@@ -297,10 +304,10 @@ class TrialConfigTest(unittest.TestCase):
 
 class PrepareTest(unittest.TestCase):
     def prepare_fixture(self, root, settings=None, **selection):
-        cohort = {"dataset": "d", "revision": "r", "tasks": [{"id": "task-a", "instructionSha256": "a" * 64},
-                                                             {"id": "task-b", "instructionSha256": "b" * 64}]}
+        cohort = {"schemaVersion": 1, "dataset": "d", "revision": "r", "sourceTreeSha256": "0" * 64, "networkMode": "no-network",
+                  "tasks": [{"id": "task-a", "instructionSha256": "a" * 64}, {"id": "task-b", "instructionSha256": "b" * 64}]}
         (root / "cohort.json").write_text(json.dumps(cohort))
-        (root / "inventory.json").write_text("{}")
+        (root / "inventory.json").write_text(json.dumps(INVENTORY))
         (root / "variants").mkdir()
         (root / "variants/entry.json").write_text(json.dumps({"research": {
             "decision": {"mode": "native-classifier", "model": {"provider": "ranker", "id": "small"}}}}))
@@ -320,12 +327,11 @@ class PrepareTest(unittest.TestCase):
 
         options = {"model": "acme/big", "thinking": "high", "allowed_hosts": ["api.acme.test", "api.ranker.test"],
                    "key_env": "ACME_KEY", "decision_key_env": "RANKER_KEY", **selection}
-        with mock.patch("harbor_benchmark.load_scope", return_value=cohort), \
-             mock.patch("harbor_benchmark.validate_source", return_value=inventory) as validate, \
+        with mock.patch("swe_rebench.validate_source", return_value=inventory) as validate, \
              mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"), \
              mock.patch("harbor_benchmark.package_versions", return_value={"pi": "1.2.3", "bun": "4.5.6"}), \
              mock.patch("harbor_benchmark.harbor_version", return_value="9.9.9"), \
-             mock.patch("harbor_benchmark.derived_package", side_effect=derive), \
+             mock.patch("swe_rebench.derived_package", side_effect=derive), \
              mock.patch.dict(os.environ, {"ACME_KEY": SECRET, "RANKER_KEY": SECRET}):
             plan = prepare(root / "run", settings=user, **options)
         return plan, derived, validate
@@ -342,8 +348,13 @@ class PrepareTest(unittest.TestCase):
             self.assertEqual((plan["attempts"], plan["parallel"], plan["taskTimeLimits"], plan["tasksFilter"]), (2, 3, False, None))
             self.assertEqual(plan["setupHosts"], ["registry.example.test"])
             self.assertEqual(plan["prices"], {"ranker/small": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0}})
-            self.assertEqual(plan["cohort"]["sha256"], hashlib.sha256((root / "cohort.json").read_bytes()).hexdigest())
-            self.assertEqual(plan["inventory"]["sha256"], hashlib.sha256(b"{}").hexdigest())
+            file_hash = lambda name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+            self.assertEqual(plan["benchmark"], "swe-rebench")
+            self.assertEqual(plan["source"], {"dataset": "d", "revision": "r", "release": str(root / "release"),
+                                              "inventory": {"path": str(root / "inventory.json"), "sha256": file_hash("inventory.json")},
+                                              "cohort": {"path": str(root / "cohort.json"), "sha256": file_hash("cohort.json")}})
+            self.assertEqual({"dataset", "revision", "releasePath", "inventory", "cohort"} & plan.keys(), set(),
+                             "the source is recorded once, under source")
             self.assertEqual(plan["settings"]["sha256"], hashlib.sha256((root / "bench.json").read_bytes()).hexdigest())
             self.assertEqual(validate.call_args.args[1:], (cohort_of(root), root / "inventory.json"))
             self.assertEqual([s["id"] for s in plan["setups"]], ["pi", "pi-standard", "pi-task-driven_entry"])
@@ -354,6 +365,11 @@ class PrepareTest(unittest.TestCase):
             self.assertIn("--config", frozen["command"])
             self.assertEqual([t["id"] for t in plan["tasks"]], ["task-a", "task-b"])
             self.assertEqual((plan["tasks"][0]["instructionSha256"], plan["tasks"][0]["agentTimeoutSec"]), ("a" * 64, 3000.0))
+            self.assertEqual([(t["reference"], t["answerFile"], t["package"]) for t in plan["tasks"]],
+                             [(True, None, "tasks/task-a/package"), (True, None, "tasks/task-b/package")])
+            (root / "fixture").mkdir()
+            self.assertEqual(set(plan["tasks"][0]) - {"repository"}, set(plan_fixture(root / "fixture")["tasks"][0]),
+                             "the fixture plan's task entries have every key a prepared plan has")
             self.assertEqual(derived, [("task-a", ["registry.example.test"]), ("task-b", ["registry.example.test"])])
             for path in output.rglob("*"):
                 if path.is_file():
@@ -412,6 +428,10 @@ class ReportTest(unittest.TestCase):
             summary = harbor_benchmark.write_report(root, plan, harbor_benchmark.collect(root, plan),
                                                     json.loads((root / "controls.json").read_text()))
             written = json.loads((root / "trials.json").read_text())
+            page = (root / "report.html").read_text()
+        self.assertIn("<title>swe-rebench benchmark</title>", page)
+        self.assertIn("<h1>swe-rebench benchmark · fixture</h1>", page)
+        self.assertNotIn("SWE-rebench benchmark", page)
         self.assertEqual([(r["task"], r["setup"], r["outcome"]) for r in written["trials"]], [("task-0", "pi", "solved")])
         self.assertEqual([(r["task"], r["setup"], r["attempt"], r["reason"], r["outcome"], r["usage"]["costUsd"])
                           for r in written["archived"]],
@@ -712,7 +732,9 @@ class CommandLineTest(unittest.TestCase):
     def test_setups_lists_what_a_settings_file_would_run_without_preparing(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            (root / "cohort.json").write_text(json.dumps({"tasks": [{"id": "a"}, {"id": "b"}]}))
+            (root / "cohort.json").write_text(json.dumps({"schemaVersion": 1, "dataset": "d", "revision": "r",
+                                                          "sourceTreeSha256": "0" * 64, "networkMode": "no-network",
+                                                          "tasks": [{"id": "a"}, {"id": "b"}]}))
             (root / "s.json").write_text(json.dumps({"research": {
                 "decision": {"mode": "chat-json", "model": {"provider": "ranker", "id": "small"}}}}))
             settings = root / "bench.json"
@@ -724,6 +746,7 @@ class CommandLineTest(unittest.TestCase):
                 harbor_benchmark.main()
             described = json.loads(out.getvalue())
             self.assertFalse((root / "runs").exists(), "setups writes nothing")
+        self.assertEqual(described["benchmark"], "swe-rebench")
         self.assertEqual([s["id"] for s in described["setups"]], ["pi", "pi-gvs5h_s"])
         self.assertEqual([(s["decisionModel"], s["decisionMode"]) for s in described["setups"]],
                          [(None, None), ("ranker/small", "chat-json")])

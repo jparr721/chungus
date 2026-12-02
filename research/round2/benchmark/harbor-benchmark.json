@@ -1,4 +1,5 @@
 {
+  "benchmark": "swe-rebench",
   "release": "~/.cache/chungus/benchmarks/swe-rebench-07-2026",
   "releaseInventory": "swe-rebench-2026-07-r4-provenance.json",
   "cohort": "swe-rebench-control-cohort.json",

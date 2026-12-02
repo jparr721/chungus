@@ -1,5 +1,6 @@
 """SWE-rebench: read a downloaded Harbor release without executing it, check it against the release's inventory
-file and the cohort, and write each cohort task's offline Harbor package.
+file and the cohort, and write each cohort task's offline Harbor package. The benchmark runner reads SWE-rebench
+only through `cohort_ids`, `load`, `package` and `published`.
 
 The inventory file (`releaseInventory` in the benchmark settings) records the facts the release is checked
 against: dataset, revision, tree hash, the Harbor version its task checksums were taken with, its languages,
@@ -231,6 +232,51 @@ def derived_package(release, destination, row, setup_hosts):
     if sha(task.instruction.encode()) != row["instructionSha256"]:
         raise ValueError("Harbor's instruction differs from the frozen task instruction")
     return task, checksum
+
+
+def cohort_rows(scope, selected):
+    """The cohort's rows in order, only those `selected` names when it is not None."""
+    rows = scope["tasks"]
+    if selected is None:
+        return rows
+    known = {row["id"] for row in rows}
+    unknown = [task for task in selected if task not in known]
+    if unknown:
+        raise ValueError(f"Tasks not in the cohort: {', '.join(unknown)}")
+    return [row for row in rows if row["id"] in set(selected)]
+
+
+def cohort_ids(settings):
+    """The cohort's task IDs in order, after the settings' `tasks` filter (unknown IDs are refused)."""
+    return [row["id"] for row in cohort_rows(load_scope(settings["cohort"]), settings["tasks"])]
+
+
+def load(settings, fetch):
+    """Check the downloaded release against its inventory and the cohort. The operator downloads the release, so
+    `fetch` changes nothing here."""
+    release, inventory_path = Path(settings["release"]), Path(settings["releaseInventory"])
+    scope = load_scope(settings["cohort"])
+    rows = cohort_rows(scope, settings["tasks"])
+    tasks = validate_source(release, scope, inventory_path)
+    listed = {row["id"]: row for row in load_inventory(inventory_path)["tasks"]}
+    return {"dataset": scope["dataset"], "revision": scope["revision"], "rows": rows, "release": release,
+            "tasks": tasks, "inventory": listed}
+
+
+def package(source, row, destination, settings):
+    """Write the cohort task's offline Harbor package at `destination`; return its entry in the run plan. The
+    answer is the checkout itself, and every task has a reference fix for the oracle control."""
+    task, checksum = derived_package(source["release"], destination, row, settings["setupHosts"])
+    found = source["tasks"][row["id"]]
+    return {"id": row["id"], "baseCommit": found["baseCommit"], "repository": found["repository"],
+            "instructionSha256": row["instructionSha256"], "agentTimeoutSec": task.config.agent.timeout_sec,
+            "taskName": task.name, "taskChecksum": checksum, "reference": True, "answerFile": None}
+
+
+def published(source):
+    """Each cohort task's source publication dates (YYYY-MM-DD): its issue's and its fix's, from the inventory."""
+    return {row["id"]: [day for day in (source["inventory"][row["id"]].get(key) for key in ("issuePublished", "solutionPublished"))
+                        if day is not None] for row in source["rows"]}
 
 
 if __name__ == "__main__":

@@ -18,11 +18,11 @@ def write(path, value):
 class DefaultsTest(unittest.TestCase):
     def test_defaults_are_the_shipped_data_file(self):
         settings = load_settings()
-        self.assertEqual(settings["file"], str(DEFAULTS))
+        self.assertEqual(settings["file"], str(DEFAULTS["swe-rebench"]))
         self.assertEqual((settings["attempts"], settings["parallel"], settings["taskTimeLimits"]), (3, 12, False))
         self.assertIsNone(settings["tasks"])
         self.assertEqual(settings["prices"], {})
-        here = DEFAULTS.parent
+        here = DEFAULTS["swe-rebench"].parent
         self.assertEqual(settings["cohort"], str(here / "swe-rebench-control-cohort.json"))
         self.assertEqual(settings["releaseInventory"], str(here / "swe-rebench-2026-07-r4-provenance.json"))
         self.assertEqual(settings["release"], str(Path.home() / ".cache/chungus/benchmarks/swe-rebench-07-2026"))
@@ -31,6 +31,19 @@ class DefaultsTest(unittest.TestCase):
         self.assertEqual(settings["setups"], [
             {"id": "pi", "agent": "pi"}, {"mode": "pi-standard"}, {"mode": "pi-gvs5h"}, {"mode": "pi-task-driven"},
             {"mode": "pi-single-budgeted"}, {"settingsFolder": str(here / "settings"), "modes": ["pi-task-driven"]}])
+
+    def test_the_kind_picks_its_defaults_and_its_own_keys(self):
+        settings = load_settings()
+        self.assertEqual(settings["benchmark"], "swe-rebench")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "s.json"
+            for kind in ("no-such-benchmark", ["swe-rebench"]):
+                write(path, {"benchmark": kind})
+                with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "benchmark must be one of swe-rebench"):
+                    load_settings(path)
+            write(path, {"benchmark": "swe-rebench", "attempts": 1})
+            self.assertEqual((load_settings(path)["benchmark"], load_settings(path)["defaults"]),
+                             ("swe-rebench", str(DEFAULTS["swe-rebench"])))
 
     def test_a_settings_file_overrides_only_what_it_names_and_its_paths_resolve_beside_it(self):
         with tempfile.TemporaryDirectory() as directory:

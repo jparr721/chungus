@@ -16,7 +16,7 @@ import type { reviewSweRebenchDirectory } from "../research/round2/benchmark/swe
 const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
 /** What the runner's `setups` phase reports for a fixture settings file. */
 function described(changes: Partial<BenchmarkDescription> = {}): BenchmarkDescription {
-  return { settings: "/fixture/settings.json", release: "/fixture/release", runs: "/fixture/runs", review: null, cutoffs: {},
+  return { benchmark: "swe-rebench", settings: "/fixture/settings.json", release: "/fixture/release", runs: "/fixture/runs", review: null, cutoffs: {},
     setups: [{ id: "pi", decisionModel: null }, { id: "pi-standard", decisionModel: null }], tasks: 2, attempts: 3, parallel: 4, trials: 12,
     ...changes };
 }
@@ -83,17 +83,17 @@ async function settingsFolder(t: { after(fn: () => Promise<void>): void }) {
 
 function fakePi(approve: boolean, model = "fixture-luna", cwd = "/fixture", provider = "openai", keyRequests: string[] = []) {
   const handlers = new Map<string, (raw: string, ctx: ExtensionCommandContext) => Promise<void>>();
-  const confirmations: string[] = [], notifications: string[] = [], widgets: string[][] = [], entries: unknown[] = [];
+  const confirmations: string[] = [], titles: string[] = [], notifications: string[] = [], widgets: string[][] = [], entries: unknown[] = [];
   const pi = {
     registerCommand(name: string, options: { handler: (raw: string, ctx: ExtensionCommandContext) => Promise<void> }) { handlers.set(name, options.handler); },
     on() {}, getThinkingLevel() { return "medium"; }, appendEntry(_name: string, entry: unknown) { entries.push(entry); },
   } as unknown as ExtensionAPI;
   const ctx = { hasUI: true, cwd, thinkingLevel: "medium", model: { provider, id: model, baseUrl: fixtureProviders[provider]?.baseUrl },
     modelRegistry: fixtureRegistry(keyRequests),
-    ui: { confirm: async (_title: string, value: string) => { confirmations.push(value); return approve; },
+    ui: { confirm: async (title: string, value: string) => { titles.push(title); confirmations.push(value); return approve; },
       notify(value: string) { notifications.push(value); }, setStatus() {}, setWidget(_key: string, lines?: string[]) { if (lines) widgets.push(lines); } },
   } as unknown as ExtensionCommandContext;
-  return { pi, ctx, handlers, confirmations, notifications, widgets, entries };
+  return { pi, ctx, handlers, confirmations, titles, notifications, widgets, entries };
 }
 
 test("there is no one-task paired diagnostic command; one task runs through the benchmark's task filter", async () => {
@@ -411,10 +411,11 @@ test("the full benchmark confirms what the runner reports and fetches a decision
     } });
     await fake.handlers.get("chungus")!("benchmark full", fake.ctx);
     await new Promise<void>(resolve => setImmediate(resolve));
-    return { requests, started, confirmations: fake.confirmations };
+    return { requests, started, confirmations: fake.confirmations, titles: fake.titles };
   };
   const both = await run(described({ setups: [{ id: "pi", decisionModel: null }, ranked, { ...ranked, id: "pi-standard_ranked" }], trials: 18 }));
   assert.deepEqual(both.requests, ["fixture-lab", "fixture-decisions"]);
+  assert.deepEqual(both.titles, ["Run the full swe-rebench benchmark?"], "the title names the benchmark the settings run");
   assert.deepEqual(both.started[0]!.selection.hosts, ["inference.fixture-lab.test", "decisions.fixture.test"]);
   assert.deepEqual(both.started[0]!.selection.keys, { FIXTURE_LAB_KEY: "saved-lab-key", FIXTURE_DECISION_KEY: "saved-decision-key" });
   assert.match(both.confirmations[0]!, /Model: fixture-lab\/coder · medium · decision model fixture-decisions\/ranker\n/);
@@ -646,16 +647,16 @@ test("a command uses --settings FILE, else the default settings file in Pi's fol
 });
 
 test("the runner's setups reply is checked before anything starts, and decision models are listed once", () => {
-  const reply = { settings: "/s.json", release: "/release", runs: "/runs", review: null, cutoffs: { "acme/big": "2026-05-18" },
+  const reply = { benchmark: "swe-rebench", settings: "/s.json", release: "/release", runs: "/runs", review: null, cutoffs: { "acme/big": "2026-05-18" },
     setups: [{ id: "pi", agent: "pi", mode: null, settings: null, decisionModel: null, decisionMode: null },
       { id: "a", agent: "chungus", mode: "pi-task-driven", settings: "/a.json", decisionModel: "ns/acme/ranker", decisionMode: "native-classifier" },
       { id: "b", agent: "chungus", mode: "pi-standard", settings: "/a.json", decisionModel: "ns/acme/ranker", decisionMode: "native-classifier" }],
     decisionModels: ["ns/acme/ranker"], tasks: 2, attempts: 3, parallel: 4, trials: 18 };
   const description = benchmarkDescription(JSON.stringify(reply));
-  assert.deepEqual([description.runs, description.review, description.cutoffs, description.setups.map(setup => setup.id)],
-    ["/runs", null, { "acme/big": "2026-05-18" }, ["pi", "a", "b"]]);
+  assert.deepEqual([description.benchmark, description.runs, description.review, description.cutoffs, description.setups.map(setup => setup.id)],
+    ["swe-rebench", "/runs", null, { "acme/big": "2026-05-18" }, ["pi", "a", "b"]]);
   assert.deepEqual(decisionModelsOf(description), [{ mode: "native-classifier", provider: "ns", id: "acme/ranker" }]);
-  for (const changed of [{ runs: "" }, { review: 3 }, { cutoffs: [] }, { cutoffs: { big: "2026-05-18" } }, { trials: 17 }, { setups: [] },
+  for (const changed of [{ benchmark: "" }, { benchmark: undefined }, { runs: "" }, { review: 3 }, { cutoffs: [] }, { cutoffs: { big: "2026-05-18" } }, { trials: 17 }, { setups: [] },
     { setups: [{ id: "x", decisionModel: "acme/ranker", decisionMode: null }] }, { setups: [{ id: "x", decisionModel: null, decisionMode: "chat-json" }] },
     { tasks: 0 }, { conditions: 3, setups: undefined }])
     assert.throws(() => benchmarkDescription(JSON.stringify({ ...reply, ...changed })), /did not describe the benchmark settings/, JSON.stringify(changed));
@@ -672,13 +673,14 @@ async function installedHarbor(t: { skip(message: string): void }) {
 test("contract: the real runner's setups reply is what the extension reads", async t => {
   if (!await installedHarbor(t)) return;
   const root = await settingsFolder(t);
-  await writeFile(join(root, "cohort.json"), json({ tasks: [{ id: "a" }, { id: "b" }] }));
+  await writeFile(join(root, "cohort.json"), json({ schemaVersion: 1, dataset: "d", revision: "r", sourceTreeSha256: "0".repeat(64),
+    networkMode: "no-network", tasks: [{ id: "a" }, { id: "b" }] }));
   await writeFile(join(root, "ranked.json"), json({ research: { decision: { mode: "native-classifier", model: { provider: "acme", id: "ranker" } } } }));
   await writeFile(join(root, "bench.json"), json({ cohort: "cohort.json", release: "release", runs: "runs", review: "reviewed",
     cutoffs: { "acme/big": "2026-05-18" }, attempts: 2, parallel: 5,
     setups: [{ id: "pi", agent: "pi" }, { mode: "pi-task-driven", settings: "ranked.json" }] }));
   const description = await describeHarborBenchmark(join(root, "bench.json"));
-  assert.deepEqual(description, { settings: join(root, "bench.json"), release: join(root, "release"), runs: join(root, "runs"),
+  assert.deepEqual(description, { benchmark: "swe-rebench", settings: join(root, "bench.json"), release: join(root, "release"), runs: join(root, "runs"),
     review: join(root, "reviewed"), cutoffs: { "acme/big": "2026-05-18" },
     setups: [{ id: "pi", decisionModel: null }, { id: "pi-task-driven_ranked", decisionModel: { mode: "native-classifier", provider: "acme", id: "ranker" } }],
     tasks: 2, attempts: 2, parallel: 5, trials: 8 });

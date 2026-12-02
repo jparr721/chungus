@@ -38,7 +38,7 @@ test("history reads runs prepared by the runner and lists the runs it cannot rea
   await mkdir(run);
   const setups = [{ id: "pi", agent: "pi", mode: null, settingsSha256: null }, { id: "pi-standard", agent: "chungus", mode: "pi-standard", settingsSha256: null }];
   const tasks = ["a", "b"].map(id => ({ id, taskChecksum: "sum-" + id }));
-  await writeFile(join(run, "plan.json"), JSON.stringify({ schemaVersion: 3, version: "v1", dataset: "d", revision: "r", model: "acme/big",
+  await writeFile(join(run, "plan.json"), JSON.stringify({ schemaVersion: 3, version: "v1", source: { dataset: "d", revision: "r" }, model: "acme/big",
     thinking: "high", piVersion: "1.2.3", taskTimeLimits: false, attempts: 1, implementationSha256: "i", prices: {}, decisionModels: [], tasks, setups }));
   await writeFile(join(run, "controls.json"), JSON.stringify({ a: { nop: 0, oracle: 1, eligible: true }, b: { nop: 0, oracle: 0, eligible: false } }));
   await writeFile(join(run, "trials.json"), JSON.stringify({ trials: [row("a", "pi", "solved"), row("a", "pi-standard", "harness failure", null)],
@@ -62,6 +62,7 @@ test("history reads runs prepared by the runner and lists the runs it cannot rea
     { directory: "older", reason: "prepared before failures were classified three ways (plan schema 1); see snapshots/2026-12-01" },
     { directory: "unknown", reason: "not prepared by this version of harbor_benchmark.py" }]);
   const [loaded] = history.runs;
+  assert.deepEqual([loaded.dataset, loaded.revision], ["d", "r"], "the plan records its source under source");
   assert.deepEqual(loaded.setups.map(s => [s.id, s.solved, s.harnessFailures, s.providerFailures, s.allUsd]),
     [["pi", 1, 0, 0, 0.76], ["pi-standard", 0, 1, 0, 0]]);
   const slot = loaded.slots.find(s => s.task === "a" && s.setup === "pi");

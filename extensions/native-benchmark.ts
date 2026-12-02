@@ -227,6 +227,8 @@ export interface DecisionModel {
 
 /** What the runner says a benchmark settings file runs (`harbor_benchmark.py setups`). */
 export interface BenchmarkDescription {
+  /** The benchmark kind the settings name, such as swe-rebench. */
+  readonly benchmark: string;
   /** The file the runner read: the user's, or its own defaults. */
   readonly settings: string;
   readonly release: string;
@@ -268,13 +270,13 @@ export function benchmarkDescription(value: string): BenchmarkDescription {
   }) : [];
   const cutoffs = row.cutoffs && typeof row.cutoffs === "object" && !Array.isArray(row.cutoffs) ? row.cutoffs as Record<string, unknown> : undefined;
   const counts = [row.tasks, row.attempts, row.parallel, row.trials];
-  if (!text(row.settings) || !text(row.release) || !text(row.runs) || !(row.review === null || text(row.review)) ||
+  if (!text(row.benchmark) || !text(row.settings) || !text(row.release) || !text(row.runs) || !(row.review === null || text(row.review)) ||
       !cutoffs || !Object.entries(cutoffs).every(([model, day]) => modelName.test(model) && text(day)) ||
       !setups.length || setups.some(setup => setup === undefined) || !counts.every(positive) ||
       row.trials !== (row.tasks as number) * setups.length * (row.attempts as number))
     throw new Error("The benchmark runner did not describe the benchmark settings. Nothing started.");
   const [tasks, attempts, parallel, trials] = counts as number[];
-  return { settings: row.settings as string, release: row.release as string, runs: row.runs as string,
+  return { benchmark: row.benchmark as string, settings: row.settings as string, release: row.release as string, runs: row.runs as string,
     review: row.review as string | null, cutoffs: cutoffs as Record<string, string>,
     setups: setups as { id: string; decisionModel: DecisionModel | null }[],
     tasks: tasks!, attempts: attempts!, parallel: parallel!, trials: trials! };

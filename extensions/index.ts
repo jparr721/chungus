@@ -182,7 +182,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
           ? await ctx.ui.confirm("Run the official no-model controls?", header +
             `${plan.tasks} tasks × 2 controls = ${plan.tasks * 2} no-model trials, ${plan.parallel} at a time.\n` +
             "Resume continues this run with paid trials.")
-          : await ctx.ui.confirm("Run the full benchmark?", header +
+          : await ctx.ui.confirm(`Run the full ${described.benchmark} benchmark?`, header +
             `Setups: ${described.setups.map(setup => setup.id).join(", ")}\n` +
             `${plan.tasks} tasks × ${plan.setups} setups × ${plan.attempts} attempts = ${plan.trials} trials, ${plan.parallel} at a time.\n` +
             `First, ${plan.tasks * 2} official no-model controls run (the untouched checkout and the reference fix of each task); ` +

@@ -1,7 +1,8 @@
-"""The Harbor SWE-rebench benchmark: every cohort task x every setup x attempts, each graded by the task's own verifier.
+"""The Harbor benchmark: every cohort task x every setup x attempts, each graded by the task's own verifier.
 
 Every choice comes from a benchmark settings file (defaults: harbor-benchmark.json) or the command line, and the
-plan records what it used. Standalone Pi runs through Harbor's Pi agent; every Chungus setup runs
+plan records what it used. The settings name the benchmark kind, and the runner reads that kind's tasks only
+through its module (SOURCES). Standalone Pi runs through Harbor's Pi agent; every Chungus setup runs
 `node dist/src/cli.js run ...`, the command a user runs, in the task's own container.
 
 Phases:
@@ -15,7 +16,7 @@ Phases:
   cleanup  --output DIR                         remove this run's leftover Docker containers and networks
 
 Preparation and the controls make no model calls. Live trials run only on tasks whose controls pass (the
-untouched repository scores 0, the reference fix scores 1), and only with --confirm-live. A trial Harbor
+untouched task scores 0 and its reference solution scores 1), and only with --confirm-live. A trial Harbor
 finished is final unless it failed on the model provider; resume runs those again. After a provider failure, live
 starts no further trials. Keys are read by name from the environment of the live phase and are never written anywhere.
 """
@@ -46,11 +47,13 @@ from benchmark_usage import chungus_calls, chungus_decisions, pi_calls, trial_us
 from harbor_agent import chungus_argv, package_versions
 from outcomes import OUTCOMES, FINISHED_STATES, control_reward, harbor_grade, outcome
 from release_files import read_regular, sha, tree_digest
-from swe_rebench import derived_package, load_scope, validate_source
+import swe_rebench
 
 ROOT = Path(__file__).resolve().parents[3]
 BENCHMARK = ROOT / "research/round2/benchmark"
 PHASES = ("setups", "prepare", "controls", "live", "resume", "report", "cleanup")
+# Each benchmark kind's module: cohort_ids, load, package and published are all the runner reads of it.
+SOURCES = {"swe-rebench": swe_rebench}
 # Harbor agent and the name its receipts carry, for each kind of setup.
 AGENTS = {"pi": ("harbor_agent:NativePi", "pi"), "chungus": ("harbor_agent:ChungusPi", "chungus")}
 # Why an attempt's folder was moved aside before it ran again; the suffix names the archive.
@@ -120,25 +123,14 @@ def check_selection(model, thinking, allowed_hosts, key_env, decision_key_env, d
                          + "); name the environment variable that holds its key (--decision-key-env)")
 
 
-def cohort_tasks(scope, selected):
-    rows = scope["tasks"]
-    if selected is None:
-        return rows
-    known = {row["id"] for row in rows}
-    unknown = [task for task in selected if task not in known]
-    if unknown:
-        raise ValueError(f"Tasks not in the cohort: {', '.join(unknown)}")
-    return [row for row in rows if row["id"] in set(selected)]
-
-
 def describe_setups(settings_path=None):
     """What a settings file would run, without preparing anything. The Pi commands read every benchmark setting they
     use from this: model hosts from the decision models, the release, where runs go, and the readiness review's
     folder and training cutoffs."""
     settings = load_settings(settings_path)
     setups = resolve_setups(settings)
-    tasks = cohort_tasks(json.loads(Path(settings["cohort"]).read_text()), settings["tasks"])
-    return {"settings": settings["file"], "release": settings["release"], "runs": settings["runs"],
+    tasks = SOURCES[settings["benchmark"]].cohort_ids(settings)
+    return {"benchmark": settings["benchmark"], "settings": settings["file"], "release": settings["release"], "runs": settings["runs"],
             "review": settings["review"], "cutoffs": settings["cutoffs"],
             "setups": [{key: setup[key] for key in ("id", "agent", "mode", "settings", "decisionModel", "decisionMode")}
                        for setup in setups],
@@ -149,6 +141,7 @@ def describe_setups(settings_path=None):
 
 def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, decision_key_env=None, version=None):
     loaded = load_settings(settings)
+    source = SOURCES[loaded["benchmark"]]
     setups = resolve_setups(loaded)
     decision_models = sorted({s["decisionModel"] for s in setups if s["decisionModel"]})
     check_selection(model, thinking, allowed_hosts, key_env, decision_key_env, decision_models)
@@ -158,21 +151,17 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
     release, inventory_path, cohort_path = (Path(loaded[key]) for key in ("release", "releaseInventory", "cohort"))
     if output.exists() or output.is_relative_to(release):
         raise ValueError("Use a new run directory outside the benchmark download")
-    scope = load_scope(cohort_path)
-    rows = cohort_tasks(scope, loaded["tasks"])
-    inventory = validate_source(release, scope, inventory_path)
+    found = source.load(loaded, fetch=True)
     versions = package_versions(ROOT)
     implementation = implementation_identity(ROOT)
     output.mkdir(parents=True, mode=0o700)
     tasks = []
-    for row in rows:
+    for row in found["rows"]:
         package = output / "tasks" / row["id"] / "package"
         package.parent.mkdir(parents=True)
-        task, checksum = derived_package(release, package, row, loaded["setupHosts"])
-        tasks.append({"id": row["id"], "baseCommit": inventory[row["id"]]["baseCommit"],
-                      "repository": inventory[row["id"]]["repository"], "instructionSha256": row["instructionSha256"],
-                      "agentTimeoutSec": task.config.agent.timeout_sec, "taskName": task.name, "taskChecksum": checksum,
-                      "taskTreeSha256": tree_digest(package), "package": package.relative_to(output).as_posix()})
+        entry = source.package(found, row, package, loaded)
+        # The runner checks this hash before every later phase (validate_frozen_inputs), so it records it here.
+        tasks.append({**entry, "taskTreeSha256": tree_digest(package), "package": package.relative_to(output).as_posix()})
     frozen = []
     (output / "settings").mkdir()
     for setup in setups:
@@ -190,15 +179,16 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
                                             repo="REPOSITORY", settings=None if setup["settings"] is None else "SETTINGS_FILE",
                                             output="OUTPUT")
         frozen.append(entry)
-    values = {key: loaded[key] for key in ("release", "releaseInventory", "cohort", "tasks", "attempts", "parallel",
+    values = {key: loaded[key] for key in ("benchmark", "release", "releaseInventory", "cohort", "tasks", "attempts", "parallel",
                                            "taskTimeLimits", "setupHosts", "prices", "setups")}
-    plan = {"schemaVersion": 3, "version": version, "runNamespace": uuid4().hex[:12], "implementationSha256": implementation,
-            "harborVersion": harbor_version(), "piVersion": versions["pi"], "bunVersion": versions["bun"],
-            "dataset": scope["dataset"], "revision": scope["revision"], "releasePath": str(release),
+    plan = {"schemaVersion": 3, "benchmark": loaded["benchmark"], "version": version, "runNamespace": uuid4().hex[:12],
+            "implementationSha256": implementation, "harborVersion": harbor_version(), "piVersion": versions["pi"],
+            "bunVersion": versions["bun"],
+            "source": {"dataset": found["dataset"], "revision": found["revision"], "release": str(release),
+                       "inventory": {"path": str(inventory_path), "sha256": file_sha256(inventory_path)},
+                       "cohort": {"path": str(cohort_path), "sha256": file_sha256(cohort_path)}},
             "settings": {"file": loaded["file"], "sha256": loaded["sha256"], "defaults": loaded["defaults"],
                          "defaultsSha256": loaded["defaultsSha256"], "values": values},
-            "inventory": {"path": str(inventory_path), "sha256": file_sha256(inventory_path)},
-            "cohort": {"path": str(cohort_path), "sha256": file_sha256(cohort_path)},
             "model": model, "thinking": thinking, "keyEnv": key_env, "decisionKeyEnv": decision_key_env,
             "allowedHosts": list(allowed_hosts), "decisionModels": decision_models,
             "attempts": loaded["attempts"], "parallel": loaded["parallel"], "tasksFilter": loaded["tasks"],
@@ -660,11 +650,11 @@ def write_report(output, plan, rows, controls):
                      for r in rows)
     prices = ", ".join(f"{model}: {', '.join(f'{k} ${v}/M' for k, v in price.items())}" for model, price in plan["prices"].items())
     limits = "the tasks' own declared limits" if plan["taskTimeLimits"] else "no time limit (the tasks' declared limits are lifted)"
-    (output / "report.html").write_text(f"""<!doctype html><meta charset="utf-8"><title>SWE-rebench benchmark</title>
+    (output / "report.html").write_text(f"""<!doctype html><meta charset="utf-8"><title>{e(plan['benchmark'])} benchmark</title>
 <style>:root{{--fg:#111;--bg:#fff;--line:#ccc}}@media (prefers-color-scheme: dark){{:root{{--fg:#eee;--bg:#111;--line:#444}}}}
 body{{font:14px system-ui;margin:24px;color:var(--fg);background:var(--bg)}}table{{border-collapse:collapse;margin:12px 0 28px}}
 td,th{{border:1px solid var(--line);padding:4px 8px;text-align:right}}td:first-child,th:first-child{{text-align:left}}</style>
-<h1>SWE-rebench benchmark · {e(plan['version'])}</h1>
+<h1>{e(plan['benchmark'])} benchmark · {e(plan['version'])}</h1>
 <p>{len(summary['eligibleTasks'])} tasks that pass the official controls · {plan['attempts']} attempts · {e(plan['model'])} thinking {e(plan['thinking'])}
 · decision models: {e(', '.join(plan['decisionModels']) or 'none')} · {limits}.</p>
 <p>Every trial Harbor finished counts, and each one is solved or a model, harness or provider failure.

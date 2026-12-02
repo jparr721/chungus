@@ -118,5 +118,32 @@ class CohortTest(unittest.TestCase):
                 validate_source(Path("release"), scope, Path("i"))
 
 
+class SourceTest(unittest.TestCase):
+    def test_the_runner_reads_the_release_through_cohort_ids_load_and_published(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release, path, inventory = release_fixture(root)
+            widget = next(row for row in inventory["tasks"] if row["id"] == "acme__widget-7")
+            widget["issuePublished"] = "2026-05-16"
+            path.write_text(json.dumps(inventory))
+            with mock.patch.object(swe_rebench, "version", return_value="9.9.9"):
+                snapshot = inspect(release, path)
+                found = next(task for task in snapshot["tasks"] if task["id"] == "acme__widget-7")
+                keys = ("id", "taskSha256", "statementSha256", "instructionSha256", "verifierSha256", "harborTaskChecksum",
+                        "harborTaskName", "image")
+                cohort = root / "cohort.json"
+                cohort.write_text(json.dumps({"schemaVersion": 1, "dataset": "fixture/dataset", "revision": "r1",
+                                              "sourceTreeSha256": snapshot["sourceTreeSha256"], "networkMode": "no-network",
+                                              "tasks": [{key: found[key] for key in keys}]}))
+                settings = {"release": str(release), "releaseInventory": str(path), "cohort": str(cohort), "tasks": None}
+                self.assertEqual(swe_rebench.cohort_ids(settings), ["acme__widget-7"])
+                with self.assertRaisesRegex(ValueError, "^Tasks not in the cohort: acme__gadget-9$"):
+                    swe_rebench.cohort_ids({**settings, "tasks": ["acme__gadget-9"]})
+                source = swe_rebench.load(settings, fetch=False)
+        self.assertEqual((source["dataset"], source["revision"], [row["id"] for row in source["rows"]]),
+                         ("fixture/dataset", "r1", ["acme__widget-7"]))
+        self.assertEqual(swe_rebench.published(source), {"acme__widget-7": ["2026-05-16", "2026-05-17"]})
+
+
 if __name__ == "__main__":
     unittest.main()

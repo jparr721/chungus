@@ -63,9 +63,9 @@ async function loadRun(dir, root, plan) {
     const key = slotKey(task.id, setup.id, attempt), effective = finals.get(key) ?? null;
     slots.push({ task: task.id, setup: setup.id, attempt, effective, records: [...archived.get(key) ?? [], ...effective ? [effective] : []] });
   }
-  const comparison = [plan.dataset, plan.revision, plan.piVersion, plan.model, plan.thinking, plan.taskTimeLimits];
+  const comparison = [plan.source.dataset, plan.source.revision, plan.piVersion, plan.model, plan.thinking, plan.taskTimeLimits];
   return { version: plan.version, preparedAt: (await stat(join(dir, "plan.json"))).mtime.toISOString(), directory: relative(root, dir),
-    dataset: plan.dataset, revision: plan.revision, model: plan.model, thinking: plan.thinking, attempts: plan.attempts,
+    dataset: plan.source.dataset, revision: plan.source.revision, model: plan.model, thinking: plan.thinking, attempts: plan.attempts,
     sha: plan.implementationSha256, comparison: sha(JSON.stringify(comparison)), controls: tasks.length, prices: plan.prices,
     decisionModels: plan.decisionModels, taskTimeLimits: plan.taskTimeLimits,
     taskIdentities: Object.fromEntries(tasks.map(t => [t.id, t.taskChecksum])),
