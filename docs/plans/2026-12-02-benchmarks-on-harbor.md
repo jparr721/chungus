@@ -738,7 +738,7 @@ git commit -m "benchmark: classify every trial as solved, model, harness or prov
   - the status, inspect, cancel and shutdown handlers, 405-442;
 - Modify: `extensions/native-benchmark.ts` (delete 12-13, 16-18, 22-49, 225-347; keep `benchmarkRoot` 37-42)
 - Modify: `tests/native-benchmark.test.ts` (imports 9-16; delete the constants at 18-21 and the `preparedFixture` helper at 57-79; delete the tests at 36, 80, 207 and 225; drop `startBenchmark:` from the tests at 165, 265 and 320)
-- Modify: `package.json:14-15, 24` (`dist/research/round2/benchmark`, `prepare_lcb_smoke.py`, `study.mjs`) and add `outcomes.py` and `livecodebench.py`; `tsconfig.build.json:4`
+- Modify: `package.json:15, 24` (`prepare_lcb_smoke.py`, `study.mjs`) and add `outcomes.py` and `livecodebench.py`; `tsconfig.build.json:4`
 - Modify: `research/round2/benchmark/README.md` (delete sections 1-4 and "Offline verification", lines 1-191; Task 11 writes the new top)
 - Modify: `research/round2/capability/PROTOCOL.md:89-94` (item 3 names the deleted `runBenchmark`; mark it historical)
 
@@ -783,7 +783,7 @@ cd research/round2/benchmark && git rm run.ts prepare.ts prepare.test.ts study.m
 `src/cli.ts`:
 - Remove the `benchmark` command: its help lines, `--manifest`, `graderId`, `implementationFingerprint` and both `manifestPath` branches.
 - `run` becomes the only command.
-- The help text keeps the `run` usage only.
+- The help text keeps the `run` usage only, including a corrected sentence that `--provider`/`--model` is the fallback and the settings file's `models.default` and `models.roles` override it for the run or per role. That is still true for `run` (`src/application.ts`, `sessionForRole`). An unknown command is refused as `Unknown command '<name>'; see --help`.
 
 `src/run.ts:45`: the comment reads "Await the acknowledged run and propagate cancellation to it."
 
@@ -825,7 +825,7 @@ cd research/round2/benchmark && git rm run.ts prepare.ts prepare.test.ts study.m
 - The tests at 165, 265 and 320 also pass `startBenchmark:` to `chungus(...)`. Remove that property there too: `dependencies` no longer has it, and typecheck refuses the excess property.
 
 `package.json` and `tsconfig.build.json`:
-- Delete `"dist/research/round2/benchmark"`, `"research/round2/benchmark/prepare_lcb_smoke.py"` and `"research/round2/benchmark/study.mjs"` (lines 14, 15 and 24) from `files`.
+- Delete `"research/round2/benchmark/prepare_lcb_smoke.py"` and `"research/round2/benchmark/study.mjs"` (lines 15 and 24) from `files`. Keep `"dist/research/round2/benchmark"` (line 14) until Task 6. The extensions still import `swe-rebench-review.ts`, so a packed plugin without it fails to load (`ERR_MODULE_NOT_FOUND`, found in review).
 - Add `"research/round2/benchmark/livecodebench.py"` and `"research/round2/benchmark/outcomes.py"`. Task 2 creates `outcomes.py` in parallel; this task adds it so that only one B1 task edits `package.json`.
 - `tsconfig.build.json` `include` becomes `["extensions/**/*.ts", "src/cli.ts"]`.
 
@@ -851,7 +851,7 @@ Expected: exactly these matches, each left for a later task or kept on purpose. 
 **Step 5: Run everything**
 
 Run: `npm test && npm run typecheck && npm run build`, then the Python suite.
-Expected: PASS. `ls dist/research` fails, because nothing compiles there any more.
+Expected: PASS. `dist/research/round2/benchmark/` now holds only `swe-rebench-review.js`, which Task 6 deletes.
 
 **Step 6: Commit**
 
@@ -1281,11 +1281,11 @@ Delete the test at 198 (`checkReleaseIdentity`).
 git rm research/round2/benchmark/swe-rebench-review.ts tests/swe-rebench-review.test.ts research/round2/benchmark/swe-rebench-workspace-audit.json
 ```
 
-Remove `swe-rebench-workspace-audit.json` from `package.json`.
+Remove `swe-rebench-workspace-audit.json` and `"dist/research/round2/benchmark"` from `package.json` `files`. Nothing in `research/` is compiled any more.
 
 **Step 5: Run everything**
 
-Python suite, then `npm test && npm run typecheck && npm run build`. Expected: PASS. Then:
+Python suite, then `rm -rf dist && npm test && npm run typecheck && npm run build`. Expected: PASS, and `ls dist/research` fails because nothing compiles there any more. The `rm` is needed because npm here has `ignore-scripts=true`, so `prebuild` does not clear `dist`. Then:
 
 ```bash
 grep -rnE "2026-07-r4|SWEREBENCH_|111 tasks|= 111\b|bde5dbaa|0005e459|2026-05-15|2026-07-01|0\.27\.0" extensions src research/round2/benchmark/*.py research/round2/benchmark/*.mjs
