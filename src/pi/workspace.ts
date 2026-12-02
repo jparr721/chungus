@@ -339,7 +339,9 @@ type VersionRecord = ReturnType<typeof versionRecord>;
  * Code, Chungus keeps each path as it was just before its first edit, file or nothing, whatever wrote it (an ignored
  * file, or a check): that is the path's base in the starting version rollback works from, so rollback never undoes a
  * check's change. The patch is measured from the folder as found instead, so it applies to the original checkout: a
- * changed path shows everything since the folder was found, and a path back at its base is left out.
+ * changed path shows everything since the folder was found, and a path back at its base is left out. A role removing a
+ * file only a check created therefore leaves the patch, and so the candidate, unchanged. For an ignored file, which the
+ * folder as found has no record of, the patch is measured from the file as the role found it at its first edit.
  *
  * What Chungus sees follows Pi's own tools. Like Pi's read, any file in the folder can be read, ignored files and
  * .git included. Like Pi's find and grep, listings leave out what .gitignore files, the repository's info/exclude
@@ -364,7 +366,7 @@ export async function openRepository(
   let record: VersionRecord;
   let latest: Snapshot | undefined;
   /** Files committed at HEAD that an ignore rule matches. They are part of the project, so versions keep them. */
-  let tracked: readonly string[] = [];
+  let tracked: ReadonlySet<string> = new Set();
 
   async function snapshot(): Promise<Snapshot> {
     // Indexing errors (an unreadable file, a nested repository with no commit) leave that path out, as Git would.
@@ -455,7 +457,9 @@ export async function openRepository(
   }
 
   /** Mark a path as written or removed through this workspace, just before the edit. On its first edit, the path as the
-   * folder has it then, file or nothing, becomes its base in the start. A base equal to the start changes no version. */
+   * folder has it then, file or nothing, becomes its base in the start. A base equal to the start changes no version.
+   * The folder as found has no record of a path the snapshot cannot see, one the ignore rules exclude and the repository
+   * does not track, so that base joins it too, as the best record of how the path was found. */
   async function edit(name: string): Promise<void> {
     if (changed.has(name)) return;
     const row = await folderRow(name);
@@ -464,6 +468,7 @@ export async function openRepository(
       start = based;
       bases.push(row);
     }
+    if (!tracked.has(name) && (await excluded([name])).has(name)) original = await overlay(original, [row]);
     changed.set(name, row);
   }
 
@@ -585,10 +590,15 @@ export async function openRepository(
     }
     if (top?.isDirectory()) await walk(join(root, ".git"), ".git");
     else if (top?.isFile() || top?.isSymbolicLink()) found.push(".git");
-    if (!found.length) return found;
-    const ignored = new Set(gitPathRows(await record.run(["check-ignore", "--no-index", "-z", "--stdin"],
-      { input: Buffer.from(found.join("\0") + "\0"), accept: [1] })));
+    const ignored = await excluded(found);
     return found.filter((path) => !ignored.has(path));
+  }
+
+  /** Those of the paths that the ignore rules exclude: the rules the snapshot, and Pi's find and grep, apply. */
+  async function excluded(paths: readonly string[]): Promise<Set<string>> {
+    if (!paths.length) return new Set();
+    return new Set(gitPathRows(await record.run(["check-ignore", "--no-index", "-z", "--stdin"],
+      { input: Buffer.from(paths.join("\0") + "\0"), accept: [1] })));
   }
 
   function readPath(path: string): string {
@@ -604,7 +614,8 @@ export async function openRepository(
     return next;
   }
 
-  /** The folder as Chungus found it, which every patch is measured from, so a patch applies to the original checkout. */
+  /** The folder as Chungus found it, which every patch is measured from, so a patch applies to the original checkout; it
+   * gains the first-edit base of each ignored path a role edits (see edit). */
   let original: string;
   /** The starting version rollback works from: the folder as found, with the base of each path recorded since (see edit). */
   let start: string;
@@ -641,10 +652,7 @@ export async function openRepository(
       if (found?.stat.isDirectory() && !(await isRepository(found.path))) submodules.push(`160000 ${oid}\t${path}\0`);
     }
     if (submodules.length) await record.run(["update-index", "-z", "--index-info"], { input: Buffer.from(submodules.join("")) });
-    if (committed.length) {
-      tracked = gitPathRows(await record.run(["check-ignore", "--no-index", "-z", "--stdin"],
-        { input: Buffer.from(committed.join("\0") + "\0"), accept: [1] }));
-    }
+    tracked = await excluded(committed);
     original = start = (await snapshot()).tree;
   } catch (error) {
     await rm(gitDir, { recursive: true, force: true });

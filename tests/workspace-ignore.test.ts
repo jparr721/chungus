@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
@@ -28,41 +28,44 @@ async function withUserConfig(t: TestContext, files: Readonly<Record<string, str
 
 test("files Pi's find and grep skip are not listed but stay readable, and a role's edits to them are part of the version", async t => {
   await withUserConfig(t, { ".config/git/ignore": "*.global\n" });
-  const { root, source, store, git } = await project(t, { ".gitignore": "build/\n*.tmp\n", "src/value.txt": "original\n" });
-  await writeFiles(source, { "build/out.js": "line 1\nline 2\nline 3\n", "src/scratch.tmp": "scratch\n", "excluded.dat": "excluded\n",
-    "notes.global": "global\n", "src/new.txt": "untracked\n" });
+  const { root, source, store, git } = await project(t, { ".gitignore": "build/\n*.tmp\n.env.local\n", "src/value.txt": "original\n" });
+  await writeFiles(source, { ".env.local": "KEY=1\nSECRET=abc\nDEBUG=0\n", "build/out.js": "built\n", "src/scratch.tmp": "scratch\n",
+    "excluded.dat": "excluded\n", "notes.global": "global\n", "src/new.txt": "untracked\n" });
   await writeFile(join(source, ".git", "info", "exclude"), "excluded.dat\n", { flag: "a" });
+  const found = join(root, "as-found");
+  await cp(source, found, { recursive: true });
   const before = await gitDirectory(source);
   const workspace = await openRepository(await resolveRepository(source), store);
   const start = await workspace.patch();
   assert.deepEqual(visible(await workspace.list()), [".gitignore", "src/new.txt", "src/value.txt"]);
-  assert.equal(await workspace.read("build/out.js"), "line 1\nline 2\nline 3\n");
+  assert.equal(await workspace.read("build/out.js"), "built\n");
   assert.equal(await workspace.read("excluded.dat"), "excluded\n");
   assert.equal(await workspace.read("notes.global"), "global\n");
 
-  // A role edits an ignored file that was there at the start, removes another, creates a third, and edits a tracked file.
-  await workspace.write("build/out.js", "line 1\nline two\nline 3\n");
+  // A role edits one line of an ignored file it found, removes another, creates a third, and edits a tracked file.
+  await workspace.write(".env.local", "KEY=1\nSECRET=abc\nDEBUG=1\n");
   await workspace.remove("notes.global");
   await workspace.write("build/next.js", "rebuilt\n");
   await workspace.write("src/value.txt", "edited\n");
   // A check writes an ignored file of its own.
   await writeFiles(source, { "build/check.log": "check output\n" });
-  // The patch is measured from the folder as found, which, as Git records it, has no ignored files: the edited file is
-  // added whole, the removed one is left out, and the patch applies to a fresh clone of the original commit.
   const patch = await workspace.patch();
-  assert.deepEqual(patch.files, ["build/next.js", "build/out.js", "src/value.txt"]);
-  assert.match(patch.text, /^new file mode 100644\n[^\n]*\n--- \/dev\/null\n\+\+\+ b\/build\/out\.js\n@@ -0,0 \+1,3 @@\n\+line 1\n\+line two\n\+line 3\n/m);
+  assert.deepEqual(patch.files, [".env.local", "build/next.js", "notes.global", "src/value.txt"]);
+  assert.match(patch.text, /^ KEY=1\n SECRET=abc\n-DEBUG=0\n\+DEBUG=1\n/m, "only the changed line of an ignored file the role found");
+  assert.match(patch.text, /^deleted file mode 100644\n[^\n]*\n--- a\/notes\.global\n\+\+\+ \/dev\/null\n@@ -1 \+0,0 @@\n-global\n/m);
   assert.match(patch.text, /^new file mode 100644\n[^\n]*\n--- \/dev\/null\n\+\+\+ b\/build\/next\.js\n@@ -0,0 \+1 @@\n\+rebuilt\n/m);
-  const clone = join(root, "clone");
-  git("clone", "--quiet", source, clone);
+  // The patch applies to a copy of the folder as found and gives the folder's files.
   await writeFile(join(root, "role.patch"), patch.text);
-  execFileSync("git", ["-C", clone, "apply", "--", join(root, "role.patch")]);
-  for (const file of patch.files) assert.equal(await readFile(join(clone, file), "utf8"), await readFile(join(source, file), "utf8"), file);
+  execFileSync("git", ["-C", found, "apply", "--", join(root, "role.patch")]);
+  for (const file of [".env.local", "build/next.js", "src/value.txt"]) {
+    assert.equal(await readFile(join(found, file), "utf8"), await readFile(join(source, file), "utf8"), file);
+  }
+  await assert.rejects(readFile(join(found, "notes.global")), { code: "ENOENT" });
 
   await workspace.restoreCheckpoint(start.version);
   const restored = await workspace.patch();
   assert.deepEqual([restored.files, restored.digest], [[], start.digest]);
-  assert.equal(await readFile(join(source, "build", "out.js"), "utf8"), "line 1\nline 2\nline 3\n", "rollback puts back the file as found");
+  assert.equal(await readFile(join(source, ".env.local"), "utf8"), "KEY=1\nSECRET=abc\nDEBUG=0\n", "rollback puts back the file as found");
   assert.equal(await readFile(join(source, "notes.global"), "utf8"), "global\n");
   await assert.rejects(readFile(join(source, "build", "next.js")), { code: "ENOENT" }, "the file the role created goes");
   assert.equal(await readFile(join(source, "build", "check.log"), "utf8"), "check output\n", "the check's file stays");
