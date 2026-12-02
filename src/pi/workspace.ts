@@ -479,10 +479,28 @@ export async function openRepository(
   let record: VersionRecord;
   let version: Version | undefined;
   let saved: string | undefined;
+  /** Files committed at HEAD that an ignore rule matches. They are part of the project, so versions keep them. */
+  let tracked: readonly string[] = [];
 
   async function snapshot(): Promise<Version> {
     // Indexing errors (an unreadable file, a nested repository with no commit) leave that path out, as Git would.
     await record.run(["add", "--all", "--ignore-errors"], { accept: [1] });
+    let current = await recorded();
+    const returning: string[] = [];
+    for (const path of tracked) {
+      if (current.entries.has(path)) continue;
+      const found = await locate(path);
+      if (found?.stat.isFile() || found?.stat.isSymbolicLink()) returning.push(path);
+    }
+    if (returning.length) {
+      await record.run(["add", "--force", "--ignore-errors", "--pathspec-from-file=-", "--pathspec-file-nul"],
+        { input: Buffer.from(returning.join("\0") + "\0"), accept: [1], literal: true });
+      current = await recorded();
+    }
+    return current;
+  }
+
+  async function recorded(): Promise<Version> {
     const tree = text(await record.run(["write-tree"])).trim();
     if (!OBJECT_ID.test(tree)) throw new Error("Git did not record the folder's version");
     if (version?.tree === tree) return version;
@@ -658,15 +676,24 @@ export async function openRepository(
     record = versionRecord(gitDir, root, await globalIgnoreFile(root));
     // An uninitialized submodule is an empty directory in the folder; keep the commit the repository pins for it.
     const submodules: string[] = [];
+    const committed: string[] = [];
     for (const row of gitPathRows(await git(root, ["ls-tree", "-r", "-z", "--full-tree", actual.base]))) {
       const divider = row.indexOf("\t");
       const [mode, , oid] = row.slice(0, divider).split(" ");
       const path = row.slice(divider + 1);
-      if (mode !== "160000" || !oid || !OBJECT_ID.test(oid)) continue;
+      if (mode !== "160000") {
+        committed.push(path);
+        continue;
+      }
+      if (!oid || !OBJECT_ID.test(oid)) throw new Error("Unsupported Git tree entry");
       const found = await locate(path);
       if (found?.stat.isDirectory() && !(await isRepository(found.path))) submodules.push(`160000 ${oid}\t${path}\0`);
     }
     if (submodules.length) await record.run(["update-index", "-z", "--index-info"], { input: Buffer.from(submodules.join("")) });
+    if (committed.length) {
+      tracked = gitPathRows(await record.run(["check-ignore", "--no-index", "-z", "--stdin"],
+        { input: Buffer.from(committed.join("\0") + "\0"), accept: [1] }));
+    }
     start = (await snapshot()).tree;
   } catch (error) {
     await rm(gitDir, { recursive: true, force: true });

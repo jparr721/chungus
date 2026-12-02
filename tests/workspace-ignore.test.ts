@@ -104,3 +104,24 @@ test("a linked worktree's .git file is listed and readable, and its repository's
   assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "original\n");
   assert.deepEqual(await gitDirectory(source), before);
 });
+
+test("a file the repository tracks stays part of every version even when an ignore rule matches it", async t => {
+  const { source, store, git } = await project(t, { ".gitignore": "*.log\nvendor/\n", "src/value.txt": "original\n" });
+  await writeFiles(source, { "fixtures/kept.log": "tracked log\n", "vendor/patched.js": "tracked vendor file\n" });
+  git("add", "--force", "--", "fixtures/kept.log", "vendor/patched.js");
+  git("commit", "--quiet", "-m", "tracked despite the ignore rules");
+  await writeFiles(source, { "untracked.log": "ignored\n", "vendor/untracked.js": "ignored\n" });
+  const before = await gitDirectory(source);
+  const workspace = await openRepository(await resolveRepository(source), store);
+  assert.deepEqual(visible(await workspace.list()), [".gitignore", "fixtures/kept.log", "src/value.txt", "vendor/patched.js"]);
+  await workspace.checkpoint();
+  await workspace.write("fixtures/kept.log", "edited\n");
+  await workspace.remove("vendor/patched.js");
+  const patch = await workspace.patch();
+  assert.deepEqual(patch.files, ["fixtures/kept.log", "vendor/patched.js"]);
+  assert.match(patch.text, /-tracked log\n\+edited\n/);
+  await workspace.restoreCheckpoint();
+  assert.equal(await readFile(join(source, "vendor", "patched.js"), "utf8"), "tracked vendor file\n");
+  assert.deepEqual((await workspace.patch()).files, []);
+  assert.deepEqual(await gitDirectory(source), before);
+});
