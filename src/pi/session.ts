@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { Agent } from "@earendil-works/pi-agent-core";
-import type { AgentInitialState, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { AgentEvent, AgentInitialState, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { clampThinkingLevel, getSupportedThinkingLevels, retryDelayMs } from "@earendil-works/pi-ai";
 import type { Api, AssistantMessageEventStream, Context, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
@@ -9,6 +10,7 @@ import { describePiReply, redactCredentials } from "../decision.ts";
 import { abortableDelay, isTransientFailure, PI_RECOVERY } from "../provider-recovery.ts";
 import type { ProviderRecovery } from "../provider-recovery.ts";
 import type { RunContext } from "../run.ts";
+import type { RunStore } from "../storage/runs.ts";
 
 export { describePiReply } from "../decision.ts";
 export type RoleTools = NonNullable<AgentInitialState["tools"]>;
@@ -80,6 +82,87 @@ function validateProjection(original: Context, projected: Context): boolean {
   return changed;
 }
 
+/** A tool result exactly as the model receives it: its one text part as text, any other content as its JSON. */
+function resultText(content: unknown): { text: string; format: "text" | "json" } {
+  const [part] = Array.isArray(content) && content.length === 1 ? content as unknown[] : [];
+  if (part && typeof part === "object" && "type" in part && part.type === "text" && "text" in part && typeof part.text === "string") {
+    return { text: part.text, format: "text" };
+  }
+  return { text: JSON.stringify(content ?? []), format: "json" };
+}
+
+function errorText(error: unknown): string {
+  return redactCredentials(error instanceof Error ? error.message : String(error));
+}
+
+/**
+ * Records one role session and every tool call in it, the same way in every mode: the role and session,
+ * each call's full arguments, start and end, outcome and error text, and its whole result as a
+ * content-addressed artifact, repeats included. It only observes: it never changes a prompt, a tool, a
+ * result or a decision, and a recording failure is recorded when it can be and never reaches the model.
+ */
+export class RoleSessionRecorder {
+  readonly session = randomUUID();
+  readonly #store: RunStore;
+  readonly #role: string;
+  readonly #open = new Map<string, { index: number; startedAt: string; started: number }>();
+  #calls = 0;
+
+  constructor(store: RunStore, role: string) {
+    this.#store = store;
+    this.#role = role;
+  }
+
+  async start(offered: { provider: string; model: string; thinkingLevel: ThinkingLevel; systemPrompt: string; prompt: string;
+    tools: readonly RoleTools[number][] }): Promise<void> {
+    await this.#safely("role_session_start", async () => {
+      const { systemPrompt, prompt, tools, ...model } = offered;
+      const definitions = tools.map(({ name, description, parameters }) => ({ name, description, parameters }));
+      this.#store.event("role_session_start", { role: this.#role, session: this.session, ...model,
+        tools: tools.map(({ name }) => name), toolsSha256: (await this.#store.artifact(JSON.stringify(definitions))).sha256,
+        systemPromptSha256: (await this.#store.artifact(systemPrompt)).sha256, promptSha256: (await this.#store.artifact(prompt)).sha256 });
+    });
+  }
+
+  async observe(event: AgentEvent): Promise<void> {
+    if (event.type === "tool_execution_start") {
+      const started = performance.now(), startedAt = new Date().toISOString(), index = ++this.#calls;
+      await this.#safely("tool_call_start", () => {
+        this.#open.set(event.toolCallId, { index, startedAt, started });
+        this.#store.event("tool_call_start", { role: this.#role, session: this.session, index, toolCallId: event.toolCallId,
+          toolName: event.toolName, arguments: event.args, startedAt });
+      });
+    } else if (event.type === "tool_execution_end") {
+      const ended = performance.now(), endedAt = new Date().toISOString();
+      await this.#safely("tool_call_end", async () => {
+        const call = this.#open.get(event.toolCallId);
+        this.#open.delete(event.toolCallId);
+        const { text, format } = resultText((event.result as { content?: unknown } | undefined)?.content);
+        const stored = await this.#store.artifact(text);
+        this.#store.event("tool_call_end", { role: this.#role, session: this.session, index: call?.index ?? null,
+          toolCallId: event.toolCallId, toolName: event.toolName, startedAt: call?.startedAt ?? null, endedAt,
+          wallMs: call ? Math.round(ended - call.started) : null, executeMs: event.durationMs ?? null,
+          status: event.isError ? "error" : "ok", error: event.isError ? text : null,
+          resultFormat: format, resultSha256: stored.sha256, resultBytes: stored.bytes });
+      });
+    }
+  }
+
+  end(failure?: { error: unknown }): void {
+    void this.#safely("role_session_end", () => {
+      this.#store.event("role_session_end", { role: this.#role, session: this.session, toolCalls: this.#calls,
+        unfinishedToolCalls: [...this.#open.keys()], outcome: failure ? "error" : "reply", error: failure ? errorText(failure.error) : null });
+    });
+  }
+
+  async #safely(stage: string, record: () => void | Promise<void>): Promise<void> {
+    try { await record(); } catch (error) {
+      try { this.#store.event("recording_error", { role: this.#role, session: this.session, stage, error: errorText(error) }); }
+      catch { /* The run store itself is unavailable; the role continues exactly as it would unrecorded. */ }
+    }
+  }
+}
+
 export function createPiRoleRunner(host: PiSession, run: RunContext, models?: ModelPolicy, disableRetries = false,
   recovery: ProviderRecovery = PI_RECOVERY): RunRole {
   return async (input) => {
@@ -94,6 +177,8 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
       repositoryInstructions,
       ...input.instructions,
     ].map(portable).join("\n\n");
+    const prompt = portable(input.prompt);
+    const recorder = new RoleSessionRecorder(run.store, input.role);
     let settlement = Promise.resolve();
     let dispatchFailure: { error: unknown } | undefined;
 
@@ -123,7 +208,7 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
           if (fitted.changed) {
             projected = { ...projected, messages: [...fitted.messages] };
             changed = true;
-            run.store.event("context_window_guard", { role: input.role, contextWindow: model.contextWindow,
+            run.store.event("context_window_guard", { role: input.role, session: recorder.session, contextWindow: model.contextWindow,
               beforeTokens: fitted.beforeTokens, afterTokens: fitted.afterTokens });
           }
           signal.throwIfAborted();
@@ -157,11 +242,15 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
         });
       },
     });
+    agent.subscribe((event) => recorder.observe(event));
     const abort = () => { agent.abort(); };
     roleSignal.addEventListener("abort", abort, { once: true });
+    let failure: { error: unknown } | undefined;
     try {
+      await recorder.start({ provider: selected.model.provider, model: selected.model.id, thinkingLevel: selected.thinkingLevel,
+        systemPrompt, prompt, tools: input.tools });
       roleSignal.throwIfAborted();
-      await agent.prompt(portable(input.prompt));
+      await agent.prompt(prompt);
       await settlement;
       // Consecutive transient failures, reset by any successful reply in between, as in Pi's AgentSession.
       for (let failures = 0, from = 0; ;) {
@@ -173,7 +262,7 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
         if (messages.slice(from, -1).some((message) => message.role === "assistant" && message.stopReason !== "error")) failures = 0;
         if (++failures > recovery.maxRetries) break;
         const delayMs = retryDelayMs(recovery, failures);
-        run.store.event("provider_retry", { role: input.role, attempt: failures, maxRetries: recovery.maxRetries, delayMs,
+        run.store.event("provider_retry", { role: input.role, session: recorder.session, attempt: failures, maxRetries: recovery.maxRetries, delayMs,
           errorMessage: failed.errorMessage ? redactCredentials(failed.errorMessage) : null });
         await abortableDelay(delayMs, roleSignal);
         // Keep the failed request's receipt, but never send the failed reply back to the model.
@@ -190,8 +279,12 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
         throw new Error(`Pi role did not settle with a usable response${detail}`);
       }
       return reply.content.flatMap((content) => content.type === "text" ? [content.text] : []).join("").trim();
+    } catch (error) {
+      failure = { error };
+      throw error;
     } finally {
       roleSignal.removeEventListener("abort", abort);
+      recorder.end(failure);
     }
   };
 }
