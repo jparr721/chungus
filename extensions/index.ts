@@ -147,7 +147,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
   /** A command that takes only `[--settings FILE]` reads that benchmark settings file, or the default one in Pi's folder. */
   function benchmarkSettings(args: string, ctx: ExtensionCommandContext) {
     const { values } = parseArgs({ args: wordsOf(args), options: { settings: { type: "string" } }, strict: true });
-    return loadBenchmarkSettings(resolve(ctx.cwd, values.settings ?? BENCHMARK_DEFAULTS.file));
+    return loadBenchmarkSettings(ctx.cwd, values.settings);
   }
 
   /** Every chosen task × standalone Pi and every chosen setup × attempts, all with the model selected in Pi. */
@@ -171,7 +171,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       if ([attempts, parallel].some(value => value !== undefined && (!Number.isSafeInteger(value) || value < 1)) || !isVersionLabel(version)) {
         ctx.ui.notify(usage, "warning"); return;
       }
-      const settings = withOverrides(await loadBenchmarkSettings(resolve(ctx.cwd, values.settings ?? BENCHMARK_DEFAULTS.file)), {
+      const settings = withOverrides(await loadBenchmarkSettings(ctx.cwd, values.settings), {
         ...(values.setup ? { setups: values.setup } : {}), ...(attempts === undefined ? {} : { attempts }),
         ...(parallel === undefined ? {} : { parallel }), ...(values.release === undefined ? {} : { release: resolve(ctx.cwd, values.release) }),
         ...(values.task ? { tasks: values.task } : {}) });
@@ -207,7 +207,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       const directory = positionals[0] === undefined ? undefined : resolve(ctx.cwd, positionals[0]);
       // Without a run folder, look for the latest run in the benchmark settings' output folder.
       const runs = directory === undefined
-        ? (await loadBenchmarkSettings(resolve(ctx.cwd, values.settings ?? BENCHMARK_DEFAULTS.file))).output : undefined;
+        ? (await loadBenchmarkSettings(ctx.cwd, values.settings)).output : undefined;
       await trackHarborRun(ctx, { stage: "Checking the benchmark for resumption (no model calls)",
         status: "Chungus · SWE-rebench benchmark", hint: "Use /chungus-cancel to stop.", kind: "swe-rebench-benchmark",
         finished: report => `Benchmark finished. Report: ${report}`, failed: "Harbor benchmark failed" },

@@ -47,13 +47,15 @@ test("command flags override the settings file's setups, attempts, parallelism, 
   assert.throws(() => withOverrides(settings, { attempts: 0 }), /attempts/);
 });
 
-test("benchmark settings load from a file", async t => {
+test("benchmark settings load from the default file in Pi's folder or a named file", async t => {
   const root = await mkdtemp(join(tmpdir(), "chungus-benchmark-settings-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const file = join(root, "settings.json");
-  await writeFile(file, JSON.stringify({ release: "release", setups }));
-  assert.equal((await loadBenchmarkSettings(file)).release, join(root, "release"));
-  await assert.rejects(loadBenchmarkSettings(join(root, "missing.json")), /No benchmark settings file at .*missing\.json/);
+  await writeFile(join(root, BENCHMARK_DEFAULTS.file), JSON.stringify({ release: "default-release", setups }));
+  await writeFile(join(root, "settings.json"), JSON.stringify({ release: "release", setups }));
+  assert.equal((await loadBenchmarkSettings(root)).release, join(root, "default-release"));
+  assert.equal((await loadBenchmarkSettings(root, "settings.json")).file, join(root, "settings.json"));
+  assert.equal((await loadBenchmarkSettings("/elsewhere", join(root, "settings.json"))).release, join(root, "release"));
+  await assert.rejects(loadBenchmarkSettings(root, "missing.json"), /No benchmark settings file at .*missing\.json/);
 });
 
 test("only setups whose Chungus settings use a model-backed decision policy report a decision model", async t => {

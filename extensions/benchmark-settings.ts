@@ -111,7 +111,9 @@ export function parseBenchmarkSettings(raw: unknown, file: string): BenchmarkSet
   };
 }
 
-export async function loadBenchmarkSettings(file: string): Promise<BenchmarkSettings> {
+/** Read the benchmark settings `file` (relative to `cwd`), or the default file in `cwd`. Every benchmark command reads them here. */
+export async function loadBenchmarkSettings(cwd: string, file: string = BENCHMARK_DEFAULTS.file): Promise<BenchmarkSettings> {
+  file = resolve(cwd, file);
   let text: string;
   try { text = await readFile(file, "utf8"); }
   catch (error) {
