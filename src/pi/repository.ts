@@ -3,7 +3,7 @@ import { mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { ModelProtocolError, parseModelJson } from "../model-protocol.ts";
-import { DESIGN_ROUNDS } from "../config.ts";
+import { defaultRepoPolicy, DESIGN_ROUNDS } from "../config.ts";
 import type { Config, Mode, RepoPolicy } from "../config.ts";
 import { activeContextQuery, compactObservations, contextArtifact, retrieveContext } from "../context.ts";
 import type { ContextArtifact } from "../context.ts";
@@ -66,9 +66,9 @@ function gateStatus(checks: readonly RepoCheckResult[]): "unverified" | "pass" |
 }
 
 export async function startRepository(mode: RepositoryMode, config: Config, options: RepositoryOptions) {
-  const policy = config.repo;
+  // Without a settings file Chungus works like Pi: any file, nothing protected, no checks.
+  const policy = config.repo ?? defaultRepoPolicy;
   const pi = options.pi;
-  if (!policy) throw new Error("Provide a repository tool policy");
   if (!options.task.trim()) throw new Error("Provide a repository task");
   if (config.research?.systemControl?.handoffTokens !== undefined && mode !== "pi-task-driven")
     throw new UnsupportedRun("Joint System Control handoff requires pi-task-driven");
@@ -77,7 +77,7 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
   const source = await resolveRepository(options.repo);
   if (options.expectedBaseCommit !== undefined && source.base !== options.expectedBaseCommit) throw new Error("Repository base does not match frozen task");
   const output = await repositoryOutput(config, source.root);
-  return startRun(mode, { ...config, output }, {
+  return startRun(mode, { ...config, output, repo: policy }, {
     baseCommit: source.base, taskSha256: sha256(options.task),
     provider: pi.model.provider, model: pi.model.id, thinkingLevel: pi.thinkingLevel,
   }, async (context) => {

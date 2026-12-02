@@ -25,6 +25,10 @@ export interface RepoPolicy {
   readonly instructions: readonly string[];
 }
 
+/** The repository policy without a settings file, and the defaults for fields a settings file leaves out:
+ * edit any file in the repository, protect nothing and run no checks. */
+export const defaultRepoPolicy: RepoPolicy = Object.freeze({ allowedPaths: ["*"], protectedPaths: [], checks: [], instructions: [] });
+
 export interface ModelSpec {
   readonly provider: string;
   readonly id: string;
@@ -273,7 +277,7 @@ function parseRepository(input: unknown): RepoPolicy {
   const maxToolCallsPerSlot = optionalCount(row.maxToolCallsPerSlot, "repo.maxToolCallsPerSlot");
   const roleTimeoutMs = optionalDeadline(row.roleTimeoutMs, "repo.roleTimeoutMs");
   return {
-    allowedPaths: repositoryPaths(row.allowedPaths, "repo.allowedPaths"),
+    allowedPaths: row.allowedPaths === undefined ? [...defaultRepoPolicy.allowedPaths] : repositoryPaths(row.allowedPaths, "repo.allowedPaths"),
     protectedPaths: repositoryPaths(row.protectedPaths ?? [], "repo.protectedPaths"),
     instructions: repositoryPaths(row.instructions ?? [], "repo.instructions"),
     checks,

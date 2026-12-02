@@ -22,6 +22,12 @@ test("no wall-clock, role, check or tool-call ceiling applies unless explicitly 
   assert.equal(parseConfig({ timeoutMs: 3_000_000, repo: { allowedPaths: ["src"] } }).repo?.roleTimeoutMs, undefined);
 });
 
+test("a repository policy that names no allowed paths may edit the whole repository", () => {
+  assert.deepEqual(parseConfig({ repo: { protectedPaths: ["secrets"] } }).repo,
+    { allowedPaths: ["*"], protectedPaths: ["secrets"], checks: [], instructions: [] });
+  assert.deepEqual(parseConfig({ repo: { allowedPaths: ["src"] } }).repo?.allowedPaths, ["src"]);
+});
+
 test("explicit deadlines, tool budgets and handoff budgets have no arbitrary ceilings", () => {
   const day = 24 * 60 * 60 * 1000;
   assert.equal(parseConfig({ maxCalls: 5000 }).maxCalls, 5000);
