@@ -48,6 +48,13 @@ export function benchmarkAssets(moduleDirectory = import.meta.dirname): PrepareP
   return { root, helper: join(root, files[0]!), preparer: join(root, files[1]!), oci: join(root, files[2]!) };
 }
 
+/** The installed Harbor benchmark runner. It checks its own dependencies. */
+export function harborRunner(moduleDirectory = import.meta.dirname) {
+  const script = "research/round2/benchmark/harbor_benchmark.py";
+  const root = benchmarkRoot(moduleDirectory, [script]);
+  return { root, script: join(root, script) };
+}
+
 /** Discover the Python environment backing the user's already installed Harbor CLI.
  * Do not create another environment or download packages from the plugin. */
 async function harborPython() {
@@ -590,16 +597,14 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
 type BenchmarkCredentials = { onStage: (line: string) => void };
 
 function launchHarborBenchmark(directory: string, options: BenchmarkStart & BenchmarkCredentials): HarborBenchmarkHandle {
-  const helper = "research/round2/benchmark/harbor_benchmark.py";
-  const root = benchmarkRoot(import.meta.dirname, [helper, "research/round2/benchmark/harbor_agent.py", "research/round2/benchmark/harbor-conditions.mjs",
-    "dist/src/harbor-diagnostic.js", "dist/src/harbor-bun.lock"]);
+  const { root, script } = harborRunner();
   const controller = new AbortController();
   const result = (async () => {
     const python = await harborPython();
     const outcome = await runHarborBenchmarkPhases({ ...options, directory, environment: process.env,
       signal: controller.signal,
       async run(phase, args, env, signal) {
-        const run = (phaseSignal: AbortSignal) => runHelper(python, ["-B", join(root, helper), phase, ...args], {
+        const run = (phaseSignal: AbortSignal) => runHelper(python, ["-B", script, phase, ...args], {
           cwd: root, env, signal: phaseSignal, isolatedProcessGroup: true, launchMessage: "Could not start the Harbor benchmark", onStdout(line) {
             if (/^(control |controls: |trial \d+\/\d+ |trial \S+ could not run|report: )/.test(line.trim())) options.onStage(textLine(line));
           } });

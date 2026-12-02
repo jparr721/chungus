@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import chungus from "../extensions/index.ts";
-import { benchmarkAssets, checkReleaseIdentity, controlProgress, latestHarborRun, LCB_SMOKE, preparationEnvironment, resolveHarborSelection, selectionArgs, validatePreparedSmoke, runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
+import { benchmarkAssets, checkReleaseIdentity, controlProgress, harborRunner, latestHarborRun, LCB_SMOKE, preparationEnvironment, resolveHarborSelection, selectionArgs, validatePreparedSmoke, runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
 import type { NativeBenchmarkHandle, SweRebenchControlHandle } from "../extensions/native-benchmark.ts";
 import { prepare } from "../research/round2/benchmark/prepare.ts";
 import { sha256 } from "../src/storage/runs.ts";
@@ -33,6 +33,17 @@ test("benchmark assets resolve from the installed plugin rather than cwd", async
   for (const file of ["research/round2/benchmark/prepare_lcb_smoke.py", "dist/research/round2/benchmark/prepare.js", "dist/src/verification/oci.js"])
     await writeFile(join(root, file), "fixture");
   assert.equal(benchmarkAssets(join(root, "dist/extensions")).root, root);
+});
+
+test("the Harbor benchmark needs only the installed runner script; the runner checks its own dependencies", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chungus-runner-assets-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "research/round2/benchmark"), { recursive: true });
+  await mkdir(join(root, "dist/extensions"), { recursive: true });
+  assert.throws(() => harborRunner(join(root, "dist/extensions")), /assets are missing/);
+  await writeFile(join(root, "research/round2/benchmark/harbor_benchmark.py"), "fixture");
+  assert.deepEqual(harborRunner(join(root, "dist/extensions")),
+    { root, script: join(root, "research/round2/benchmark/harbor_benchmark.py") });
 });
 
 async function preparedFixture(root: string) {
