@@ -1,10 +1,13 @@
 """Benchmark settings and setups come from data files; no trial, container or provider calls."""
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
+from unittest import mock
 
 from benchmark_settings import DEFAULTS, load_settings, resolve_setups
+from harbor_benchmark import BENCHMARK, describe_setups
 
 RESEARCH = {"research": {"decision": {"mode": "native-classifier", "model": {"provider": "acme", "id": "ranker"}}}}
 
@@ -45,6 +48,43 @@ class DefaultsTest(unittest.TestCase):
             write(path, {"benchmark": "swe-rebench", "attempts": 1})
             self.assertEqual((load_settings(path)["benchmark"], load_settings(path)["defaults"]),
                              ("swe-rebench", str(DEFAULTS["swe-rebench"])))
+
+    def test_the_shipped_livecodebench_settings_run_standalone_pi_and_the_paper_s_two_arms_on_lcb100(self):
+        described = describe_setups(BENCHMARK / "livecodebench.json")
+        self.assertEqual(described["benchmark"], "livecodebench")
+        self.assertEqual([(s["id"], s["agent"], s["mode"], s["settings"] and Path(s["settings"]).name) for s in described["setups"]],
+                         [("pi", "pi", None, None),
+                          ("pi-standard_paper-lcb-single", "chungus", "pi-standard", "paper-lcb-single.json"),
+                          ("pi-gvs5h_paper-lcb-gvs5h", "chungus", "pi-gvs5h", "paper-lcb-gvs5h.json")])
+        self.assertEqual(described["tasks"], len(json.loads((BENCHMARK / "lcb100_hardest_v6.json").read_text())))
+        self.assertEqual(set(load_settings(BENCHMARK / "livecodebench.json")["images"]), {"task", "verifier"})
+
+    def test_the_smoke_settings_are_five_problems_each_with_a_reference(self):
+        settings = load_settings(BENCHMARK / "livecodebench-smoke.json")
+        ids = json.loads(Path(settings["cohort"]).read_text())
+        self.assertEqual(len(ids), 5)
+        self.assertEqual(sorted(json.loads(Path(settings["references"]).read_text())), sorted(ids))
+        # Every other value comes from the kind's defaults file, livecodebench.json.
+        full = load_settings(BENCHMARK / "livecodebench.json")
+        self.assertEqual(settings["defaults"], str(DEFAULTS["livecodebench"]))
+        own = ("cohort", "references", "file", "sha256")
+        self.assertEqual({k: v for k, v in settings.items() if k not in own}, {k: v for k, v in full.items() if k not in own})
+
+    def test_a_kind_s_defaults_file_must_exist_and_name_every_value(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            shipped = json.loads(DEFAULTS["livecodebench"].read_text())
+            defaults = root / "livecodebench.json"
+            for own in ({"benchmark": "livecodebench"}, shipped):
+                settings = write(root / "bench.json", own)
+                with self.subTest(settings=sorted(own)), mock.patch.dict(DEFAULTS, {"livecodebench": defaults}), \
+                        self.assertRaisesRegex(FileNotFoundError, re.escape(str(defaults))):
+                    load_settings(settings)
+            # A settings file overrides the defaults; it does not complete them.
+            write(defaults, {key: value for key, value in shipped.items() if key != "sampleCheckTimeoutMs"})
+            with mock.patch.dict(DEFAULTS, {"livecodebench": defaults}), \
+                    self.assertRaisesRegex(ValueError, "default benchmark settings omit sampleCheckTimeoutMs"):
+                load_settings(write(root / "bench.json", shipped))
 
     def test_a_settings_file_overrides_only_what_it_names_and_its_paths_resolve_beside_it(self):
         with tempfile.TemporaryDirectory() as directory:

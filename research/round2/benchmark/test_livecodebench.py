@@ -146,8 +146,7 @@ class DatasetTests(unittest.TestCase):
 
 def problems(root, rows=(STDIN, FUNCTIONAL), **settings):
     """A downloaded release (one cached shard holding `rows`, and the paper's grader files), a manifest pinning both,
-    a cohort of the rows' IDs, and LiveCodeBench settings naming every value, with `settings` overriding them. The
-    kind's shipped defaults file is absent, as it is until the LiveCodeBench data files arrive."""
+    a cohort of the rows' IDs, and LiveCodeBench settings naming every value, with `settings` overriding them."""
     shard = ("\n".join(json.dumps(row) for row in rows) + "\n").encode()
     release = root / "release"
     release.mkdir()
@@ -172,8 +171,7 @@ def problems(root, rows=(STDIN, FUNCTIONAL), **settings):
               "images": {"task": TASK_IMAGE, "verifier": VERIFIER_IMAGE}, "references": None, "sampleCheckTimeoutMs": 10000,
               "setups": [{"id": "pi", "agent": "pi"}], **settings}
     (root / "bench.json").write_text(json.dumps(values))
-    with patch.dict(benchmark_settings.DEFAULTS, {"livecodebench": root / "not-shipped-yet.json"}):
-        return benchmark_settings.load_settings(root / "bench.json")
+    return benchmark_settings.load_settings(root / "bench.json")
 
 
 def edit_manifest(settings, change):
@@ -392,13 +390,6 @@ class TaskTests(unittest.TestCase):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as directory, \
                     self.assertRaisesRegex(ValueError, message):
                 problems(Path(directory).resolve(), **value)
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            problems(root)
-            (root / "bench.json").write_text(json.dumps({"benchmark": "livecodebench", "attempts": 1}))
-            with patch.dict(benchmark_settings.DEFAULTS, {"livecodebench": root / "not-shipped-yet.json"}), \
-                    self.assertRaisesRegex(ValueError, "omit"):
-                benchmark_settings.load_settings(root / "bench.json")
 
     def test_a_reference_program_becomes_the_oracle_solution(self):
         program = "print(2 * int(input()))\n"

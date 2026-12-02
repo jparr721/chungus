@@ -663,6 +663,9 @@ test("contract: the real runner's setups reply is what the extension reads", asy
   const defaults = await describeHarborBenchmark();
   assert.equal(defaults.settings, join(harborRunner().root, "research/round2/benchmark/harbor-benchmark.json"));
   assert.ok(defaults.setups.some(setup => setup.id === "pi"));
+  const livecodebench = await describeHarborBenchmark(join(harborRunner().root, "research/round2/benchmark/livecodebench.json"));
+  assert.deepEqual([livecodebench.benchmark, livecodebench.setups.map(setup => setup.id), livecodebench.tasks],
+    ["livecodebench", ["pi", "pi-standard_paper-lcb-single", "pi-gvs5h_paper-lcb-gvs5h"], 100]);
   await writeFile(join(root, "old.json"), json({ output: "runs" }));
   await assert.rejects(describeHarborBenchmark(join(root, "old.json")), /^Error: The benchmark settings were refused: Unknown benchmark setting output$/);
 });
