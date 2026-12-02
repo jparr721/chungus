@@ -526,7 +526,7 @@ test("a transient decision failure is retried like standalone Pi, and a persiste
   const stopped = await fixture(t, async (run) => {
     await createDecisionRanker(down, run, nativePolicy, quick)!("context_relevance", query, candidates, signal);
   });
-  assert.equal(stopped.result.state, "infra_error");
+  assert.equal(stopped.result.state, "provider_error", "a transient failure whose retries ran out is a provider failure");
   assert.equal(persistent, 4, "one request and three retries");
 });
 

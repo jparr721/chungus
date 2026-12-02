@@ -151,7 +151,7 @@ export function record(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-export function keys(value: unknown, label: string, names: readonly string[]): Record<string, unknown> {
+function keys(value: unknown, label: string, names: readonly string[]): Record<string, unknown> {
   const row = record(value, label);
   for (const key of Object.keys(row)) if (!names.includes(key)) throw new Error(`Unknown ${label} field ${key}`);
   return row;

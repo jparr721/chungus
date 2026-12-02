@@ -2,10 +2,10 @@ import type { AssistantMessage, ClassifierContext, ClassifierResult, ModelCost, 
 import type { DecisionPolicy } from "./config.ts";
 import type { PiSession } from "./pi/session.ts";
 import { lexicalScores } from "./context.ts";
-import { PI_RECOVERY, withRecovery } from "./provider-recovery.ts";
+import { isTransientFailure, PI_RECOVERY, withRecovery } from "./provider-recovery.ts";
 import type { ProviderAttempt, ProviderRecovery } from "./provider-recovery.ts";
 import type { RunContext } from "./run.ts";
-import { UnsupportedRun } from "./run.ts";
+import { ProviderFailure, UnsupportedRun } from "./run.ts";
 import { sha256 } from "./storage/runs.ts";
 import { priceTokens } from "./usage.ts";
 import type { PriceRates, PriceSource } from "./usage.ts";
@@ -226,7 +226,9 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
           outcome = await ask(purpose, query, group, signal, countRequest, true);
         }
       }
-      if (outcome.kind === "failed") throw providerFailure(outcome.errorMessage);
+      // `ask` returns a transient failure only once its retries are spent (withRecovery).
+      if (outcome.kind === "failed") throw providerFailure(outcome.errorMessage,
+        isTransientFailure(outcome, (classifier ?? chat)?.contextWindow));
       if (!outcome.value) return fallback("invalid_response");
       Object.assign(merged, outcome.value);
     }
@@ -317,8 +319,9 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
   }
 }
 
-function providerFailure(message?: string): Error {
-  return new Error(`Decision model request failed: ${message ? redactCredentials(message) : "no response"}`);
+function providerFailure(message: string | undefined, spent: boolean): Error {
+  const text = `Decision model request failed: ${message ? redactCredentials(message) : "no response"}`;
+  return spent ? new ProviderFailure(text) : new Error(text);
 }
 
 function chatSystemPrompt(purpose: DecisionPurpose): string {

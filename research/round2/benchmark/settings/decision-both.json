@@ -1,6 +1,4 @@
 {
-  "singleReview": true,
-  "publicSamplePolicy": "strict",
   "research": {
     "rollback": false,
     "scheduler": {

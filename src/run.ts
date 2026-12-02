@@ -21,6 +21,9 @@ export class BudgetExhausted extends Error {
   }
 }
 export class UnsupportedRun extends Error {}
+/** A model call failed after its retries ran out on a temporary provider error (throttling, overload, a 5xx or a
+ * dropped connection). A 401, a 400 or a context overflow is not one: retrying cannot fix those. */
+export class ProviderFailure extends Error {}
 
 export function isBudgetStop(error: unknown, signal: AbortSignal): boolean {
   return signal.aborted ? signal.reason instanceof DOMException && signal.reason.name === "TimeoutError" : error instanceof BudgetExhausted;
@@ -42,7 +45,7 @@ export interface RunHandle {
   cancel(): void;
 }
 
-/** Await the acknowledged run and propagate benchmark cancellation to it. */
+/** Await the acknowledged run and propagate cancellation to it. */
 export async function waitForRun(start: RunHandle | Promise<RunHandle>, signal: AbortSignal): Promise<RunOutcome> {
   const handle = await start;
   const cancel = () => handle.cancel();
@@ -172,6 +175,7 @@ export async function startRun(
       state = controller.signal.aborted ? "cancelled"
         : signal.aborted || error instanceof BudgetExhausted ? "budget_exhausted"
         : error instanceof UnsupportedRun ? "unsupported"
+        : error instanceof ProviderFailure ? "provider_error"
         : "infra_error";
       message = error instanceof Error ? error.message : "Unexpected run error";
       const submission = state === "budget_exhausted" && error instanceof BudgetExhausted ? error.submission : undefined;

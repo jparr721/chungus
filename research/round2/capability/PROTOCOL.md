@@ -93,6 +93,8 @@ node research/round2/capability/replicate.mjs score
    sufficient for general semantic correctness. Preserve official per-task
    pass/fail, evaluator errors, and candidate hashes. Never evaluate generated
    code in the host workspace or expose grading data to the model.
+   (Historical: `runBenchmark` was deleted on 2026-12-02. Benchmarks now run
+   on the Harbor runner, where each task's own verifier grades.)
 4. For repository tasks, freeze a benign issue/task subset, clean exact
    repository commits, evaluator image digests and public test permissions.
    Apply each frozen candidate patch to a clean evaluator checkout, run
