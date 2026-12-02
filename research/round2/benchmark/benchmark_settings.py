@@ -20,6 +20,8 @@ COMMON = ("benchmark", *PATHS, "review", "tasks", "attempts", "parallel", "taskT
           "cutoffs", "setups")
 # The settings only one kind reads.
 KIND_KEYS = {"swe-rebench": ()}
+# Read only by the Pi commands, through the `setups` phase; a run plan does not record them.
+PI_COMMANDS_ONLY = ("runs", "review", "cutoffs")
 PRICE_PARTS = ("input", "output", "cacheRead", "cacheWrite")
 HOST = re.compile(r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
 MODEL = re.compile(r"[^/\s]+/\S+")

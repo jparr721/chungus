@@ -179,13 +179,14 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
         runs: described.runs, version, ...(parallel === undefined ? {} : { parallel }), selection, onStage,
         ...(controlsOnly ? { controlsOnly } : {}),
         confirm: async plan => !shutdown && (controlsOnly
-          ? await ctx.ui.confirm("Run the official no-model controls?", header +
-            `${plan.tasks} tasks × 2 controls = ${plan.tasks * 2} no-model trials, ${plan.parallel} at a time.\n` +
+          ? await ctx.ui.confirm(`Run the ${described.benchmark} no-model controls?`, header +
+            `${plan.controls} official no-model controls on ${plan.tasks} tasks, ${plan.parallel} at a time.\n` +
             "Resume continues this run with paid trials.")
           : await ctx.ui.confirm(`Run the full ${described.benchmark} benchmark?`, header +
             `Setups: ${described.setups.map(setup => setup.id).join(", ")}\n` +
             `${plan.tasks} tasks × ${plan.setups} setups × ${plan.attempts} attempts = ${plan.trials} trials, ${plan.parallel} at a time.\n` +
-            `First, ${plan.tasks * 2} official no-model controls run (the untouched checkout and the reference fix of each task); ` +
+            `First, ${plan.controls} official no-model controls run (each task as given must score 0, and its reference solution, ` +
+            "when it has one, must score 1); " +
             "tasks that fail them are left out, so the paid count can only be lower. " +
             "There is no turn, time or dollar limit; each trial runs until it finishes. Proceed only with provider spending approval.")) }));
     });

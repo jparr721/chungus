@@ -42,7 +42,8 @@ from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfi
 from harbor.models.trial.result import TrialResult
 from harbor.trial.trial import Trial
 
-from benchmark_settings import HOST as HOST_PATTERN, MODEL as MODEL_PATTERN, load_settings, resolve_setups
+from benchmark_settings import (COMMON, HOST as HOST_PATTERN, KIND_KEYS, MODEL as MODEL_PATTERN, PI_COMMANDS_ONLY,
+                                load_settings, resolve_setups)
 from benchmark_usage import chungus_calls, chungus_decisions, pi_calls, trial_usage
 from harbor_agent import chungus_argv, package_versions
 from outcomes import OUTCOMES, FINISHED_STATES, control_reward, harbor_grade, outcome
@@ -52,7 +53,15 @@ import swe_rebench
 ROOT = Path(__file__).resolve().parents[3]
 BENCHMARK = ROOT / "research/round2/benchmark"
 PHASES = ("setups", "prepare", "controls", "live", "resume", "report", "cleanup")
-# Each benchmark kind's module: cohort_ids, load, package and published are all the runner reads of it.
+# Each benchmark kind's module. The runner reads a kind only through these four functions:
+#   cohort_ids(settings) -> the cohort's task IDs in order, after the settings' `tasks` filter (unknown IDs refused);
+#   load(settings, fetch) -> {"dataset", "revision", "rows", ...}: the checked source. Every row has an `id`, the task
+#       ID; the rest of a row is the kind's own. `fetch` allows downloads (prepare only);
+#   package(source, row, destination, settings) -> writes one Harbor task folder at `destination` and returns its plan
+#       entry: id, baseCommit, instructionSha256, agentTimeoutSec, taskName, taskChecksum, reference (the task has a
+#       reference solution for the oracle control) and answerFile (the workspace file holding an agent's answer, or
+#       None). The runner adds taskTreeSha256 and package;
+#   published(source) -> each cohort task's source publication dates (YYYY-MM-DD).
 SOURCES = {"swe-rebench": swe_rebench}
 # Harbor agent and the name its receipts carry, for each kind of setup.
 AGENTS = {"pi": ("harbor_agent:NativePi", "pi"), "chungus": ("harbor_agent:ChungusPi", "chungus")}
@@ -160,7 +169,7 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
         package = output / "tasks" / row["id"] / "package"
         package.parent.mkdir(parents=True)
         entry = source.package(found, row, package, loaded)
-        # The runner checks this hash before every later phase (validate_frozen_inputs), so it records it here.
+        # The runner checks this hash before controls, live and resume (validate_frozen_inputs), so it records it here.
         tasks.append({**entry, "taskTreeSha256": tree_digest(package), "package": package.relative_to(output).as_posix()})
     frozen = []
     (output / "settings").mkdir()
@@ -179,8 +188,7 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
                                             repo="REPOSITORY", settings=None if setup["settings"] is None else "SETTINGS_FILE",
                                             output="OUTPUT")
         frozen.append(entry)
-    values = {key: loaded[key] for key in ("benchmark", "release", "releaseInventory", "cohort", "tasks", "attempts", "parallel",
-                                           "taskTimeLimits", "setupHosts", "prices", "setups")}
+    values = {key: loaded[key] for key in COMMON + KIND_KEYS[loaded["benchmark"]] if key not in PI_COMMANDS_ONLY}
     plan = {"schemaVersion": 3, "benchmark": loaded["benchmark"], "version": version, "runNamespace": uuid4().hex[:12],
             "implementationSha256": implementation, "harborVersion": harbor_version(), "piVersion": versions["pi"],
             "bunVersion": versions["bun"],
@@ -842,8 +850,10 @@ def run_phase(arguments, args):
                            allowed_hosts=args.allowed_hosts, key_env=args.key_env, decision_key_env=args.decision_key_env,
                            version=args.version)
             tasks, setups, attempts = len(plan["tasks"]), len(plan["setups"]), plan["attempts"]
+            # Every task runs the nop control, and a task with a reference solution also runs the oracle.
+            controls = sum(2 if task["reference"] else 1 for task in plan["tasks"])
             print(json.dumps({"tasks": tasks, "setups": setups, "attempts": attempts, "parallel": plan["parallel"],
-                              "trials": tasks * setups * attempts}), flush=True)
+                              "trials": tasks * setups * attempts, "controls": controls}), flush=True)
             return
         with inactive_run(output):
             if args.phase == "resume":

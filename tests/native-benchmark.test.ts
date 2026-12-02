@@ -248,7 +248,8 @@ test("the key environment variable is the one Pi's own resolver reads the API ke
   await assert.rejects(resolveHarborSelection(registry, { ...model("fixture-bearer"), baseUrl: "" }, "low", []), /base URL/);
 });
 
-const preparedPlan = { tasks: 24, setups: 21, attempts: 2, parallel: 4, trials: 1008 };
+// 24 tasks, 16 of them with a reference solution: 24 nop and 16 oracle controls.
+const preparedPlan = { tasks: 24, setups: 21, attempts: 2, parallel: 4, trials: 1008, controls: 40 };
 
 test("the full benchmark prepares, asks with the exact trial count, runs controls, and only then spends", async () => {
   const phases: { phase: string; args: readonly string[]; env: NodeJS.ProcessEnv }[] = [];
@@ -269,7 +270,7 @@ test("the full benchmark prepares, asks with the exact trial count, runs control
     ...selectionFlags]);
   assert.deepEqual(phases[1]!.args, ["--output", "/fixture/run", "--parallel", "4"]);
   assert.deepEqual(phases[2]!.args, ["--output", "/fixture/run", "--parallel", "4", "--confirm-live"]);
-  assert.ok(stages.includes("Running the official controls: 24 tasks × 2 = 48 no-model trials"));
+  assert.ok(stages.includes("Running the official controls: 40 no-model trials on 24 tasks"), stages.join("\n"));
   for (const { phase, args, env } of phases) {
     assert.equal(env.FIXTURE_LAB_KEY, phase === "live" ? "lab-key" : undefined);
     assert.equal(env.FIXTURE_DECISION_KEY, phase === "live" ? "decision-key" : undefined);
@@ -318,7 +319,7 @@ test("controls prepare a run and run only the no-model controls, so resume can c
   const started: Record<string, any>[] = [];
   chungus(fake.pi, { describeBenchmark: async () => described(), startBenchmarkFull: options => {
     started.push(options);
-    void options.confirm({ tasks: 2, setups: 3, attempts: 1, parallel: 5, trials: 6 });
+    void options.confirm({ tasks: 2, setups: 3, attempts: 1, parallel: 5, trials: 6, controls: 3 });
     return { directory: "/fixture/controls", result: new Promise(() => {}), cancel() {} };
   } });
   await fake.handlers.get("chungus")!("benchmark controls", fake.ctx);
@@ -326,7 +327,8 @@ test("controls prepare a run and run only the no-model controls, so resume can c
   assert.deepEqual([started.length, started[0]!.controlsOnly, started[0]!.selection.keyEnv, started[0]!.selection.keys],
     [1, true, "FIXTURE_NOKEY_KEY", {}]);
   assert.deepEqual(keyRequests, [], "controls fetch no key");
-  assert.match(fake.confirmations[0]!, /2 tasks × 2 controls[\s\S]*Resume continues this run with paid trials/);
+  assert.deepEqual(fake.titles, ["Run the swe-rebench no-model controls?"]);
+  assert.match(fake.confirmations[0]!, /\n3 official no-model controls on 2 tasks, 5 at a time\.\nResume continues this run with paid trials\.$/);
   const full = fakePi(true, "m", root, "fixture-nokey", keyRequests);
   chungus(full.pi, { describeBenchmark: async () => described(), startBenchmarkFull: () => { throw new Error("must not start without a key"); } });
   await full.handlers.get("chungus")!("benchmark full", full.ctx);
@@ -406,7 +408,7 @@ test("the full benchmark confirms what the runner reports and fetches a decision
     const started: Record<string, any>[] = [];
     chungus(fake.pi, { describeBenchmark: async () => description, startBenchmarkFull: options => {
       started.push(options);
-      void options.confirm({ tasks: 2, setups: 3, attempts: 1, parallel: 5, trials: 6 });
+      void options.confirm({ tasks: 2, setups: 3, attempts: 1, parallel: 5, trials: 6, controls: 3 });
       return { directory: "/fixture/full", result: new Promise(() => {}), cancel() {} };
     } });
     await fake.handlers.get("chungus")!("benchmark full", fake.ctx);
@@ -420,7 +422,8 @@ test("the full benchmark confirms what the runner reports and fetches a decision
   assert.deepEqual(both.started[0]!.selection.keys, { FIXTURE_LAB_KEY: "saved-lab-key", FIXTURE_DECISION_KEY: "saved-decision-key" });
   assert.match(both.confirmations[0]!, /Model: fixture-lab\/coder · medium · decision model fixture-decisions\/ranker\n/);
   assert.match(both.confirmations[0]!, /Settings: \/fixture\/settings\.json\nRelease: \/fixture\/release\nSetups: pi, pi-task-driven_ranked, pi-standard_ranked\n/);
-  assert.match(both.confirmations[0]!, /2 tasks × 3 setups × 1 attempts = 6 trials, 5 at a time\.\nFirst, 4 official no-model controls run/);
+  assert.ok(both.confirmations[0]!.includes("2 tasks × 3 setups × 1 attempts = 6 trials, 5 at a time.\nFirst, 3 official no-model " +
+    "controls run (each task as given must score 0, and its reference solution, when it has one, must score 1); "), both.confirmations[0]);
   assert.doesNotMatch(both.confirmations[0]!, /luna|jev|openai|typesafe|configurations/i);
   const standard = await run(described());
   assert.deepEqual(standard.requests, ["fixture-lab"]);
@@ -487,7 +490,10 @@ test("a failing progress display cannot hang or crash a helper run", async () =>
 
 test("a malformed preparation plan stops before confirmation or any spend", async () => {
   for (const reply of ["warning: something else", JSON.stringify({ tasks: 24 }), JSON.stringify({ ...preparedPlan, trials: 5 }),
-    JSON.stringify({ tasks: 24, conditions: 21, attempts: 2, parallel: 4, trials: 1008 }), JSON.stringify({ ...preparedPlan, parallel: 0 })]) {
+    JSON.stringify({ tasks: 24, conditions: 21, attempts: 2, parallel: 4, trials: 1008 }), JSON.stringify({ ...preparedPlan, parallel: 0 }),
+    // Each task runs one control, or two with a reference solution.
+    JSON.stringify({ ...preparedPlan, controls: undefined }), JSON.stringify({ ...preparedPlan, controls: 23 }),
+    JSON.stringify({ ...preparedPlan, controls: 49 })]) {
     const phases: string[] = [];
     let asked = false;
     await assert.rejects(runHarborBenchmarkPhases({ directory: "/fixture/run", settings: "/fixture/settings.json", version: "v",
@@ -622,7 +628,7 @@ test("failed controls stop the paid phase and run cleanup without model credenti
       assert.equal(env.FIXTURE_DECISION_KEY, undefined);
       assert.equal(signal.aborted, false);
       if (phase === "controls") throw new Error("Docker subnet pool exhausted");
-      return '{"tasks":24,"setups":6,"attempts":1,"parallel":12,"trials":144}';
+      return '{"tasks":24,"setups":6,"attempts":1,"parallel":12,"trials":144,"controls":48}';
     },
   }), /Docker subnet pool exhausted/);
   assert.deepEqual(phases, ["prepare", "controls", "cleanup"]);

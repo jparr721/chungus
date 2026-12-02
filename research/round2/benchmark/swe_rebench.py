@@ -264,13 +264,14 @@ def load(settings, fetch):
 
 
 def package(source, row, destination, settings):
-    """Write the cohort task's offline Harbor package at `destination`; return its entry in the run plan. The
-    answer is the checkout itself, and every task has a reference fix for the oracle control."""
+    """Write the cohort task's offline Harbor package at `destination`; return its entry in the run plan, to which the
+    runner adds taskTreeSha256 and package. The answer is the checkout itself, and every task has a reference fix for
+    the oracle control."""
     task, checksum = derived_package(source["release"], destination, row, settings["setupHosts"])
     found = source["tasks"][row["id"]]
-    return {"id": row["id"], "baseCommit": found["baseCommit"], "repository": found["repository"],
-            "instructionSha256": row["instructionSha256"], "agentTimeoutSec": task.config.agent.timeout_sec,
-            "taskName": task.name, "taskChecksum": checksum, "reference": True, "answerFile": None}
+    return {"id": row["id"], "baseCommit": found["baseCommit"], "instructionSha256": row["instructionSha256"],
+            "agentTimeoutSec": task.config.agent.timeout_sec, "taskName": task.name, "taskChecksum": checksum,
+            "reference": True, "answerFile": None}
 
 
 def published(source):

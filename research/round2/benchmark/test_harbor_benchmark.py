@@ -14,6 +14,7 @@ from unittest import mock
 
 from harbor.models.task.task import Task
 
+import benchmark_settings
 import harbor_benchmark
 from harbor_benchmark import (TrialsNotRun, control_config, prepare, run_trials, summarize, trial_config, trial_row,
                               work_items)
@@ -317,7 +318,7 @@ class PrepareTest(unittest.TestCase):
                                     "prices": {"ranker/small": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0}},
                                     "setups": [{"id": "pi", "agent": "pi"}, {"mode": "pi-standard"}, {"settingsFolder": "variants", "modes": ["pi-task-driven"]}],
                                     **(settings or {})}))
-        inventory = {row["id"]: {"baseCommit": "e" * 40, "repository": "acme/" + row["id"]} for row in cohort["tasks"]}
+        inventory = {row["id"]: {"baseCommit": "e" * 40} for row in cohort["tasks"]}
         derived = []
 
         def derive(_release, package, row, hosts):
@@ -368,12 +369,48 @@ class PrepareTest(unittest.TestCase):
             self.assertEqual([(t["reference"], t["answerFile"], t["package"]) for t in plan["tasks"]],
                              [(True, None, "tasks/task-a/package"), (True, None, "tasks/task-b/package")])
             (root / "fixture").mkdir()
-            self.assertEqual(set(plan["tasks"][0]) - {"repository"}, set(plan_fixture(root / "fixture")["tasks"][0]),
+            self.assertEqual(set(plan["tasks"][0]), set(plan_fixture(root / "fixture")["tasks"][0]),
                              "the fixture plan's task entries have every key a prepared plan has")
             self.assertEqual(derived, [("task-a", ["registry.example.test"]), ("task-b", ["registry.example.test"])])
             for path in output.rglob("*"):
                 if path.is_file():
                     self.assertNotIn(SECRET, path.read_text(errors="ignore"), path)
+
+    def test_a_kind_supplies_its_own_rows_and_its_own_settings_reach_the_plan(self):
+        # A kind's rows may carry their own fields (LiveCodeBench rows carry question_id); the runner reads only `id`.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            defaults = {**json.loads(benchmark_settings.DEFAULTS["swe-rebench"].read_text()), "benchmark": "fixture-kind",
+                        "images": {"task": "default"}}
+            (root / "defaults.json").write_text(json.dumps(defaults))
+            for name in ("inventory.json", "cohort.json"):
+                (root / name).write_text("{}")
+            user = root / "bench.json"
+            user.write_text(json.dumps({"benchmark": "fixture-kind", "release": "release", "releaseInventory": "inventory.json",
+                                        "cohort": "cohort.json", "images": {"task": "pinned"}, "setups": [{"id": "pi", "agent": "pi"}]}))
+
+            def package(_source, row, destination, _settings):
+                destination.mkdir()
+                return {"id": row["id"], "baseCommit": None, "instructionSha256": "a" * 64, "agentTimeoutSec": 600.0,
+                        "taskName": "fixture/" + row["question_id"], "taskChecksum": "sum", "reference": False,
+                        "answerFile": "solution.py"}
+            source = SimpleNamespace(load=lambda settings, fetch: {"dataset": "lcb", "revision": "v6",
+                                                                   "rows": [{"id": "q1", "question_id": "q1"}]},
+                                     package=package)
+            with mock.patch.dict(benchmark_settings.DEFAULTS, {"fixture-kind": root / "defaults.json"}), \
+                 mock.patch.dict(benchmark_settings.KIND_KEYS, {"fixture-kind": ("images",)}), \
+                 mock.patch.dict(harbor_benchmark.SOURCES, {"fixture-kind": source}), \
+                 mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"), \
+                 mock.patch("harbor_benchmark.package_versions", return_value={"pi": "1.2.3", "bun": "4.5.6"}), \
+                 mock.patch("harbor_benchmark.harbor_version", return_value="9.9.9"):
+                plan = prepare(root / "run", settings=user, model="acme/big", thinking="high", allowed_hosts=["api.acme.test"],
+                               key_env="ACME_KEY")
+        self.assertEqual((plan["benchmark"], plan["source"]["dataset"], plan["source"]["revision"]), ("fixture-kind", "lcb", "v6"))
+        self.assertEqual([(t["id"], t["reference"], t["answerFile"], t["package"]) for t in plan["tasks"]],
+                         [("q1", False, "solution.py", "tasks/q1/package")])
+        values = plan["settings"]["values"]
+        self.assertEqual(values["images"], {"task": "pinned"}, "a kind's own settings are recorded")
+        self.assertEqual(set(values), set(benchmark_settings.COMMON + ("images",)) - set(benchmark_settings.PI_COMMANDS_ONLY))
 
     def test_a_task_filter_selects_cohort_tasks_and_refuses_unknown_ones(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -764,6 +801,18 @@ class CommandLineTest(unittest.TestCase):
                     mock.patch("sys.stderr", new_callable=io.StringIO) as err, self.assertRaises(SystemExit) as stop:
                 harbor_benchmark.main()
         self.assertEqual((stop.exception.code, err.getvalue()), (1, "Benchmark setting attempts must be a positive integer\n"))
+
+    def test_prepare_reports_how_many_controls_run_one_or_two_per_task(self):
+        # Every task runs the nop control; only a task with a reference solution also runs the oracle.
+        plan = {"tasks": [{"reference": True}, {"reference": False}, {"reference": True}], "setups": ["a", "b"], "attempts": 2,
+                "parallel": 3}
+        argv = ["harbor_benchmark.py", "prepare", "--output", "/nonexistent/run", "--model", "acme/big", "--thinking", "high",
+                "--allow-host", "api.acme.test", "--key-env", "ACME_KEY"]
+        with mock.patch("sys.argv", argv), mock.patch("harbor_benchmark.prepare", return_value=plan), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            harbor_benchmark.main()
+        self.assertEqual(json.loads(out.getvalue()), {"tasks": 3, "setups": 2, "attempts": 2, "parallel": 3, "trials": 12,
+                                                      "controls": 5})
 
     def test_prepare_requires_the_model_thinking_hosts_and_key_name(self):
         for missing in ("--model", "--thinking", "--allow-host", "--key-env"):
