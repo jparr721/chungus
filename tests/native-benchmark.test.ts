@@ -5,8 +5,8 @@ import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import chungus from "../extensions/index.ts";
-import { benchmarkAssets, HARBOR_DIAGNOSTIC, LCB_SMOKE, preparationEnvironment, validatePreparedSmoke, runHarborDiagnosticPhases, runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
-import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborDiagnosticHandle } from "../extensions/native-benchmark.ts";
+import { benchmarkAssets, LCB_SMOKE, preparationEnvironment, validatePreparedSmoke, runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
+import type { NativeBenchmarkHandle, SweRebenchControlHandle } from "../extensions/native-benchmark.ts";
 import { prepare } from "../research/round2/benchmark/prepare.ts";
 import { sha256 } from "../src/storage/runs.ts";
 import { benchmarkConfig } from "../src/harbor-diagnostic.ts";
@@ -83,76 +83,14 @@ function fakePi(approve: boolean, model = "fixture-luna") {
   return { pi, ctx, handlers, confirmations, notifications, widgets, entries };
 }
 
-test("interactive Pi launches a paired diagnostic only after validated model selection and explicit consent", async () => {
-  const wrongModel = fakePi(true);
-  chungus(wrongModel.pi, { startDiagnostic: () => { throw new Error("unexpected dispatch"); } });
-  await wrongModel.handlers.get("chungus")!("benchmark swe-rebench run", wrongModel.ctx);
-  assert.match(wrongModel.notifications.at(-1)!, /Select that model/);
-  assert.equal(wrongModel.confirmations.length, 0);
-  const declined = fakePi(false, "gpt-6-luna");
-  chungus(declined.pi, { startDiagnostic: () => { throw new Error("unexpected dispatch"); } });
-  await declined.handlers.get("chungus")!("benchmark swe-rebench run", declined.ctx);
-  assert.equal(declined.confirmations.length, 1);
-  assert.match(declined.confirmations[0]!, /no-model controls run first/);
-
+test("there is no one-task paired diagnostic command; one task runs through the benchmark's task filter", async () => {
   const fake = fakePi(true, "gpt-6-luna");
-  let starts = 0, cancelled = 0;
-  let finish!: (value: Awaited<HarborDiagnosticHandle["result"]>) => void;
-  const result = new Promise<Awaited<HarborDiagnosticHandle["result"]>>(resolve => { finish = resolve; });
-  chungus(fake.pi, { startDiagnostic: options => {
-    starts++;
-    assert.equal(options.calls, undefined);
-    assert.equal(options.version, "fixture-version");
-    // The key comes from Pi's own OpenAI login; no environment variable is needed.
-    assert.equal(options.apiKey, "saved-login-key");
-    options.onStage("Starting Harbor oracle");
-    return { directory: "/fixture/diagnostic", result, cancel: () => { cancelled++; } };
-  } });
-  await fake.handlers.get("chungus")!("benchmark swe-rebench run --version fixture-version", fake.ctx);
+  chungus(fake.pi, { startBenchmarkFull: () => { throw new Error("must not start"); },
+    startBenchmarkResume: () => { throw new Error("must not start"); } });
   await fake.handlers.get("chungus")!("benchmark swe-rebench run", fake.ctx);
-  assert.equal(starts, 1);
-  assert.ok(fake.widgets.some(lines => lines.some(line => line.includes("Starting Harbor oracle"))));
-  await fake.handlers.get("chungus-cancel")!("", fake.ctx);
-  assert.equal(cancelled, 1);
-  finish({ report: "/fixture/diagnostic/report.html" });
-  await result;
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.equal(fake.entries.length, 1);
-  assert.match(fake.notifications.at(-1)!, /report.html/);
-});
-
-test("Harbor phases run in order and only forward the configured key to live inference", async () => {
-  const phases: string[] = [];
-  const options = { directory: "/fixture/run", release: "/fixture/release", version: "fixture", calls: 20,
-    environment: { PATH: "/fixture", OPENAI_API_KEY: "fixture-key", OTHER_SECRET: "must-not-forward" },
-    signal: new AbortController().signal, onStage() {},
-    run: async (phase: string, _args: readonly string[], env: NodeJS.ProcessEnv) => {
-      phases.push(phase);
-      assert.equal(env.OPENAI_API_KEY, phase === "live" ? "fixture-key" : undefined);
-      assert.equal(env.OTHER_SECRET, undefined);
-    },
-  };
-  await runHarborDiagnosticPhases(options);
-  assert.deepEqual(phases, ["prepare", "controls", "live"]);
-  const blocked: string[] = [];
-  await assert.rejects(runHarborDiagnosticPhases({ ...options, run: async phase => {
-    blocked.push(phase);
-    if (phase === "controls") throw new Error("bad grader");
-  } }), /bad grader/);
-  assert.deepEqual(blocked, ["prepare", "controls"]);
-  await assert.rejects(runHarborDiagnosticPhases({ ...options, environment: { PATH: "/fixture" },
-    run: async () => { throw new Error("must not run"); } }), /API key/);
-});
-
-test("the paired diagnostic has no model-turn limit unless one is requested", async () => {
-  const prepared: string[][] = [];
-  const { calls: _calls, ...unlimited } = { directory: "/fixture/run", release: "/fixture/release", version: "fixture", calls: 20 };
-  await runHarborDiagnosticPhases({ ...unlimited, environment: { PATH: "/fixture", OPENAI_API_KEY: "fixture-key" },
-    signal: new AbortController().signal, onStage() {},
-    run: async (phase, args) => { if (phase === "prepare") prepared.push([...args]); } });
-  assert.equal(prepared.length, 1);
-  assert.ok(!prepared[0]!.includes("--calls"), "no turn budget is frozen into the plan");
-  assert.equal(HARBOR_DIAGNOSTIC.calls, undefined);
+  assert.equal(fake.confirmations.length, 0);
+  assert.match(fake.notifications.at(-1)!, /swe-rebench full/);
+  assert.doesNotMatch(fake.notifications.at(-1)!, /swe-rebench run|paired diagnostic/);
 });
 
 test("SWE-rebench command only checks reviewed readiness; missing corpus cannot dispatch or approve inference", async () => {
