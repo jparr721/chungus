@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 2,
+  "gvs5h": {
+    "repository": "https://github.com/slee-persis/GVS5H",
+    "commit": "40ec3d29a809e0c0a64a4f360fae3085d8f2464f",
+    "tree": "codebase/v2-current/escalation",
+    "paper": {
+      "revision": "2608.26480v2",
+      "url": "https://arxiv.org/html/2608.26480v2"
+    },
+    "licenses": {
+      "code": "MIT",
+      "paperAndRunData": "CC BY 4.0"
+    },
+    "sha256": {
+      "LICENSE": "9523e4c9fcef0c4185e4b0479476c74c2fae021f79ccdc1e5ce8f9069de68bf5",
+      "NOTICE.md": "7352f5ee362c2f75c912a2653b63460eab184bc87b71bbba5b79d2b85c31e55a",
+      "codebase/v2-current/escalation/multiagent.py": "ff0e55dda484ee04627a88ecae9ba1d9cf3e7d41cb0e8110fdf635b5557a9a12",
+      "codebase/v2-current/escalation/orchestrator.py": "6faa359099568b07df69011b4f4b736e5cb6ef55d06f9ed9d484ea65fa8f26be",
+      "codebase/v2-current/escalation/run_bench.py": "014cf4d6cd29e92c76036cf1ac90f9a4ddff8d0be5bd3757ba4f771f7fce5817",
+      "codebase/v2-current/escalation/lcb100_hardest_v6.json": "1d40aff3a25c865225b9bfd32ed543b6b83e3ec9754b6a048ce50a74b95cc95c",
+      "codebase/v2-current/escalation/patched_grader/checkers.py": "ef95cce46d69bb0730ad04171341b56b6cbd7953bf5c1e292d9b0084c1a707ef",
+      "codebase/v2-current/escalation/patched_grader/rescore.py": "f809f9177df5ded2aae09f4cf55150d1b38354b25b97c109f1882f694971ffb8",
+      "codebase/livecodebench/lcb_runner/lm_styles.py": "45015faa224f33f3c3325c106e6f45e567f82624a86a6439faf26ad7e8bf3617",
+      "codebase/livecodebench/lcb_runner/utils/extraction_utils.py": "f6550020b0b490c395099344c6954c7565022be028846460dabdb96fb88356bf"
+    }
+  },
+  "liveCodeBench": {
+    "description": "The paper's benchmark (LCB-100): the 100 most recent hard release_v6 problems by contest date, in upstream's order. Upstream loaded the dataset at run time without a revision; the revision below is the one these IDs and counts were checked against.",
+    "release": "release_v6",
+    "split": "hard",
+    "orderedIds": {
+      "path": "research/round2/benchmark/lcb100_hardest_v6.json",
+      "upstream": "codebase/v2-current/escalation/lcb100_hardest_v6.json"
+    },
+    "dataset": {
+      "repository": "https://huggingface.co/datasets/livecodebench/code_generation_lite",
+      "revision": "0fe84c3912ea0c4d4a78037083943e8f0c4dd505",
+      "shards": {
+        "test5.jsonl": {
+          "sha256": "7f77571c2a6df0c2a72a3277650309f67e01e0008e18117e624633df53f81214",
+          "bytes": 557699297
+        },
+        "test6.jsonl": {
+          "sha256": "bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5",
+          "bytes": 134303240
+        }
+      }
+    },
+    "expected": {
+      "problems": 100,
+      "stdin": 73,
+      "functional": 27
+    }
+  },
+  "oracle": {
+    "script": "reference/upstream-oracle.py",
+    "fixture": "reference/fixtures/upstream-oracle.json",
+    "python": "3.12",
+    "imports": [
+      "codebase/v2-current/escalation/multiagent.py",
+      "codebase/v2-current/escalation/orchestrator.py",
+      "codebase/v2-current/escalation/run_bench.py",
+      "codebase/livecodebench/lcb_runner/lm_styles.py",
+      "codebase/livecodebench/lcb_runner/utils/extraction_utils.py"
+    ]
+  }
+}

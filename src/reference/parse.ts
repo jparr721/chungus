@@ -1,3 +1,4 @@
+import { protocol } from "./protocol.ts";
 import type { SampleResult } from "./types.ts";
 
 export interface Task {
@@ -7,9 +8,9 @@ export interface Task {
   readonly result: "";
 }
 
-export const MAX_TASKS = 12;
-export const MAX_PLAN_CHARS = 4000;
-export const MAX_NOTES_CHARS = MAX_PLAN_CHARS * 2;
+export const MAX_TASKS = protocol.maxTasks;
+export const MAX_PLAN_CHARS = protocol.maxPlanChars;
+export const MAX_NOTES_CHARS = protocol.maxNotesChars;
 
 const whitespaceChars = "\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
 const whitespace = "[" + whitespaceChars + "]";

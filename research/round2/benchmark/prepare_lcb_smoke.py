@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Prepare a fixed, benign LiveCodeBench v6 smoke test for native Chungus.
+"""Prepare a fixed, benign LiveCodeBench smoke test for native Chungus.
 
 This intentionally scores a small, predetermined slice of the official tests.
 It is NOT a full LiveCodeBench score or a replication of GVS5H. This program
 does not make model API calls. Candidate code runs only in Chungus's existing
 isolated OCI runner; expected outputs stay in the independent grader process.
+
+Every problem ID, dataset pin, positive control, run setting and limit comes
+from the cohort data file (default: lcb-smoke.json next to this script).
 """
 import argparse
 import base64
@@ -21,15 +24,9 @@ import urllib.request
 from uuid import uuid4
 import zlib
 
-REVISION = "0fe84c3912ea0c4d4a78037083943e8f0c4dd505"
-SHARD_SHA256 = "bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5"
-SHARD_URL = f"https://huggingface.co/datasets/livecodebench/code_generation_lite/resolve/{REVISION}/test6.jsonl"
-DATASET = "livecodebench/code_generation_lite:v6-smoke-sliced"
-DATASET_REVISION = f"{REVISION}:test6.jsonl:{SHARD_SHA256}"
-IDS = ("abc393_b", "abc394_b", "abc394_c", "abc396_c", "abc399_c")
-MAX_UNPACKED = 128 * 1024 * 1024
-SIZE_LIMIT = 128 * 1024
-SHARD_MAX_BYTES = 200 * 1024 * 1024
+DEFAULT_COHORT = Path(__file__).resolve().with_name("lcb-smoke.json")
+# The runner prepares these four conditions for every LCB task (prepare.ts conditionConfig).
+EXPECTED_MODES = ["single", "single-budgeted", "gvs5h-v2", "task-driven-raw"]
 
 
 class PreparationCancelled(Exception):
@@ -62,14 +59,61 @@ def cancel(signum, _frame):
     elif not _spawning:
         check_cancelled()
 
-# Independently authored positive controls; never copied into the public task manifest.
-REFERENCES = {
-    "abc393_b": "s=input().strip()\nprint(sum(s[i]=='A' and s[j]=='B' and s[2*j-i]=='C' for i in range(len(s)) for j in range(i+1,len(s)) if 2*j-i<len(s)))\n",
-    "abc394_b": "n=int(input())\nprint(''.join(sorted((input().strip() for _ in range(n)),key=len)))\n",
-    "abc394_c": "out=[]\nfor c in input().strip():\n if c=='A':\n  n=0\n  while out and out[-1]=='W':\n   out.pop(); n+=1\n  out.extend('A'+'C'*n)\n else:\n  out.append(c)\nprint(''.join(out))\n",
-    "abc396_c": "n,m=map(int,input().split())\nb=sorted(map(int,input().split()),reverse=True)\nw=sorted(map(int,input().split()),reverse=True)\ns=sum(max(x,0) for x in b); ans=s\nfor x,y in zip(b,w):\n s+=min(x,0)+y; ans=max(ans,s)\nprint(ans)\n",
-    "abc399_c": "import sys\nn,m=map(int,sys.stdin.readline().split()); p=list(range(n)); sz=[1]*n\ndef root(x):\n while p[x]!=x:\n  p[x]=p[p[x]]; x=p[x]\n return x\nans=0\nfor _ in range(m):\n a,b=map(int,sys.stdin.readline().split()); a=root(a-1); b=root(b-1)\n if a==b: ans+=1\n else:\n  if sz[a]<sz[b]: a,b=b,a\n  p[b]=a; sz[a]+=sz[b]\nprint(ans)\n",
-}
+def positive_number(value, label, kind=(int, float)):
+    if isinstance(value, bool) or not isinstance(value, kind) or not value > 0:
+        raise ValueError(f"Cohort {label} must be a positive number")
+    return value
+
+
+def load_cohort(path=DEFAULT_COHORT):
+    """Read and check the cohort data. Positive controls are independently
+    authored references; they never enter the public task manifest."""
+    cohort = json.loads(Path(path).read_text(encoding="utf-8"))
+    source = cohort.get("source") or {}
+    for key in ("repository", "revision", "shard"):
+        if not isinstance(source.get(key), str) or not source[key]:
+            raise ValueError(f"Cohort source.{key} must be text")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(source.get("sha256"))) or not re.fullmatch(r"[0-9a-f]{40}", source["revision"]):
+        raise ValueError("Cohort dataset revision and shard SHA-256 must be pinned")
+    if not source["repository"].startswith("https://") or "/" in source["shard"]:
+        raise ValueError("Cohort dataset source must be an https repository and a shard file name")
+    positive_number(source.get("maxBytes"), "source.maxBytes", int)
+    for key in ("kind", "dataset", "graderIdPrefix", "sandboxImage"):
+        if not isinstance(cohort.get(key), str) or not cohort[key]:
+            raise ValueError(f"Cohort {key} must be text")
+    for key in ("maxUnpackedPrivateBytes", "maxCaseBytes"):
+        positive_number((cohort.get("limits") or {}).get(key), f"limits.{key}", int)
+    for key in ("timeoutMs", "cpuSeconds", "maxCandidateBytes"):
+        positive_number((cohort.get("grader") or {}).get(key), f"grader.{key}", int)
+    positive_number(cohort.get("repetitions"), "repetitions", int)
+    cost = cohort.get("maxCostUsd") or {}
+    if positive_number(cost.get("default"), "maxCostUsd.default") > positive_number(cost.get("limit"), "maxCostUsd.limit"):
+        raise ValueError("Cohort default cost ceiling exceeds its limit")
+    if not isinstance(cohort.get("conditions"), dict) or {"sandbox", "maxCostUsd"} & set(cohort["conditions"]):
+        raise ValueError("Cohort conditions must be run settings other than sandbox and maxCostUsd")
+    tasks = cohort.get("tasks")
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError("Cohort must list its tasks")
+    ids = [task.get("id") for task in tasks]
+    if any(not isinstance(i, str) or not re.fullmatch(r"[A-Za-z0-9_]+", i) for i in ids) or len(set(ids)) != len(ids):
+        raise ValueError("Cohort task IDs must be distinct identifiers")
+    if any(not isinstance(task.get("positiveControl"), str) or not task["positiveControl"].strip() for task in tasks):
+        raise ValueError("Every cohort task needs an independently authored positive control")
+    return cohort
+
+
+def task_ids(cohort):
+    return [task["id"] for task in cohort["tasks"]]
+
+
+def dataset_revision(cohort):
+    source = cohort["source"]
+    return f"{source['revision']}:{source['shard']}:{source['sha256']}"
+
+
+def shard_url(cohort):
+    source = cohort["source"]
+    return f"{source['repository']}/resolve/{source['revision']}/{source['shard']}"
 
 
 def sha(data):
@@ -85,25 +129,28 @@ def write_new(path, bytes_):
         output.write(bytes_)
 
 
-def download_shard(path):
+def download_shard(path, cohort):
+    source = cohort["source"]
     digest = hashlib.sha256()
     count = 0
-    print("Downloading the pinned official v6 shard (approximately 134 MB)...", flush=True)
-    with urllib.request.urlopen(SHARD_URL, timeout=120) as response, path.open("xb") as output:
+    print(f"Downloading the pinned official shard {source['shard']} (at most {source['maxBytes']} bytes)...", flush=True)
+    with urllib.request.urlopen(shard_url(cohort), timeout=120) as response, path.open("xb") as output:
         while chunk := response.read(1024 * 1024):
             check_cancelled()
             count += len(chunk)
-            if count > SHARD_MAX_BYTES:
+            if count > source["maxBytes"]:
                 raise ValueError("Dataset download exceeds expected bound")
             digest.update(chunk)
             output.write(chunk)
-    if digest.hexdigest() != SHARD_SHA256:
+    if digest.hexdigest() != source["sha256"]:
         raise ValueError("Official shard SHA256 mismatch; stop before reading dataset")
 
 
-def checked_cached_shard(cache_dir):
+def checked_cached_shard(cache_dir, cohort):
+    pinned = cohort["source"]
+    shard = Path(pinned["shard"])
     cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = cache_dir / f"test6-{SHARD_SHA256}.jsonl"
+    path = cache_dir / f"{shard.stem}-{pinned['sha256']}{shard.suffix}"
     if path.is_symlink():
         raise ValueError("Refusing a symlink at the pinned dataset cache path")
     if path.exists():
@@ -113,16 +160,16 @@ def checked_cached_shard(cache_dir):
             while chunk := source.read(1024 * 1024):
                 check_cancelled()
                 count += len(chunk)
-                if count > SHARD_MAX_BYTES:
+                if count > pinned["maxBytes"]:
                     raise ValueError("Cached dataset exceeds expected bound")
                 digest.update(chunk)
-        if digest.hexdigest() != SHARD_SHA256:
+        if digest.hexdigest() != pinned["sha256"]:
             raise ValueError("Cached official shard SHA256 mismatch; stop before reading dataset")
         print("Using validated pinned LiveCodeBench dataset cache.", flush=True)
         return path
     temporary = cache_dir / f"{path.name}.{uuid4().hex}.partial"
     try:
-        download_shard(temporary)
+        download_shard(temporary, cohort)
         check_cancelled()
         # Only a fully downloaded, digest-verified file is published. All
         # concurrent writers publish the same authenticated bytes.
@@ -132,7 +179,7 @@ def checked_cached_shard(cache_dir):
     return path
 
 
-def decode_private(raw):
+def decode_private(raw, max_unpacked):
     """Accept only JSON or a pickle containing one data literal; never unpickle."""
     if isinstance(raw, list):
         return raw
@@ -144,8 +191,8 @@ def decode_private(raw):
         pass
     compressed = base64.b64decode("".join(raw.split()), validate=True)
     decoder = zlib.decompressobj()
-    data = decoder.decompress(compressed, MAX_UNPACKED + 1)
-    if len(data) > MAX_UNPACKED or not decoder.eof or decoder.unconsumed_tail or decoder.unused_data:
+    data = decoder.decompress(compressed, max_unpacked + 1)
+    if len(data) > max_unpacked or not decoder.eof or decoder.unconsumed_tail or decoder.unused_data:
         raise ValueError("Invalid or oversized compressed data")
     literals = []
     harmless = {"PROTO", "FRAME", "MEMOIZE", "BINPUT", "LONG_BINPUT", "PUT", "STOP"}
@@ -174,25 +221,27 @@ def validate_cases(cases):
     return result
 
 
-def select_cases(public, private):
+def select_cases(public, private, size_limit):
     # Single-answer tasks only. Pick three distinct bounded hidden inputs from
     # small, median and large sizes before seeing any model output.
     seen = {c["input"].rstrip("\n") for c in public}
     eligible = []
     for case in private:
         key = case["input"].rstrip("\n")
-        if key in seen or not case["output"].strip() or max(len(key.encode()), len(case["output"].encode())) > SIZE_LIMIT:
+        if key in seen or not case["output"].strip() or max(len(key.encode()), len(case["output"].encode())) > size_limit:
             continue
         seen.add(key)
         eligible.append(case)
     eligible.sort(key=lambda c: (len(c["input"].encode()), sha(c["input"].encode())))
-    if len(eligible) < 3 or any(max(len(c["input"].encode()), len(c["output"].encode())) > SIZE_LIMIT for c in public):
+    if len(eligible) < 3 or any(max(len(c["input"].encode()), len(c["output"].encode())) > size_limit for c in public):
         raise ValueError("Insufficient bounded tests for the fixed smoke cohort; do not substitute tasks")
     hidden = [eligible[0], eligible[len(eligible) // 2], eligible[-1]]
     return public + hidden
 
 
-def load_shard(path, expected_sha=None):
+def load_shard(path, cohort, expected_sha=None):
+    ids = task_ids(cohort)
+    limits = cohort["limits"]
     selected = {}
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -201,7 +250,7 @@ def load_shard(path, expected_sha=None):
             digest.update(line)
             row = json.loads(line)
             id_ = row.get("question_id")
-            if id_ not in IDS:
+            if id_ not in ids:
                 continue
             if id_ in selected:
                 raise ValueError(f"Duplicate official task {id_}")
@@ -209,17 +258,17 @@ def load_shard(path, expected_sha=None):
                 raise ValueError(f"Unexpected format for {id_}")
             public_raw = row["public_test_cases"]
             public = validate_cases(json.loads(public_raw) if isinstance(public_raw, str) else public_raw)
-            private = validate_cases(decode_private(row["private_test_cases"]))
-            samples = select_cases(public, private)
+            private = validate_cases(decode_private(row["private_test_cases"], limits["maxUnpackedPrivateBytes"]))
+            samples = select_cases(public, private, limits["maxCaseBytes"])
             exported = {"question_id": id_, "question_content": row["question_content"],
                         "starter_code": "", "public_test_cases": public}
             selected[id_] = (exported, samples, {"question_id": id_, "public": len(public),
-                                                "official_hidden": len(private), "smoke_hidden": 3})
+                                                "official_hidden": len(private), "smoke_hidden": len(samples) - len(public)})
     if expected_sha is not None and digest.hexdigest() != expected_sha:
         raise ValueError("Official shard SHA256 changed during preparation")
-    if set(selected) != set(IDS):
-        raise ValueError(f"Fixed cohort IDs missing from pinned shard: {set(IDS) - set(selected)}")
-    return [selected[id_] for id_ in IDS]
+    if set(selected) != set(ids):
+        raise ValueError(f"Fixed cohort IDs missing from pinned shard: {set(ids) - set(selected)}")
+    return [selected[id_] for id_ in ids]
 
 
 def run(args, **kwargs):
@@ -265,16 +314,16 @@ def run(args, **kwargs):
         _active_child = None
 
 
-def prepare_image():
+def prepare_image(image_name):
     print("Checking Docker and the isolated Python runtime...", flush=True)
     run(["docker", "info", "--format", "{{.ServerVersion}}"])
-    cmd = ["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", "python:3.11-slim"]
+    cmd = ["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", image_name]
     try:
         raw = run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
     except subprocess.CalledProcessError:
         raw = None
     if not raw or not json.loads(raw):
-        run(["docker", "pull", "python:3.11-slim"])
+        run(["docker", "pull", image_name])
         raw = run(cmd, stdout=subprocess.PIPE, text=True).stdout
     digests = json.loads(raw)
     image = next((d for d in digests or [] if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[a-f0-9]{64}", d)), None)
@@ -299,13 +348,13 @@ export async function grade(request, signal) {
     throw new Error("Grader identity mismatch");
   const bytes = await readFile(request.candidate.path);
   if (hash(bytes) !== request.candidate.sha256) throw new Error("Candidate changed");
-  if (bytes.length > 65536) return "fail";
+  if (bytes.length > CANDIDATE_LIMIT) return "fail";
   const code = bytes.toString("utf8");
   for (const sample of cases[request.vendorId]) {
     // Only the test input is exposed; the expected output remains outside the container.
     const stdin = sample.input.endsWith("\n") ? sample.input : sample.input + "\n";
     const result = await runOci({ image }, { entrypoint: "python3", args: ["-I", "-B", "-c", code], stdin,
-      timeoutMs: 10000, cpuSeconds: 5 }, signal);
+      timeoutMs: SAMPLE_TIMEOUT_MS, cpuSeconds: SAMPLE_CPU_SECONDS }, signal);
     if (result.status !== "exit" || result.exitCode !== 0 || result.stdout.toString("utf8").trim() !== sample.output.trim()) return "fail";
   }
   return "pass";
@@ -359,9 +408,11 @@ def node_args(module):
     return ["node", "--experimental-strip-types"] if module.suffix == ".ts" else ["node"]
 
 
-def prepare(repo, out, max_cost, preparer=None, oci_module=None, cache_dir=None):
+def prepare(repo, out, max_cost, preparer=None, oci_module=None, cache_dir=None, cohort_file=DEFAULT_COHORT):
+    cohort = load_cohort(cohort_file)
+    ids, revision = task_ids(cohort), dataset_revision(cohort)
     repo, out = repo.resolve(), out.resolve()
-    if not 0 < max_cost <= 5:
+    if not 0 < max_cost <= cohort["maxCostUsd"]["limit"]:
         raise ValueError("Invalid per-attempt cost ceiling for the fixed smoke cohort")
     if out == repo or out.is_relative_to(repo):
         raise ValueError("Keep evaluator-private data outside the Chungus repository")
@@ -372,53 +423,57 @@ def prepare(repo, out, max_cost, preparer=None, oci_module=None, cache_dir=None)
         if cache_dir.is_relative_to(repo) or cache_dir.is_relative_to(out):
             raise ValueError("Dataset cache must be outside the package and the new output directory")
     preparer, oci_module = select_modules(repo, preparer, oci_module)
-    image = prepare_image()
+    image = prepare_image(cohort["sandboxImage"])
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     if cache_dir is not None:
-        shard = checked_cached_shard(cache_dir)
+        shard = checked_cached_shard(cache_dir, cohort)
     else:
-        shard = out / "test6.jsonl"
-        download_shard(shard)
-    rows = load_shard(shard, SHARD_SHA256)
+        shard = out / cohort["source"]["shard"]
+        download_shard(shard, cohort)
+    rows = load_shard(shard, cohort, cohort["source"]["sha256"])
     records = [row[0] for row in rows]
     tests = {row[0]["question_id"]: row[1] for row in rows}
     private = json_bytes(tests)
     private_hash = sha(private)
-    grader_id = f"lcb-v6-stdin-smoke-v1:{private_hash}"
+    grader_id = f"{cohort['graderIdPrefix']}:{private_hash}"
     write_new(out / "private-tests.json", private)
     write_new(out / "reviewed-records.json", json_bytes(records))
     write_new(out / "smoke-coverage.json", json_bytes([row[2] for row in rows]))
-    config = {"sandbox": {"image": image}, "maxRounds": 4, "maxCalls": 20,
-              "maxTokens": 100000, "maxCostUsd": max_cost, "timeoutMs": 600000}
+    config = {"sandbox": {"image": image}, **cohort["conditions"], "maxCostUsd": max_cost}
     write_new(out / "config.json", json_bytes(config))
-    spec = {"kind": "lcb", "dataset": DATASET, "datasetRevision": DATASET_REVISION,
-            "graderId": grader_id, "recordsFile": "reviewed-records.json", "selectedIds": list(IDS),
-            "configFile": "config.json", "repetitions": 1}
+    spec = {"kind": "lcb", "dataset": cohort["dataset"], "datasetRevision": revision,
+            "graderId": grader_id, "recordsFile": "reviewed-records.json", "selectedIds": ids,
+            "configFile": "config.json", "repetitions": cohort["repetitions"]}
     write_new(out / "spec.json", json_bytes(spec))
     grader = GRADER.strip() + "\n"
+    limits = cohort["grader"]
     for key, value in {"REPO_IMPORT": oci_module.as_uri(), "GRADER_ID": grader_id,
-                       "DATASET_ID": DATASET_REVISION, "IMAGE_ID": image, "PRIVATE_HASH": private_hash}.items():
+                       "DATASET_ID": revision, "IMAGE_ID": image, "PRIVATE_HASH": private_hash,
+                       "CANDIDATE_LIMIT": limits["maxCandidateBytes"], "SAMPLE_TIMEOUT_MS": limits["timeoutMs"],
+                       "SAMPLE_CPU_SECONDS": limits["cpuSeconds"]}.items():
         grader = grader.replace(key, json.dumps(value))
     write_new(out / "grader.mjs", grader.encode())
     control_index = []
-    for id_, code in REFERENCES.items():
-        file = f"reference-{id_}.py"
-        write_new(out / file, code.encode())
-        control_index.append({"id": id_, "reference": file})
+    for task in cohort["tasks"]:
+        file = f"reference-{task['id']}.py"
+        write_new(out / file, task["positiveControl"].encode())
+        control_index.append({"id": task["id"], "reference": file})
     write_new(out / "wrong.py", b'print("__chungus_smoke_wrong__")\n')
     write_new(out / "private-control-index.json", json_bytes(control_index))
-    write_new(out / "preflight.mjs", SELFTEST.replace("DATASET_ID", json.dumps(DATASET_REVISION)).encode())
+    write_new(out / "preflight.mjs", SELFTEST.replace("DATASET_ID", json.dumps(revision)).encode())
     run([*node_args(preparer), str(preparer), str(out / "spec.json"), str(out / "prepared")], cwd=repo)
     manifest = json.loads((out / "prepared/manifest.json").read_bytes())
     expected_tasks = [{"id": "case-" + sha(f"lcb:{id_}".encode())[:20],
-                       "taskFile": f"tasks/case-{sha(f'lcb:{id_}'.encode())[:20]}.json"} for id_ in IDS]
-    expected_modes = ["single", "single-budgeted", "gvs5h-v2", "task-driven-raw"]
-    expected_conditions = [{"id": mode, "mode": mode, "configFile": "conditions.json"} for mode in expected_modes]
+                       "taskFile": f"tasks/case-{sha(f'lcb:{id_}'.encode())[:20]}.json"} for id_ in ids]
+    expected_conditions = [{"id": mode, "mode": mode, "configFile": "conditions.json"} for mode in EXPECTED_MODES]
     if (manifest.get("schemaVersion") != 1 or manifest.get("graderId") != grader_id or
-            manifest.get("repetitions") != 1 or manifest.get("tasks") != expected_tasks or
+            manifest.get("repetitions") != cohort["repetitions"] or manifest.get("tasks") != expected_tasks or
             manifest.get("conditions") != expected_conditions):
         raise ValueError("Native preparer did not produce the exact fixed smoke manifest")
-    print("Prepared 5 genuine tasks, 4 conditions, 1 repetition, 20 attempts. No model calls.", flush=True)
+    tasks, conditions, repetitions = len(ids), len(EXPECTED_MODES), cohort["repetitions"]
+    attempts = tasks * conditions * repetitions
+    print(f"Prepared {tasks} genuine tasks, {conditions} conditions, {repetitions} repetition(s), "
+          f"{attempts} attempts. No model calls.", flush=True)
     print("Validating each task with independent positive and negative controls inside Docker...", flush=True)
     run([*node_args(oci_module), str(out / "preflight.mjs")], cwd=repo)
     check_cancelled()
@@ -428,17 +483,17 @@ def prepare(repo, out, max_cost, preparer=None, oci_module=None, cache_dir=None)
         if not re.fullmatch(r"prepared/tasks/case-[a-f0-9]{20}\.json", path):
             raise ValueError("Unexpected public task path")
         task_hashes[path] = sha((out / path).read_bytes())
-    ready = {"schemaVersion": 1, "kind": "lcb-smoke", "dataset": DATASET,
-             "datasetRevision": DATASET_REVISION, "graderId": grader_id, "image": image,
-             "tasks": 5, "conditions": 4, "repetitions": 1, "attempts": 20, "controlChecks": 10,
-             "maxCostUsd": max_cost, "nominalMaxCostUsd": 20 * max_cost,
+    ready = {"schemaVersion": 1, "kind": cohort["kind"], "dataset": cohort["dataset"],
+             "datasetRevision": revision, "graderId": grader_id, "image": image,
+             "tasks": tasks, "conditions": conditions, "repetitions": repetitions, "attempts": attempts,
+             "controlChecks": 2 * tasks, "maxCostUsd": max_cost, "nominalMaxCostUsd": attempts * max_cost,
              "manifestSha256": sha((out / "prepared/manifest.json").read_bytes()),
              "graderIndexSha256": sha((out / "prepared/grader-index.json").read_bytes()),
              "conditionsSha256": sha((out / "prepared/conditions.json").read_bytes()),
              "graderSha256": sha((out / "grader.mjs").read_bytes()), "privateTestsSha256": private_hash,
              "taskSha256s": task_hashes}
     write_new(out / "ready.json", json_bytes(ready))
-    print(f"READY: {out}\nNominal settled cap: ${20 * max_cost:.2f}; not a hard spending limit.", flush=True)
+    print(f"READY: {out}\nNominal settled cap: ${attempts * max_cost:.2f}; not a hard spending limit.", flush=True)
     print("This is a smoke-only sample of the official hidden tests, not a full LiveCodeBench score.", flush=True)
 
 
@@ -449,16 +504,22 @@ def main():
     parser.add_argument("--oci-module", type=Path, help="Optional matching source or built OCI module")
     parser.add_argument("--out", type=Path, required=True, help="New output directory outside the checkout")
     parser.add_argument("--cache-dir", type=Path, help="Optional private cache for the hash-verified public dataset")
-    parser.add_argument("--max-cost-usd", type=float, default=0.5, help="Nominal settled per-attempt cap")
+    parser.add_argument("--cohort", type=Path, default=DEFAULT_COHORT,
+                        help="Cohort data: IDs, dataset pin, controls and run settings (default: %(default)s)")
+    parser.add_argument("--max-cost-usd", type=float, help="Nominal settled per-attempt cap (default: the cohort's)")
     args = parser.parse_args()
-    if not 0 < args.max_cost_usd <= 5:
-        parser.error("--max-cost-usd must be positive and at most $5 for the smoke test")
+    cohort = load_cohort(args.cohort)
+    cost = cohort["maxCostUsd"]
+    if args.max_cost_usd is None:
+        args.max_cost_usd = cost["default"]
+    if not 0 < args.max_cost_usd <= cost["limit"]:
+        parser.error(f"--max-cost-usd must be positive and at most ${cost['limit']} for this cohort")
     os.umask(0o077)
     signal.signal(signal.SIGINT, cancel)
     signal.signal(signal.SIGTERM, cancel)
     try:
         prepare(args.repo.resolve(), args.out.expanduser().resolve(), args.max_cost_usd,
-                args.preparer, args.oci_module, args.cache_dir)
+                args.preparer, args.oci_module, args.cache_dir, args.cohort)
     except PreparationCancelled:
         print("Preparation cancelled. This attempt must not be launched.", flush=True)
         raise SystemExit(130)
