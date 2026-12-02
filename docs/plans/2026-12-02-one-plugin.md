@@ -1680,6 +1680,7 @@ The owner decided that checks run "in the project folder: run directly in your f
 - **Verified fact 5** (archive framing for `runOci`) no longer applies to repository checks.
 - **Tasks 7 and 8** run output checks through the local `runCheck`, with real local processes in tests. Wherever they mention `tests/oci-fake.ts`, a stand-in runtime, `sandbox` or a sandbox image, read: no sandbox, and checks run in the folder. The owner smoke in Risks needs no sandbox image.
 - **Task 10** also deletes `src/verification/oci.ts`, `tests/oci.test.ts`, the `sandbox` setting and its parser (`src/config.ts`), and the `sandbox` references in `extensions/` and benchmark settings. Once the old modes are gone, nothing reads them.
+- **Task 10** also deletes `RepositoryArchive` (`src/pi/workspace.ts`), which only `oci.ts` uses once Task 4 lands. With `oci.ts` gone, the output cropping (1 MiB head and 15 MiB tail) exists only in `src/verification/repository.ts`. Until then it is duplicated on purpose, so that Task 4 doesn't edit `oci.ts`.
 - **Task 11's** shared setting list drops `sandbox.*`.
 - **The benchmark follow-up plan.** A LiveCodeBench task's `.chungus.json` has no `sandbox`, and its checks run inside the Harbor task container. The container needs Python for `solution.py`, and nothing else.
 
