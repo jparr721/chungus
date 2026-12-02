@@ -1200,7 +1200,7 @@ This review does only what the runner does not already do. The table below shows
   - the `review` and `cutoffs` fields from `describe_setups` in `harbor_benchmark.py`;
   - the same two fields from `BenchmarkDescription` and its check in `extensions/native-benchmark.ts`;
   - the tests that read them: `test_benchmark_settings.py`, `test_harbor_benchmark.py`, and `described()` plus the reply test in `tests/native-benchmark.test.ts`.
-  The `cutoffs` *setting* stays; the new review phase reads it from the settings in Python.
+  The `cutoffs` *setting* stays; the new review phase reads it from the settings in Python. Also remove `"review"` from `UNRECORDED` in `benchmark_settings.py`, leaving `("runs", "cutoffs")`.
 - Delete: `research/round2/benchmark/swe-rebench-review.ts`, `tests/swe-rebench-review.test.ts`, `research/round2/benchmark/swe-rebench-workspace-audit.json`
 - Modify: `extensions/native-benchmark.ts` (delete `inspectSweRebenchInventory` 77-98, `checkReleaseIdentity` 102-110 and the import at 19; add `reviewHarborBenchmark`)
 - Modify: `extensions/index.ts` (delete the `swe-rebench` readiness branch 259-295, the import at 17, and the dependencies `inspectSweRebench` and `reviewSweRebench`; add `reviewBenchmark`)
