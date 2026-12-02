@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import type { ContextPolicy } from "./context.ts";
 
-export const modes = ["single", "gvs5h-v2", "single-budgeted", "single-best-of-n", "task-driven-raw", "pi-standard", "pi-gvs5h", "pi-task-driven", "pi-single-budgeted"] as const;
+export const modes = ["pi-standard", "pi-gvs5h", "pi-task-driven", "pi-single-budgeted"] as const;
 export type Mode = typeof modes[number];
 export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type ThinkingLevel = typeof thinkingLevels[number];
@@ -121,7 +121,6 @@ export const defaultScheduler: SchedulerPolicy = {
 };
 
 export interface Config {
-  readonly sandbox: { readonly image: string; readonly runtime?: string } | undefined;
   readonly repo: RepoPolicy | undefined;
   /** Optional round cap. Unset: the task-driven modes run until every task is settled; the GVS5H and
    * budgeted single-role modes use the paper's protocol.maxRounds. */
@@ -141,9 +140,6 @@ export interface Config {
   readonly maxCostUsd?: number;
   readonly maxTokens?: number;
   readonly singleReview?: boolean;
-  /** Number of independent samples in the preregistered raw-code best-of-N control. */
-  readonly bestOfN?: number;
-  readonly publicSamplePolicy?: "reference" | "strict";
 }
 
 export function record(value: unknown, label: string): Record<string, unknown> {
@@ -314,12 +310,6 @@ function repositoryPaths(value: unknown, label: string): string[] {
   });
 }
 
-function parseSandbox(input: unknown): NonNullable<Config["sandbox"]> {
-  const row = keys(input, "sandbox", ["image", "runtime"]);
-  return { image: requiredText(row.image, "sandbox.image"),
-    ...(row.runtime === undefined ? {} : { runtime: requiredText(row.runtime, "sandbox.runtime") }) };
-}
-
 function parseRepository(input: unknown): RepoPolicy {
   const row = keys(input, "repo", ["allowedPaths", "protectedPaths", "checks", "maxToolCallsPerRole", "maxToolCallsPerSlot",
     "roleTimeoutMs", "instructions"]);
@@ -354,12 +344,11 @@ function parseRepository(input: unknown): RepoPolicy {
 }
 
 export function parseConfig(input: unknown): Config {
-  const row = keys(input, "config", ["sandbox", "repo", "maxRounds", "maxCalls", "timeoutMs", "output", "models", "roles", "replyFile", "research", "maxCostUsd", "maxTokens", "singleReview", "bestOfN", "publicSamplePolicy"]);
+  const row = keys(input, "config", ["repo", "maxRounds", "maxCalls", "timeoutMs", "output", "models", "roles", "replyFile", "research", "maxCostUsd", "maxTokens", "singleReview"]);
   const timeoutMs = optionalDeadline(row.timeoutMs, "timeoutMs");
   const maxCalls = optionalCount(row.maxCalls, "maxCalls");
   const maxRounds = optionalCount(row.maxRounds, "maxRounds");
   return {
-    sandbox: row.sandbox === undefined ? undefined : parseSandbox(row.sandbox),
     repo: row.repo === undefined ? undefined : parseRepository(row.repo),
     ...(maxRounds === undefined ? {} : { maxRounds }),
     ...(maxCalls === undefined ? {} : { maxCalls }),
@@ -372,8 +361,6 @@ export function parseConfig(input: unknown): Config {
     ...(row.maxCostUsd === undefined ? {} : { maxCostUsd: number(row.maxCostUsd, "maxCostUsd", 0, 1_000_000) }),
     ...(row.maxTokens === undefined ? {} : { maxTokens: integer(row.maxTokens, "maxTokens", 0, 1_000_000_000) }),
     ...(row.singleReview === undefined ? {} : { singleReview: boolean(row.singleReview, "singleReview") }),
-    ...(row.bestOfN === undefined ? {} : { bestOfN: integer(row.bestOfN, "bestOfN", 1, 20) }),
-    ...(row.publicSamplePolicy === undefined ? {} : { publicSamplePolicy: choice(row.publicSamplePolicy, "publicSamplePolicy", ["reference", "strict"] as const) }),
   };
 }
 

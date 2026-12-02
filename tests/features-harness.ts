@@ -10,8 +10,8 @@ import { createProvider, fauxAssistantMessage, fauxProvider, fauxToolCall, InMem
 import type { AssistantMessage, Context, FauxResponseFactory, Message } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { parseConfig } from "../src/config.ts";
+import type { Mode } from "../src/config.ts";
 import { startRepository } from "../src/pi/repository.ts";
-import type { RepositoryMode } from "../src/pi/repository.ts";
 import { createPiSession } from "../src/pi/session.ts";
 
 export const TASK = "Update the value file so its value is correct";
@@ -152,7 +152,7 @@ process.exitCode = pass ? 0 : 1;
 
   const output = join(root, "runs");
 
-  async function run(mode: RepositoryMode, options: RunOptions, steps: readonly Step[]) {
+  async function run(mode: Mode, options: RunOptions, steps: readonly Step[]) {
     // Chungus edits the folder itself, so every case starts from the committed fixture, not the last case's edits.
     git("checkout", "--", "."); git("clean", "-fdq");
     const recorded: Omit<Request, "role">[] = [];

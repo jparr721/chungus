@@ -11,12 +11,11 @@ import type { FauxResponseFactory } from "@earendil-works/pi-ai";
 import { parseConfig } from "../src/config.ts";
 import { startRepository } from "../src/pi/repository.ts";
 import type { RunOutcome } from "../src/run.ts";
-import { classify } from "../src/reference/loop.ts";
-import { buildCodePrompt } from "../src/reference/prompts.ts";
-import { protocol } from "../src/reference/protocol.ts";
+import { classify } from "../src/gvs5h/loop.ts";
+import { protocol } from "../src/gvs5h/protocol.ts";
 import { requestView } from "./features-harness.ts";
 import type { Request } from "./features-harness.ts";
-import { fauxPi, lcbFolder, oracle, toFaux } from "./lcb-folder.ts";
+import { buildCodePrompt, fauxPi, lcbFolder, oracle, toFaux } from "./lcb-folder.ts";
 
 const settings = (name: string) => JSON.parse(readFileSync(new URL(`../configs/${name}`, import.meta.url), "utf8")) as Record<string, unknown>;
 const { faux, pi } = await fauxPi(oracle.cases.map(({ model }) => model));
@@ -44,9 +43,10 @@ test("the single-arm settings carry the paper's solver prompt exactly and set no
 });
 
 // The upstream oracle ran a model that does not reason, at the paper's 0.2. Parity adds that one setting, exactly as a user would.
+// 0.2 is what upstream's single_solve sends (GVS5H 40ec3d29, codebase/v2-current/escalation/multiagent.py:491).
 const withPaperTemperature = (file: Record<string, unknown>) => {
   const roles = file.roles as Record<string, Record<string, unknown>>;
-  return { ...file, roles: { ...roles, standard: { ...roles.standard, temperature: protocol.roles.single.temperature } } };
+  return { ...file, roles: { ...roles, standard: { ...roles.standard, temperature: 0.2 } } };
 };
 
 for (const fixture of oracle.cases.filter(({ mode }) => mode === "single")) {

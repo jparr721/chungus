@@ -1,4 +1,4 @@
-// pi-gvs5h runs the paper's loop (src/reference/loop.ts) on a repository: the paper's roles, prompts, reply format,
+// pi-gvs5h runs the paper's loop (src/gvs5h/loop.ts) on a repository: the paper's roles, prompts, reply format,
 // temperatures and verifier, plus only the workers' file tools and the repository's own checks.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -9,7 +9,7 @@ import { delimiter, join } from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { featureFixture, json, say, TASK, write } from "./features-harness.ts";
-import { fill, protocol } from "../src/reference/protocol.ts";
+import { fill, protocol } from "../src/gvs5h/protocol.ts";
 
 const fixture = await featureFixture();
 const plan = say("### PLAN\nSet the value.\n### TASKS\n- Set value=GOOD");

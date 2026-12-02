@@ -5,7 +5,7 @@ import { contextArtifact, selectContext } from "../context.ts";
 import type { ContextArtifact, ContextProjection } from "../context.ts";
 import { prefers } from "../decision.ts";
 import type { DecisionRanker } from "../decision.ts";
-import { trimPython } from "../reference/parse.ts";
+import { trimPython } from "../gvs5h/parse.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
 
 type Check = Pick<RepoCheckResult, "id" | "status" | "exitCode"> & { readonly output?: string };
@@ -45,7 +45,7 @@ interface TaskDrivenPorts {
   candidateText?(): Promise<string>;
 }
 
-/** The work instruction for a writing role without tools: it returns the whole program (task-driven-raw's protocol). */
+/** The work instruction for a writing role without tools: it returns the whole program (configs/lcb-task-driven-raw.json). */
 export const TOOL_LESS_WORK = 'No tools. Return the metadata JSON object first, with no "code" field, then the entire current Python program in a separate ```python fenced code block. If blocked, preserve the prior program.';
 
 /** A tool-less writing role's reply: metadata JSON, then one complete fenced program. Source bytes stay outside JSON: a final

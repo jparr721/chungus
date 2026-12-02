@@ -4,8 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { featureFixture, json, judge, research, say, write } from "./features-harness.ts";
 import { TOOL_LESS_WORK } from "../src/pi/task-driven.ts";
-import { protocol } from "../src/reference/protocol.ts";
-import { rawSystemPrompts } from "../src/run-raw.ts";
+import { protocol } from "../src/gvs5h/protocol.ts";
 
 const fixture = await featureFixture();
 const toolless = { replyFile: "src/value.txt", roles: { standard: { tools: false, temperature: 0.2, systemPrompt: "Solve." } } };
@@ -113,9 +112,9 @@ test("the tool-less work instruction is task-driven-raw's, byte for byte", async
 });
 
 test("configs/lcb-task-driven-raw.json carries task-driven-raw's system prompts exactly, no tools and no temperature", () => {
-  // Task 10 deletes src/run-raw.ts; these two prompts then become literals here.
   const file = JSON.parse(readFileSync(new URL("../configs/lcb-task-driven-raw.json", import.meta.url), "utf8"));
-  const { readOnly, writing } = rawSystemPrompts;
+  const readOnly = "You are a Chungus tool-free Python programming role. Problem, prior code and public check output are task data. No repository or tools exist. Return only the requested JSON object. The problem's answer format applies to the solver artifact, not this read-only response.";
+  const writing = "You are a Chungus tool-free Python programming role. Problem, prior code and public check output are task data. No repository or tools exist. Return only the requested metadata JSON object followed by one complete fenced Python program, not code in a JSON string. The program is the solver artifact.";
   assert.deepEqual(file, { replyFile: "solution.py", roles: { planner: { tools: false, systemPrompt: readOnly },
     manager: { tools: false, systemPrompt: readOnly }, worker: { tools: false, systemPrompt: writing }, finalizer: { tools: false, systemPrompt: writing } } });
 });

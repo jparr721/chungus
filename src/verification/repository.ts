@@ -2,10 +2,10 @@ import { spawn } from "node:child_process";
 import { constants } from "node:os";
 import { join } from "node:path";
 import type { CheckSpec } from "../config.ts";
-import { trimPython } from "../reference/parse.ts";
+import { trimPython } from "../gvs5h/parse.ts";
 
-// A plain check keeps the first and last bytes of its output (failure summaries come at the end), as the
-// container runner did, so output never stops a program and memory stays bounded.
+// A plain check keeps the first and last bytes of its output (failure summaries come at the end), so output never
+// stops a program and memory stays bounded.
 const HEAD_OUTPUT_BYTES = 1_048_576;
 const TAIL_OUTPUT_BYTES = 15 * 1_048_576;
 // An output check is stopped past this much stdout and stderr together, as the GVS5H paper's sample runner does.

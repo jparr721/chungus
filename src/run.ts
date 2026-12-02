@@ -6,7 +6,7 @@ import { atomicWrite, RunStore, sha256 } from "./storage/runs.ts";
 import type { RunState } from "./storage/runs.ts";
 import { normalizeUsage } from "./usage.ts";
 
-export interface CandidateSubmission {
+interface CandidateSubmission {
   readonly candidateSha256: string;
   readonly changedFiles: readonly string[];
   readonly verification: "pass" | "fail" | "unverified";

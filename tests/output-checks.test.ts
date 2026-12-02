@@ -11,8 +11,6 @@ import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseConfig } from "../src/config.ts";
 import type { CheckSpec } from "../src/config.ts";
-import { startRepository } from "../src/pi/repository.ts";
-import type { PiSession } from "../src/pi/session.ts";
 import { outputCheckPasses, pythonG, runCheck, utf8Error } from "../src/verification/repository.ts";
 
 const node = (script: string) => [process.execPath, "-e", script];
@@ -57,7 +55,7 @@ async function waitForFile(path: string): Promise<string> {
 }
 
 test("an output check passes on matching trimmed output; exit 0 is required unless ignoreExitCode", () => {
-  // Without ignoreExitCode: the strict sample rule (tests/public-samples.test.ts), matching output and a clean exit.
+  // Without ignoreExitCode: the strict sample rule, matching output and a clean exit.
   assert.equal(outputCheckPasses({ status: "exit", exitCode: 0, got: "answer" }, "answer", false), true);
   assert.equal(outputCheckPasses({ status: "exit", exitCode: 1, got: "answer" }, "answer", false), false);
   assert.equal(outputCheckPasses({ status: "timeout", exitCode: -9, got: "answer" }, "answer", false), false);
@@ -242,12 +240,6 @@ test("aborting a check kills its whole process group, grandchildren included", a
   assert.ok(await gone(-child!), "the check's process group is killed");
 });
 
-test("a pi-* repository run with sandbox set is refused before any model call, naming the setting and the mode", async (t) => {
-  const directory = await folder(t);
-  const untouched = new Proxy({}, { get() { throw new Error("The refused run used the Pi session"); } }) as PiSession;
-  const config = parseConfig({ sandbox: { image: `local/checks@sha256:${"a".repeat(64)}` } });
-  for (const mode of ["pi-standard", "pi-gvs5h", "pi-task-driven", "pi-single-budgeted"] as const) {
-    await assert.rejects(startRepository(mode, config, { repo: directory, task: "Fix the value", pi: untouched }),
-      new RegExp(`^Error: Setting sandbox is not used by mode ${mode}: repository checks run in the project folder$`));
-  }
+test("the sandbox setting is refused: checks run in the project folder", () => {
+  assert.throws(() => parseConfig({ sandbox: { image: `local/checks@sha256:${"a".repeat(64)}` } }), /Unknown config field sandbox/);
 });

@@ -6,7 +6,8 @@ import type { TestContext } from "node:test";
 import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import type { PublicSample, ReferenceReply, SampleResult } from "../src/reference/index.ts";
+import { fill, protocol } from "../src/gvs5h/protocol.ts";
+import type { SampleResult } from "../src/gvs5h/types.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import type { PiSession } from "../src/pi/session.ts";
 import { project } from "./workspace-fixture.ts";
@@ -14,15 +15,17 @@ import { project } from "./workspace-fixture.ts";
 // Fixture produced by reference/upstream-oracle.py from the upstream Python source
 // pinned in reference/manifest.json, with scripted model replies. Never edit by hand.
 export interface OracleRequest { role: string; model: string; temperature: number; messages: { role: string; content: string }[] }
-export interface OracleVerification { candidate: string; cases: PublicSample[]; result: SampleResult; feedback: string }
+export interface OracleSample { testtype: string; input: string; output: string }
+export interface OracleReply { text: string; finishReason?: string | null; infraExhausted?: boolean }
+export interface OracleVerification { candidate: string; cases: OracleSample[]; result: SampleResult; feedback: string }
 export interface OracleCase {
   id: string;
   mode: "single" | "gvs5h-v2";
   model: string;
   maxRounds: number;
   strictFormat: "auto" | "0" | "1";
-  task: { questionContent: string; starterCode: string; publicSamples: PublicSample[] };
-  replies: (ReferenceReply & { role: string })[];
+  task: { questionContent: string; starterCode: string; publicSamples: OracleSample[] };
+  replies: (OracleReply & { role: string })[];
   expected: {
     requests: OracleRequest[];
     ledger: Record<string, string>;
@@ -45,6 +48,15 @@ export interface Oracle {
 }
 
 export const oracle = JSON.parse(readFileSync(new URL("../reference/fixtures/upstream-oracle.json", import.meta.url), "utf8")) as Oracle;
+
+export function buildCodePrompt({ questionContent, starterCode }: {
+  readonly questionContent: string;
+  readonly starterCode?: string;
+}): string {
+  const question = fill(protocol.user.codeQuestion, { question: questionContent });
+  if (starterCode) return question + fill(protocol.user.codeStarter, { format: protocol.prompts.formatStarter, starter: starterCode });
+  return question + fill(protocol.user.codeStdin, { format: protocol.prompts.formatStdin });
+}
 
 /** A committed Git folder holding the problem as task.md and an empty solution.py, as the paper's workspace starts. */
 export async function lcbFolder(t: TestContext, problem: string): Promise<string> {
@@ -76,7 +88,7 @@ export async function fauxPi(models: readonly string[]) {
 
 /** An oracle reply as Pi's provider returns it. A provider failure the paper retried to exhaustion is a permanent one here
  * (401), so Pi does not retry it. */
-export function toFaux(reply: ReferenceReply): AssistantMessage {
+export function toFaux(reply: OracleReply): AssistantMessage {
   if (reply.infraExhausted) return fauxAssistantMessage("", { stopReason: "error", errorMessage: "401 Unauthorized" });
   return fauxAssistantMessage(reply.text, { stopReason: reply.finishReason === "length" ? "length" : "stop" });
 }
