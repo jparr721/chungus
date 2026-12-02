@@ -1,7 +1,8 @@
-"""The Harbor SWE-rebench benchmark: every cohort task x every setup x attempts, each graded by the task's own verifier.
+"""The Harbor benchmark: every cohort task x every setup x attempts, each graded by the task's own verifier.
 
 Every choice comes from a benchmark settings file (defaults: harbor-benchmark.json) or the command line, and the
-plan records what it used. Standalone Pi runs through Harbor's Pi agent; every Chungus setup runs
+plan records what it used. The settings name the benchmark kind, and the runner reads that kind's tasks only
+through its module (SOURCES). Standalone Pi runs through Harbor's Pi agent; every Chungus setup runs
 `node dist/src/cli.js run ...`, the command a user runs, in the task's own container.
 
 Phases:
@@ -13,15 +14,19 @@ Phases:
   resume   --output DIR                         what a live run would still do, and the frozen selection; changes nothing
   report   --output DIR                         rewrite summary.json, trials.json and report.html
   cleanup  --output DIR                         remove this run's leftover Docker containers and networks
+  review   --model PROVIDER/ID [--settings FILE] [--output DIR]
+           readiness from data only: the release against its inventory and cohort, publication dates against the
+           model's training cutoff in the settings, and a prepared run's controls; nothing is written
 
-Preparation and the controls make no model calls. Live trials run only on tasks whose controls pass (the
-untouched repository scores 0, the reference fix scores 1), and only with --confirm-live. A trial Harbor
-finished is final: an errored trial counts as Harbor graded it and is never re-run. Keys are read by name from
-the environment of the live phase and are never written anywhere.
+Preparation, the review and the controls make no model calls. Live trials run only on tasks whose controls pass (the
+untouched task scores 0, and its reference solution, when it has one, scores 1), and only with --confirm-live. A
+trial Harbor finished is final unless it failed on the model provider; resume runs those again. After a provider
+failure, live starts no further trials. Keys are read by name from the environment of the live phase and are never
+written anywhere.
 """
 import argparse
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -34,6 +39,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 from uuid import uuid4
 import warnings
 
@@ -41,20 +47,33 @@ from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfi
 from harbor.models.trial.result import TrialResult
 from harbor.trial.trial import Trial
 
-from benchmark_settings import HOST as HOST_PATTERN, MODEL as MODEL_PATTERN, load_settings, resolve_setups
+from benchmark_settings import (COMMON, HOST as HOST_PATTERN, KIND_KEYS, MODEL as MODEL_PATTERN, UNRECORDED,
+                                load_settings, resolve_setups)
 from benchmark_usage import chungus_calls, chungus_decisions, pi_calls, trial_usage
 from harbor_agent import chungus_argv, package_versions
-from inspect_swe_rebench import Task, read_regular, sha, tree_digest
-from run_swe_rebench_controls import load_scope, materialize_control, require_docker, validate_source
+from outcomes import OUTCOMES, FINISHED_STATES, control_reward, harbor_grade, outcome
+from release_files import read_regular, sha, tree_digest
+import livecodebench
+import swe_rebench
 
 ROOT = Path(__file__).resolve().parents[3]
 BENCHMARK = ROOT / "research/round2/benchmark"
-PHASES = ("setups", "prepare", "controls", "live", "resume", "report", "cleanup")
+# The built Chungus command, relative to the package root: every Chungus trial runs it.
+BUILT_CLI = "dist/src/cli.js"
+# Each benchmark kind's module. The runner reads a kind only through these four functions:
+#   cohort_ids(settings) -> the cohort's task IDs in order, after the settings' `tasks` filter (unknown IDs refused);
+#   load(settings, fetch) -> {"dataset", "revision", "rows", ...}: the checked source. Every row has an `id`, the task
+#       ID; the rest of a row is the kind's own. `fetch` allows downloads (prepare only);
+#   package(source, row, destination, settings) -> writes one Harbor task folder at `destination` and returns its plan
+#       entry: id, baseCommit, instructionSha256, agentTimeoutSec, taskName, taskChecksum, reference (the task has a
+#       reference solution for the oracle control) and answerFile (the workspace file holding an agent's answer, or
+#       None). The runner adds taskTreeSha256 and package;
+#   published(source) -> each cohort task's source publication dates (YYYY-MM-DD, or None when unknown).
+SOURCES = {"swe-rebench": swe_rebench, "livecodebench": livecodebench}
 # Harbor agent and the name its receipts carry, for each kind of setup.
 AGENTS = {"pi": ("harbor_agent:NativePi", "pi"), "chungus": ("harbor_agent:ChungusPi", "chungus")}
-# The runner's own files; with the built Chungus package they make up the implementation a run is tied to.
-RUNNER_FILES = ("harbor_benchmark.py", "harbor_agent.py", "benchmark_settings.py", "benchmark_usage.py",
-                "inspect_swe_rebench.py", "run_swe_rebench_controls.py")
+# Why an attempt's folder was moved aside before it ran again; the suffix names the archive.
+ARCHIVES = {"interrupted": "interrupted", "provider failure": "provider-failure"}
 VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 THINKING = re.compile(r"[a-z][a-z0-9-]{0,31}")
@@ -71,45 +90,38 @@ def file_sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def hidden(path, root):
+    """A file a tool such as Finder may leave behind: some part of its path below `root` starts with a dot."""
+    return any(part.startswith(".") for part in path.relative_to(root).parts)
+
+
+def runner_sources():
+    """The runner's own source files and the LiveCodeBench task templates; with the built Chungus package they are the
+    implementation a run is tied to."""
+    sources = [path for path in BENCHMARK.glob("*.py") if not path.name.startswith("test_")]
+    sources += [path for path in BENCHMARK.glob("livecodebench/*") if path.is_file()]
+    return sorted(path for path in sources if not hidden(path, BENCHMARK))
+
+
 def implementation_identity(root):
-    """The built Chungus package, its lockfile, the runner and the installed Harbor. Resume needs the same identity."""
-    files = sorted((root / "dist/src").rglob("*.js"))
-    if not (root / "dist/src/cli.js").is_file():
+    """Every built Chungus file, its lockfile, the runner's sources and the installed Harbor. Resume needs the same."""
+    if not (root / BUILT_CLI).is_file():
         raise ValueError("Build Chungus first (npm run build)")
+    files = sorted(path for path in (root / "dist/src").rglob("*") if path.is_file() and not hidden(path, root / "dist/src"))
     entries = [[p.relative_to(root).as_posix(), file_sha256(p)] for p in files]
     entries += [[name, file_sha256(root / name)] for name in ("package.json", "bun.lock")]
-    entries += [[name, file_sha256(BENCHMARK / name)] for name in RUNNER_FILES]
+    entries += [[p.relative_to(BENCHMARK).as_posix(), file_sha256(p)] for p in runner_sources()]
     entries.append(["harbor", harbor_version()])
     return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
 
 
-def derived_package(release, destination, row, setup_hosts):
-    """The cohort task with its agent and verifier offline; the environment may reach only the setup hosts."""
-    package = materialize_control(release, destination, row)
-    config = package / "task.toml"
-    raw = read_regular(config)
-    for section in (b"[agent]\n", b"[verifier]\n"):
-        if raw.count(section) != 1:
-            raise ValueError("Unexpected task network configuration")
-        raw = raw.replace(section, section + b'network_mode = "no-network"\n')
-    hosts = json.dumps(list(setup_hosts)).encode()
-    raw = raw.replace(b'network_mode = "no-network"\nbuild_timeout_sec',
-                      b'network_mode = "allowlist"\nallowed_hosts = ' + hosts + b"\nbuild_timeout_sec")
-    config.write_bytes(raw)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        task = Task(package)
-        checksum = task.checksum
-    if (task.name != row["harborTaskName"] or tree_digest(package / "tests") != row["verifierSha256"]
-            or sha(read_regular(package / "instruction.md")) != row["statementSha256"]
-            or read_regular(package / "environment/Dockerfile") != read_regular(release / row["id"] / "environment/Dockerfile")
-            or task.config.agent.explicit_phase_policy().network_mode.value != "no-network"
-            or task.config.verifier.explicit_phase_policy().network_mode.value != "no-network"
-            or task.config.environment.network_mode.value != "allowlist"):
-        raise ValueError("The derived package changed the task's verification contract")
-    if sha(task.instruction.encode()) != row["instructionSha256"]:
-        raise ValueError("Harbor's instruction differs from the frozen task instruction")
-    return task, checksum
+def require_docker():
+    try:
+        subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=15)
+    except (subprocess.SubprocessError, FileNotFoundError) as exc:
+        raise RuntimeError("Docker is not accessible to the Pi process; no trials started") from exc
 
 
 def check_selection(model, thinking, allowed_hosts, key_env, decision_key_env, decision_models):
@@ -129,26 +141,13 @@ def check_selection(model, thinking, allowed_hosts, key_env, decision_key_env, d
                          + "); name the environment variable that holds its key (--decision-key-env)")
 
 
-def cohort_tasks(scope, selected):
-    rows = scope["tasks"]
-    if selected is None:
-        return rows
-    known = {row["id"] for row in rows}
-    unknown = [task for task in selected if task not in known]
-    if unknown:
-        raise ValueError(f"Tasks not in the cohort: {', '.join(unknown)}")
-    return [row for row in rows if row["id"] in set(selected)]
-
-
 def describe_setups(settings_path=None):
     """What a settings file would run, without preparing anything. The Pi commands read every benchmark setting they
-    use from this: model hosts from the decision models, the release, where runs go, and the readiness review's
-    folder and training cutoffs."""
+    use from this: model hosts from the decision models, the release, and where runs go."""
     settings = load_settings(settings_path)
     setups = resolve_setups(settings)
-    tasks = cohort_tasks(json.loads(Path(settings["cohort"]).read_text()), settings["tasks"])
-    return {"settings": settings["file"], "release": settings["release"], "runs": settings["runs"],
-            "review": settings["review"], "cutoffs": settings["cutoffs"],
+    tasks = SOURCES[settings["benchmark"]].cohort_ids(settings)
+    return {"benchmark": settings["benchmark"], "settings": settings["file"], "release": settings["release"], "runs": settings["runs"],
             "setups": [{key: setup[key] for key in ("id", "agent", "mode", "settings", "decisionModel", "decisionMode")}
                        for setup in setups],
             "decisionModels": sorted({s["decisionModel"] for s in setups if s["decisionModel"]}),
@@ -158,6 +157,7 @@ def describe_setups(settings_path=None):
 
 def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, decision_key_env=None, version=None):
     loaded = load_settings(settings)
+    source = SOURCES[loaded["benchmark"]]
     setups = resolve_setups(loaded)
     decision_models = sorted({s["decisionModel"] for s in setups if s["decisionModel"]})
     check_selection(model, thinking, allowed_hosts, key_env, decision_key_env, decision_models)
@@ -167,21 +167,17 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
     release, inventory_path, cohort_path = (Path(loaded[key]) for key in ("release", "releaseInventory", "cohort"))
     if output.exists() or output.is_relative_to(release):
         raise ValueError("Use a new run directory outside the benchmark download")
-    scope = load_scope(cohort_path)
-    rows = cohort_tasks(scope, loaded["tasks"])
-    inventory = validate_source(release, scope, inventory_path)
+    found = source.load(loaded, fetch=True)
     versions = package_versions(ROOT)
     implementation = implementation_identity(ROOT)
     output.mkdir(parents=True, mode=0o700)
     tasks = []
-    for row in rows:
+    for row in found["rows"]:
         package = output / "tasks" / row["id"] / "package"
         package.parent.mkdir(parents=True)
-        task, checksum = derived_package(release, package, row, loaded["setupHosts"])
-        tasks.append({"id": row["id"], "baseCommit": inventory[row["id"]]["baseCommit"],
-                      "repository": inventory[row["id"]]["repository"], "instructionSha256": row["instructionSha256"],
-                      "agentTimeoutSec": task.config.agent.timeout_sec, "taskName": task.name, "taskChecksum": checksum,
-                      "taskTreeSha256": tree_digest(package), "package": package.relative_to(output).as_posix()})
+        entry = source.package(found, row, package, loaded)
+        # The runner checks this hash before controls, live and resume (validate_frozen_inputs), so it records it here.
+        tasks.append({**entry, "taskTreeSha256": tree_digest(package), "package": package.relative_to(output).as_posix()})
     frozen = []
     (output / "settings").mkdir()
     for setup in setups:
@@ -195,19 +191,19 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
                 raise ValueError(f"Settings file changed while preparing: {setup['settings']}")
             entry["settingsFile"] = copy.relative_to(output).as_posix()
         if setup["agent"] == "chungus":
-            entry["command"] = chungus_argv(model, thinking, setup["mode"], cli="dist/src/cli.js", task_file="TASK_FILE",
+            entry["command"] = chungus_argv(model, thinking, setup["mode"], cli=BUILT_CLI, task_file="TASK_FILE",
                                             repo="REPOSITORY", settings=None if setup["settings"] is None else "SETTINGS_FILE",
                                             output="OUTPUT")
         frozen.append(entry)
-    values = {key: loaded[key] for key in ("release", "releaseInventory", "cohort", "tasks", "attempts", "parallel",
-                                           "taskTimeLimits", "setupHosts", "prices", "setups")}
-    plan = {"schemaVersion": 2, "version": version, "runNamespace": uuid4().hex[:12], "implementationSha256": implementation,
-            "harborVersion": harbor_version(), "piVersion": versions["pi"], "bunVersion": versions["bun"],
-            "dataset": scope["dataset"], "revision": scope["revision"], "releasePath": str(release),
+    values = {key: loaded[key] for key in COMMON + KIND_KEYS[loaded["benchmark"]] if key not in UNRECORDED}
+    plan = {"schemaVersion": 3, "benchmark": loaded["benchmark"], "version": version, "runNamespace": uuid4().hex[:12],
+            "implementationSha256": implementation, "harborVersion": harbor_version(), "piVersion": versions["pi"],
+            "bunVersion": versions["bun"],
+            "source": {"dataset": found["dataset"], "revision": found["revision"], "release": str(release),
+                       "inventory": {"path": str(inventory_path), "sha256": file_sha256(inventory_path)},
+                       "cohort": {"path": str(cohort_path), "sha256": file_sha256(cohort_path)}},
             "settings": {"file": loaded["file"], "sha256": loaded["sha256"], "defaults": loaded["defaults"],
                          "defaultsSha256": loaded["defaultsSha256"], "values": values},
-            "inventory": {"path": str(inventory_path), "sha256": file_sha256(inventory_path)},
-            "cohort": {"path": str(cohort_path), "sha256": file_sha256(cohort_path)},
             "model": model, "thinking": thinking, "keyEnv": key_env, "decisionKeyEnv": decision_key_env,
             "allowedHosts": list(allowed_hosts), "decisionModels": decision_models,
             "attempts": loaded["attempts"], "parallel": loaded["parallel"], "tasksFilter": loaded["tasks"],
@@ -217,11 +213,31 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
     return plan
 
 
-def load_plan(output):
-    plan = json.loads((output / "plan.json").read_text())
-    if plan.get("schemaVersion") != 2:
+def open_plan(output):
+    """A prepared run's plan file, opened for reading."""
+    try:
+        return (output / "plan.json").open("rb")
+    except (FileNotFoundError, NotADirectoryError):
+        raise ValueError(f"{output} is not a prepared benchmark run") from None
+
+
+def read_plan(output):
+    """A prepared run's plan, in this runner's format; the run may have been prepared by other code."""
+    with open_plan(output) as handle:
+        plan = json.loads(handle.read())
+    if not isinstance(plan, dict) or plan.get("schemaVersion") != 3:
         raise ValueError("This run was prepared by a different runner; prepare a new run")
-    if implementation_identity(ROOT) != plan["implementationSha256"]:
+    return plan
+
+
+def same_implementation(plan):
+    return implementation_identity(ROOT) == plan["implementationSha256"]
+
+
+def load_plan(output):
+    """A prepared run's plan, when the code that prepared it is the code here: what controls, live and resume need."""
+    plan = read_plan(output)
+    if not same_implementation(plan):
         raise ValueError("The implementation changed since preparation; prepare a new run")
     return plan
 
@@ -266,6 +282,8 @@ def trial_config(output, plan, task, setup, attempt):
         kwargs.update(package_root=str(ROOT), mode=setup["mode"],
                       settings_file=None if setup["settingsFile"] is None else str(output / setup["settingsFile"]),
                       decision_key_env=plan["decisionKeyEnv"] if setup["decisionModel"] else None)
+    if setup["agent"] == "pi":
+        kwargs.update(answer_file=task["answerFile"])
     # Harbor reads the key named keyEnv from the live phase's environment and passes it only to the agent's run.
     # An explicit host list replaces Harbor's own guess at the model host. Installing the agent is Harbor's step,
     # not a limit the task declares, so it is never cut off.
@@ -299,16 +317,28 @@ def saved_result(config):
     return result
 
 
-def settled(config):
-    # Any receipt Harbor finished is final: an errored trial counts as Harbor graded it and is never re-run.
-    return saved_result(config) is not None
+def agent_log(config, agent):
+    """Standalone Pi's JSON event stream for a trial; Chungus's record is in Harbor's receipt."""
+    return optional_text(config.trials_dir / config.trial_name / "agent/pi.txt") if agent == "pi" else None
 
 
-def archive_pending_attempt(config):
+def trial_outcome(config, agent):
+    saved = saved_result(config)
+    return None if saved is None else outcome(saved, agent, agent_log(config, agent))
+
+
+def settled(config, agent):
+    # A trial Harbor finished is final, except one that failed on the provider: resume runs that one again.
+    result = trial_outcome(config, agent)
+    return result is not None and result != "provider failure"
+
+
+def archive_pending_attempt(config, agent):
     directory = config.trials_dir / config.trial_name
     if directory.exists():
-        # Keep partial logs and usage outside the path the new trial will occupy.
-        directory.rename(directory.with_name(f"{directory.name}.interrupted-{uuid4().hex}"))
+        # Keep the earlier attempt's logs and spend outside the path the new trial will use.
+        reason = "provider failure" if trial_outcome(config, agent) == "provider failure" else "interrupted"
+        directory.rename(directory.with_name(f"{directory.name}.{ARCHIVES[reason]}-{uuid4().hex}"))
 
 
 def work_items(output, plan, eligible):
@@ -319,7 +349,7 @@ def work_items(output, plan, eligible):
         for offset in range(len(setups)):
             for index, task in enumerate(tasks):
                 setup = setups[(offset + index + attempt - 1) % len(setups)]
-                if not settled(trial_config(output, plan, task, setup, attempt)):
+                if not settled(trial_config(output, plan, task, setup, attempt), setup["agent"]):
                     yield task, setup, attempt
 
 
@@ -331,29 +361,6 @@ def receipt(config, task, expected_agent):
     if result.task_checksum != task["taskChecksum"] or result.task_name != task["taskName"] or result.agent_info.name != expected_agent:
         raise ValueError(f"Trial receipt does not match its frozen setup: {config.trials_dir / config.trial_name}")
     return result
-
-
-def reward(result):
-    """A control's grade: only a clean verifier result counts."""
-    if result is None or not result.reward_valid or result.exception_info is not None:
-        return None
-    values = result.verifier_result.rewards
-    return values["reward"] if values and set(values) == {"reward"} and values["reward"] in (0, 1) else None
-
-
-def harbor_grade(saved):
-    """Harbor's grade for a trial, including one whose agent errored: Harbor grades the checkout it left."""
-    rewards = ((saved or {}).get("verifier_result") or {}).get("rewards") or {}
-    value = rewards.get("reward")
-    return int(value) if set(rewards) == {"reward"} and value in (0, 1) else None
-
-
-def outcome(saved):
-    """solved; a harness error (Harbor recorded an error, or gave no grade); or a model failure (graded 0, no error)."""
-    grade = harbor_grade(saved)
-    if grade == 1:
-        return "solved"
-    return "model failure" if grade == 0 and not saved.get("exception_info") else "harness error"
 
 
 def seconds(phase):
@@ -393,24 +400,28 @@ def trial_row(output, plan, task, setup, attempt):
     limit = task.get("agentTimeoutSec")
     error = saved.get("exception_info") or {}
     metadata = ((saved.get("agent_result") or {}).get("metadata") or {}).get("chungus") or {}
-    return {"task": task["id"], "setup": setup["id"], "attempt": attempt, "outcome": outcome(saved),
+    return {"task": task["id"], "setup": setup["id"], "attempt": attempt,
+            "outcome": outcome(saved, setup["agent"], agent_log(config, setup["agent"])),
             "reward": harbor_grade(saved), "error": error.get("exception_type"), "chungusState": metadata.get("state"),
             "agentSec": agent_sec, "trialSec": seconds(saved), "declaredAgentLimitSec": limit,
             "overDeclaredLimit": None if agent_sec is None or limit is None else agent_sec > limit,
             "usage": usage, "decisions": decisions}
 
 
-def interrupted_rows(output, plan):
-    """The spend of attempts that stopped before Harbor finished them; each was archived and run again."""
+def archived_rows(output, plan):
+    """The spend of attempts moved aside before they ran again: interrupted ones and ones that failed on the provider."""
     rows = []
     for task in plan["tasks"]:
         for setup in plan["setups"]:
             for attempt in range(1, plan["attempts"] + 1):
                 config = trial_config(output, plan, task, setup, attempt)
-                for archive in sorted(config.trials_dir.glob(f"{config.trial_name}.interrupted-*")):
-                    usage, _ = agent_usage(setup, archive / "agent", plan["prices"])
-                    rows.append({"task": task["id"], "setup": setup["id"], "attempt": attempt, "archive": archive.name,
-                                 "usage": usage})
+                for reason, suffix in ARCHIVES.items():
+                    for archive in sorted(config.trials_dir.glob(f"{config.trial_name}.{suffix}-*")):
+                        usage, _ = agent_usage(setup, archive / "agent", plan["prices"])
+                        # An interrupted attempt never finished; a provider failure is the outcome it was moved aside for.
+                        rows.append({"task": task["id"], "setup": setup["id"], "attempt": attempt, "reason": reason,
+                                     "outcome": "provider failure" if reason == "provider failure" else None,
+                                     "archive": archive.name, "usage": usage})
     return rows
 
 
@@ -460,13 +471,24 @@ def record_phase(output, phase, parallel):
         log.write(json.dumps({"phase": phase, "parallel": parallel, "startedAt": datetime.now(timezone.utc).isoformat()}) + "\n")
 
 
-async def run_trials(configs, parallel, on_done):
+class TrialsNotRun(RuntimeError):
+    """Harbor could not run some trials; the settled ones are kept."""
+
+
+async def run_trials(configs, parallel, on_done, agent_of, keep_starting=lambda: True):
+    """Run each (config, item) through Harbor, `parallel` at a time; agent_of(item) names the item's agent. Returns
+    the items never started because keep_starting() turned false; they stay pending for resume."""
     gate = asyncio.Semaphore(parallel)
-    failures = []
+    failures, skipped = [], []
 
     async def one(config, item):
         async with gate:
+            if not keep_starting():
+                skipped.append(item)
+                return
             try:
+                # Move an earlier attempt aside only now: a trial that never starts keeps its receipt.
+                archive_pending_attempt(config, agent_of(item))
                 trial = await Trial.create(config)
                 await trial.run()
             except Exception as error:
@@ -476,7 +498,18 @@ async def run_trials(configs, parallel, on_done):
             on_done(config, item)
     await asyncio.gather(*(one(config, item) for config, item in configs))
     if failures:
-        raise RuntimeError(f"{len(failures)} trial(s) could not run; see the lines above. Settled trials are kept.")
+        raise TrialsNotRun(f"{len(failures)} trial(s) could not run; see the lines above. Settled trials are kept.")
+    return skipped
+
+
+def control_names(task):
+    """Every task runs the nop control; only a task with a reference solution also runs the oracle."""
+    return ("nop", "oracle") if task["reference"] else ("nop",)
+
+
+def passes_controls(task, nop, oracle):
+    """A task's controls pass when the untouched task scores 0 and its reference solution, when it has one, scores 1."""
+    return nop == 0 and (oracle == 1 or not task["reference"])
 
 
 async def run_controls(output, parallel):
@@ -486,31 +519,29 @@ async def run_controls(output, parallel):
     grades = {}
     pending = []
     for task in plan["tasks"]:
-        for name in ("nop", "oracle"):
+        for name in control_names(task):
             config = control_config(output, plan, task, name)
-            grade = reward(receipt(config, task, name))
+            grade = control_reward(receipt(config, task, name))
             grades[task["id"], name] = grade
             if grade is None:
                 pending.append((config, (task, name)))
 
     def done(config, item):
         task, name = item
-        grade = reward(receipt(config, task, name))
+        grade = control_reward(receipt(config, task, name))
         grades[task["id"], name] = grade
         print(f"control {task['id']} {name}: {'no valid grade' if grade is None else f'reward {grade}'}", flush=True)
     cleanup_trial_projects(plan)
     require_trial_networks(min(parallel, len(pending)))
-    for config, _ in pending:
-        archive_pending_attempt(config)
-    await run_trials(pending, parallel, done)
+    await run_trials(pending, parallel, done, agent_of=lambda item: item[1])
     ungraded = [f"{task} {name}" for (task, name), grade in grades.items() if grade is None]
     if ungraded:
         raise RuntimeError(f"{len(ungraded)} control(s) have no valid grade. First: {ungraded[0]}. "
                            "Inspect the trial logs before resuming. Paid trials did not start.")
     controls = {}
     for task in plan["tasks"]:
-        scores = {name: grades[task["id"], name] for name in ("nop", "oracle")}
-        controls[task["id"]] = {**scores, "eligible": scores == {"nop": 0, "oracle": 1}}
+        nop, oracle = grades[task["id"], "nop"], grades.get((task["id"], "oracle"))
+        controls[task["id"]] = {"nop": nop, "oracle": oracle, "eligible": passes_controls(task, nop, oracle)}
     controls_path = output / "controls.json"
     temporary = controls_path.with_suffix(".tmp")
     temporary.write_text(json.dumps(controls, indent=2) + "\n")
@@ -556,18 +587,31 @@ def merge_counts(items):
     return total
 
 
-def setup_summary(setup, rows, interrupted):
+def failure_reason(row):
+    """Why a trial is a harness failure, from its row only."""
+    if row.get("chungusState") is not None and row["chungusState"] not in FINISHED_STATES:
+        return row["chungusState"]
+    if row.get("error"):
+        return row["error"]
+    if row.get("reward") is None:
+        return "no grade"
+    return "no usable final reply or state"  # standalone Pi's last reply failed, or Chungus left no status.json
+
+
+def setup_summary(setup, rows, archived):
     usage = [row["usage"] for row in rows]
-    errors = [row["error"] or "no grade" for row in rows if row["outcome"] == "harness error"]
+    counted = {name: sum(row["outcome"] == name for row in rows) for name in OUTCOMES}
+    harness = [failure_reason(row) for row in rows if row["outcome"] == "harness failure"]
     complete = [u for u in usage if u["costComplete"]]
     agent_sec = [row["agentSec"] for row in rows if row["agentSec"] is not None]
     decisions = [row["decisions"] for row in rows if row.get("decisions")]
     return {"agent": setup["agent"], "mode": setup["mode"], "settingsSha256": setup["settingsSha256"],
             "decisionModel": setup["decisionModel"], "trials": len(rows),
-            "solved": sum(row["outcome"] == "solved" for row in rows),
-            "modelFailures": sum(row["outcome"] == "model failure" for row in rows), "harnessErrors": len(errors),
-            "harnessErrorTypes": merge_counts({error: 1} for error in errors) or {},
-            "solveRate": sum(row["outcome"] == "solved" for row in rows) / len(rows) if rows else None,
+            "solved": counted["solved"], "modelFailures": counted["model failure"],
+            "harnessFailures": counted["harness failure"], "harnessFailureTypes": merge_counts({r: 1} for r in harness) or {},
+            "providerFailures": counted["provider failure"],
+            # Every trial Harbor finished is in the denominator, whatever its outcome.
+            "solveRate": counted["solved"] / len(rows) if rows else None,
             # Known cost across every trial, and the mean over trials whose every call has a price.
             "knownCostUsd": sum(u["costUsd"] for u in usage if u["costUsd"] is not None),
             "meanCostUsd": mean(u["costUsd"] for u in complete), "costCompleteTrials": len(complete),
@@ -579,8 +623,8 @@ def setup_summary(setup, rows, interrupted):
             "decisionCostUsd": sum(u["decisionCostUsd"] or 0 for u in usage),
             "meanAgentSec": mean(agent_sec), "maxAgentSec": max(agent_sec) if agent_sec else None,
             "overDeclaredLimit": sum(row["overDeclaredLimit"] is True for row in rows),
-            "interruptedAttempts": len(interrupted),
-            "interruptedCostUsd": sum(r["usage"]["costUsd"] for r in interrupted if r["usage"]["costUsd"] is not None),
+            "rerunAttempts": merge_counts({row["reason"]: 1} for row in archived) or {},
+            "rerunCostUsd": sum(r["usage"]["costUsd"] for r in archived if r["usage"]["costUsd"] is not None),
             "decisions": merge_counts(d["byReason"] for d in decisions),
             "decisionsByPurpose": merge_counts(d["byPurpose"] for d in decisions)}
 
@@ -597,9 +641,9 @@ def comparison(rows, setup, baseline, kind):
             "costPairs": len(costs), "costRatio": sum(b for _, b in costs) / base_cost if costs and base_cost else None}
 
 
-def summarize(plan, rows, interrupted=()):
+def summarize(plan, rows, archived=()):
     setups = {setup["id"]: setup_summary(setup, [row for row in rows if row["setup"] == setup["id"]],
-                                         [row for row in interrupted if row["setup"] == setup["id"]]) for setup in plan["setups"]}
+                                         [row for row in archived if row["setup"] == setup["id"]]) for setup in plan["setups"]}
     comparisons = []
     standalone = [setup for setup in plan["setups"] if setup["agent"] == "pi"]
     for setup in plan["setups"]:
@@ -624,22 +668,27 @@ def fmt(value, digits=3):
 
 
 def write_report(output, plan, rows, controls):
-    interrupted = interrupted_rows(output, plan)
+    archived = archived_rows(output, plan)
     summary = {"version": plan["version"], "model": plan["model"], "thinking": plan["thinking"],
                "decisionModels": plan["decisionModels"], "attempts": plan["attempts"], "taskTimeLimits": plan["taskTimeLimits"],
                "prices": plan["prices"], "phases": phases_used(output),
                "eligibleTasks": sorted(task for task, entry in controls.items() if entry["eligible"]),
-               **summarize(plan, rows, interrupted)}
+               "eligibleWithoutReference": sorted(task for task, entry in controls.items()
+                                                  if entry["eligible"] and entry["oracle"] is None),
+               **summarize(plan, rows, archived)}
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    (output / "trials.json").write_text(json.dumps({"trials": rows, "interrupted": interrupted}, indent=2) + "\n")
+    (output / "trials.json").write_text(json.dumps({"trials": rows, "archived": archived}, indent=2) + "\n")
     e = html.escape
+
+    def reruns(counts):
+        return ", ".join(f"{count} {reason}" for reason, count in counts.items()) or "0"
     by_setup = "".join(
         f"<tr><td>{e(sid)}</td><td>{e(s['mode'] or 'standalone Pi')}</td><td>{fmt(s['solveRate'])}</td><td>{s['solved']}</td>"
-        f"<td>{s['modelFailures']}</td><td>{s['harnessErrors']}</td><td>{fmt(s['meanCostUsd'], 4)}</td>"
+        f"<td>{s['modelFailures']}</td><td>{s['harnessFailures']}</td><td>{s['providerFailures']}</td><td>{fmt(s['meanCostUsd'], 4)}</td>"
         f"<td>{s['costCompleteTrials']}/{s['trials']}</td><td>{e(', '.join(s['costSources']) or '–')}</td>"
         f"<td>{fmt(s['decisionCostUsd'], 4)}</td><td>{fmt(s['meanInputTokens'], 0)}</td><td>{fmt(s['meanOutputTokens'], 0)}</td>"
         f"<td>{fmt(s['meanAgentSec'], 0)}</td><td>{fmt(s['maxAgentSec'], 0)}</td><td>{s['overDeclaredLimit']}</td>"
-        f"<td>{s['interruptedAttempts']} · {fmt(s['interruptedCostUsd'], 4)}</td></tr>"
+        f"<td>{e(reruns(s['rerunAttempts']))} · {fmt(s['rerunCostUsd'], 4)}</td></tr>"
         for sid, s in summary["setups"].items())
     compare = "".join(f"<tr><td>{e(c['setup'])}</td><td>{e(c['baseline'])}</td><td>{e(c['kind'])}</td><td>{c['pairedTrials']}</td>"
                       f"<td>{fmt(c['solveRateDifference'])}</td><td>{c['costPairs']}</td><td>{fmt(c['costRatio'], 2)}</td></tr>"
@@ -650,22 +699,36 @@ def write_report(output, plan, rows, controls):
                      for r in rows)
     prices = ", ".join(f"{model}: {', '.join(f'{k} ${v}/M' for k, v in price.items())}" for model, price in plan["prices"].items())
     limits = "the tasks' own declared limits" if plan["taskTimeLimits"] else "no time limit (the tasks' declared limits are lifted)"
-    (output / "report.html").write_text(f"""<!doctype html><meta charset="utf-8"><title>SWE-rebench benchmark</title>
+    # A task without a reference solution passes its controls on the untouched task alone.
+    unreferenced = summary["eligibleWithoutReference"]
+    without_reference = (f", {len(unreferenced)} of them ({e(', '.join(unreferenced))}) eligible without a reference control"
+                         if unreferenced else "")
+    (output / "report.html").write_text(f"""<!doctype html><meta charset="utf-8"><title>{e(plan['benchmark'])} benchmark</title>
 <style>:root{{--fg:#111;--bg:#fff;--line:#ccc}}@media (prefers-color-scheme: dark){{:root{{--fg:#eee;--bg:#111;--line:#444}}}}
 body{{font:14px system-ui;margin:24px;color:var(--fg);background:var(--bg)}}table{{border-collapse:collapse;margin:12px 0 28px}}
 td,th{{border:1px solid var(--line);padding:4px 8px;text-align:right}}td:first-child,th:first-child{{text-align:left}}</style>
-<h1>SWE-rebench benchmark · {e(plan['version'])}</h1>
-<p>{len(summary['eligibleTasks'])} tasks that pass the official controls · {plan['attempts']} attempts · {e(plan['model'])} thinking {e(plan['thinking'])}
+<h1>{e(plan['benchmark'])} benchmark · {e(plan['version'])}</h1>
+<p>{len(summary['eligibleTasks'])} tasks that pass the official controls{without_reference} · {plan['attempts']} attempts · {e(plan['model'])} thinking {e(plan['thinking'])}
 · decision models: {e(', '.join(plan['decisionModels']) or 'none')} · {limits}.</p>
-<p>Unsolved trials are split into model failures (Harbor graded the result 0 and recorded no error) and harness errors
-(Harbor recorded an error, or gave no grade). An errored trial counts as Harbor graded it and is not re-run.
+<p>Every trial Harbor finished counts, and each one is solved or a model, harness or provider failure.
+Solved: Harbor's verifier gave reward 1.
+Provider failure: the model provider kept failing until the agent's retries ran out; Chungus records this as its run state
+<code>provider_error</code>, and standalone Pi writes it to its JSON event stream.
+Model failure: the agent ended normally and Harbor graded the result 0; for Chungus this is the run state <code>completed</code>
+or <code>budget_exhausted</code>, whatever error Harbor recorded, and for standalone Pi, Harbor recorded no error and Pi's last
+reply ended normally.
+Harness failure: everything else. Harbor gave no grade; Chungus ended <code>infra_error</code>, <code>unsupported</code> or
+<code>cancelled</code>, or left no state; or, for standalone Pi, Harbor recorded an error, or Pi's last reply ended in an error
+(a 401, a 400, a context overflow, retries that stopped early) or was aborted, or Pi recorded no reply.
+Resume runs provider failures again and keeps every other finished trial. An attempt that was interrupted or failed on the
+provider is kept apart, with its spend, under 'Rerun attempts'.
 Each call's cost comes from the provider's bill, a price in the benchmark settings, or Pi's catalog, in that order; a call with
-none is unpriced and its tokens are still counted. Mean cost covers only trials whose every call is priced. An attempt
-interrupted before Harbor finished it is run again; its spend is shown separately.
+none is unpriced and its tokens are still counted. Mean cost covers only trials whose every call is priced.
 Price settings: {e(prices or 'none')}.</p>
-<h2>By setup</h2><table><tr><th>Setup</th><th>Mode</th><th>Solve rate</th><th>Solved</th><th>Model failures</th><th>Harness errors</th>
-<th>Mean cost $</th><th>Fully priced</th><th>Cost sources</th><th>Decision model $</th><th>Mean input tokens</th><th>Mean output tokens</th>
-<th>Mean agent s</th><th>Max agent s</th><th>Over declared limit</th><th>Interrupted attempts · known $</th></tr>{by_setup}</table>
+<h2>By setup</h2><table><tr><th>Setup</th><th>Mode</th><th>Solve rate</th><th>Solved</th><th>Model failures</th><th>Harness failures</th>
+<th>Provider failures</th><th>Mean cost $</th><th>Fully priced</th><th>Cost sources</th><th>Decision model $</th>
+<th>Mean input tokens</th><th>Mean output tokens</th><th>Mean agent s</th><th>Max agent s</th><th>Over declared limit</th>
+<th>Rerun attempts · known $</th></tr>{by_setup}</table>
 <h2>Comparisons (same task and attempt)</h2><table><tr><th>Setup</th><th>Baseline</th><th>Kind</th><th>Pairs</th>
 <th>Solve-rate difference</th><th>Cost pairs</th><th>Cost ratio</th></tr>{compare}</table>
 <h2>Trials</h2><table><tr><th>Task</th><th>Setup</th><th>Attempt</th><th>Outcome</th><th>Error</th><th>Agent s</th>
@@ -680,10 +743,13 @@ def read_controls(output, plan):
         raise ValueError("This benchmark has no completed controls and cannot run live trials") from None
     if not isinstance(controls, dict) or controls.keys() != {task["id"] for task in plan["tasks"]}:
         raise ValueError("Saved controls do not match the frozen task set")
-    for task, entry in controls.items():
-        if (not isinstance(entry, dict) or entry.get("nop") not in (0, 1) or entry.get("oracle") not in (0, 1)
-                or entry.get("eligible") is not (entry["nop"] == 0 and entry["oracle"] == 1)):
-            raise ValueError(f"Saved controls do not give a valid grade and eligibility for {task}")
+    for task in plan["tasks"]:
+        entry = controls[task["id"]]
+        # The oracle grade is null exactly when the task has no reference solution.
+        if (not isinstance(entry, dict) or entry.get("nop") not in (0, 1) or "oracle" not in entry
+                or entry["oracle"] not in ((0, 1) if task["reference"] else (None,))
+                or entry.get("eligible") is not passes_controls(task, entry["nop"], entry["oracle"])):
+            raise ValueError(f"Saved controls do not give a valid grade and eligibility for {task['id']}")
     return controls
 
 
@@ -700,6 +766,50 @@ def resume_plan(output):
         eligible = {task["id"] for task in plan["tasks"]}
         result["controlsPending"] = True
     return {**result, "remaining": sum(1 for _ in work_items(output, plan, eligible))}
+
+
+def review(settings_path, model, output=None):
+    """Readiness from data only: the release matches its inventory and cohort (the same check prepare makes), which
+    cohort tasks were published after the model's training cutoff in the settings, and how a prepared run (`output`,
+    prepared from the same release and cohort) graded in its controls. Makes no model calls, downloads nothing and
+    writes nothing."""
+    settings = load_settings(settings_path)
+    source = SOURCES[settings["benchmark"]]
+    found = source.load(settings, fetch=False)
+    cutoff = settings["cutoffs"].get(model)
+    dates = source.published(found)
+    # A task with a missing date is neither after nor before the cutoff: it is listed as unknown.
+    unknown = sorted(task for task, days in dates.items() if not days or None in days)
+    known = {task: days for task, days in dates.items() if task not in unknown}
+    after = sorted(task for task, days in known.items() if cutoff is not None and min(days) > cutoff)
+    result = {"benchmark": settings["benchmark"], "settings": settings["file"], "dataset": found["dataset"],
+              "revision": found["revision"], "tasks": len(found["rows"]), "model": model, "cutoff": cutoff,
+              "afterCutoff": None if cutoff is None else len(after),
+              "notAfterCutoff": None if cutoff is None else sorted(set(known) - set(after)), "dateUnknown": unknown,
+              "notes": []}
+    if cutoff is None:
+        result["notes"].append(f"No training cutoff for {model} in the benchmark settings (cutoffs); "
+                               "no task was checked against one.")
+    if output is not None:
+        plan = read_plan(output)
+        # The run must come from the same release and cohort. The settings file's own hash is not compared: it also
+        # holds the cutoffs, which a run does not record.
+        if (plan["benchmark"], plan["source"]["dataset"], plan["source"]["revision"], plan["source"]["cohort"]["sha256"]) != (
+                settings["benchmark"], found["dataset"], found["revision"], file_sha256(settings["cohort"])):
+            raise ValueError(f"{output} was prepared from {plan['settings']['file']} ({plan['benchmark']} "
+                             f"{plan['source']['revision']}); review it with --settings that file")
+        if plan["model"] != model:
+            result["notes"].append(f"{output} was prepared with {plan['model']}, not {model}.")
+        if not (ROOT / BUILT_CLI).is_file():
+            result["notes"].append("Chungus is not built here, so whether it changed since this run was prepared is unknown.")
+        elif not same_implementation(plan):
+            result["notes"].append("Chungus changed since this run was prepared; live and resume will refuse it.")
+        if (output / "controls.json").is_file():
+            controls = read_controls(output, plan)
+            result["controls"] = {"tasks": len(controls), "eligible": sum(entry["eligible"] for entry in controls.values())}
+        else:
+            result["notes"].append(f"The controls of {output} have not finished; run /chungus benchmark resume {output}.")
+    return result
 
 
 def require_keys(plan):
@@ -722,13 +832,18 @@ async def run_live(output, parallel):
     require_keys(plan)
     total = len(eligible) * len(plan["setups"]) * plan["attempts"]
     items = list(work_items(output, plan, eligible))
+    # Resume runs a trial that failed on the provider first, then the rest in their usual order (a stable sort).
+    items.sort(key=lambda item: trial_outcome(trial_config(output, plan, *item), item[1]["agent"]) != "provider failure")
     done_count = [total - len(items)]
+    provider_failures = []
 
     def done(config, item):
         task, setup, attempt = item
         row = trial_row(output, plan, task, setup, attempt)
         done_count[0] += 1
-        detail = f" ({row['error'] or 'no grade'})" if row["outcome"] == "harness error" else ""
+        if row["outcome"] == "provider failure":
+            provider_failures.append(row)
+        detail = f" ({failure_reason(row)})" if row["outcome"] == "harness failure" else ""
         print(f"trial {done_count[0]}/{total} {task['id']} {setup['id']} attempt {attempt}: {row['outcome']}{detail}"
               f" · {fmt(row['agentSec'], 0)} s", flush=True)
         write_report(output, plan, collect(output, plan), controls)
@@ -736,20 +851,31 @@ async def run_live(output, parallel):
     cleanup_trial_projects(plan)
     require_trial_networks(min(parallel, len(pending)))
     record_phase(output, "live", parallel)
-    for config, _ in pending:
-        archive_pending_attempt(config)
+    not_run = None
     try:
-        await run_trials(pending, parallel, done)
+        await run_trials(pending, parallel, done, agent_of=lambda item: item[1]["agent"],
+                         keep_starting=lambda: not provider_failures)
+    except TrialsNotRun as error:
+        not_run = str(error)
     finally:
         summary = write_report(output, plan, collect(output, plan), controls)
     print(f"report: {output / 'report.html'}", flush=True)
+    problems = []
+    if provider_failures:
+        first = provider_failures[0]
+        problems.append(f"{first['task']} {first['setup']} attempt {first['attempt']} failed on the model provider; "
+                        "no further trials were started. Resume to run it again and continue.")
+    if not_run:
+        problems.append(not_run)
+    if problems:
+        raise RuntimeError(" ".join(problems))  # one message, so neither problem hides the other
     return summary
 
 
 @contextmanager
 def inactive_run(output):
     # The frozen plan also serves as an advisory lock, released on process exit.
-    with (output / "plan.json").open("rb") as plan:
+    with open_plan(output) as plan:
         try:
             fcntl.flock(plan, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -793,6 +919,10 @@ def parser():
             phase.add_argument("--confirm-live", action="store_true", help="Explicitly approve paid model calls")
     for name in ("resume", "report", "cleanup"):
         phases.add_parser(name).add_argument("--output", required=True, type=Path)
+    review_phase = phases.add_parser("review", help="Readiness from data only; no model calls, nothing written")
+    review_phase.add_argument("--settings", type=Path, help="Benchmark settings file (default: harbor-benchmark.json)")
+    review_phase.add_argument("--model", required=True, help="provider/id, whose training cutoff the settings may give")
+    review_phase.add_argument("--output", type=Path, help="A prepared run whose controls to report")
     return parser
 
 
@@ -805,11 +935,22 @@ def main():
         arguments.exit(1, f"{error}\n")
 
 
+def json_reply(work):
+    """Print work()'s result as the phase's whole stdout, which the Pi extension parses as one JSON value. Anything
+    work() prints, such as a dataset download's progress, goes to stderr."""
+    with redirect_stdout(sys.stderr):
+        result = work()
+    print(json.dumps(result), flush=True)
+
+
 def run_phase(arguments, args):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         if args.phase == "setups":
-            print(json.dumps(describe_setups(args.settings)), flush=True)
+            json_reply(lambda: describe_setups(args.settings))
+            return
+        if args.phase == "review":
+            json_reply(lambda: review(args.settings, args.model, None if args.output is None else args.output.resolve()))
             return
         output = args.output.resolve()
         if args.phase == "prepare":
@@ -817,8 +958,9 @@ def run_phase(arguments, args):
                            allowed_hosts=args.allowed_hosts, key_env=args.key_env, decision_key_env=args.decision_key_env,
                            version=args.version)
             tasks, setups, attempts = len(plan["tasks"]), len(plan["setups"]), plan["attempts"]
+            controls = sum(len(control_names(task)) for task in plan["tasks"])
             print(json.dumps({"tasks": tasks, "setups": setups, "attempts": attempts, "parallel": plan["parallel"],
-                              "trials": tasks * setups * attempts}), flush=True)
+                              "trials": tasks * setups * attempts, "controls": controls}), flush=True)
             return
         with inactive_run(output):
             if args.phase == "resume":

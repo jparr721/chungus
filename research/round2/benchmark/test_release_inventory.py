@@ -5,9 +5,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-import inspect_swe_rebench
-from inspect_swe_rebench import inspect, tree_digest
-from run_swe_rebench_controls import load_scope, validate_source
+import swe_rebench
+from release_files import tree_digest
+from swe_rebench import inspect, load_scope, validate_source
 
 TASK_TOML = """schema_version = "1.3"
 
@@ -55,7 +55,7 @@ def release_fixture(root, tasks=(("acme/widget", 7, "python", 1779000000000), ("
 
 class InventoryTest(unittest.TestCase):
     def inspect(self, release, inventory, harbor="9.9.9"):
-        with mock.patch.object(inspect_swe_rebench, "version", return_value=harbor):
+        with mock.patch.object(swe_rebench, "version", return_value=harbor):
             return inspect(release, inventory)
 
     def test_the_inventory_supplies_dataset_identity_and_network_requirements(self):
@@ -106,16 +106,51 @@ class CohortTest(unittest.TestCase):
                "image": "fixture@sha256:" + "f" * 64}
         scope = {"dataset": "d", "revision": "r", "sourceTreeSha256": "0" * 64, "tasks": [row]}
         snapshot = {"dataset": "d", "revision": "r", "sourceTreeSha256": "0" * 64, "tasks": [{**row, "offlineDeclared": True}]}
-        with mock.patch("run_swe_rebench_controls.inspect", return_value=snapshot) as inspected:
+        with mock.patch("swe_rebench.inspect", return_value=snapshot) as inspected:
             self.assertIn("fixture-1", validate_source(Path("release"), scope, Path("inventory.json")))
             self.assertEqual(inspected.call_args.args, (Path("release"), Path("inventory.json")))
             with self.assertRaisesRegex(ValueError, "^Control task differs from reviewed package$"):
                 validate_source(Path("release"), {**scope, "tasks": [{**row, "instructionSha256": "1" * 64}]}, Path("i"))
             with self.assertRaisesRegex(ValueError, "release"):
                 validate_source(Path("release"), {**scope, "revision": "other"}, Path("i"))
-        with mock.patch("run_swe_rebench_controls.inspect", return_value={**snapshot, "tasks": [{**row, "offlineDeclared": False}]}):
+        with mock.patch("swe_rebench.inspect", return_value={**snapshot, "tasks": [{**row, "offlineDeclared": False}]}):
             with self.assertRaisesRegex(ValueError, "offline"):
                 validate_source(Path("release"), scope, Path("i"))
+
+
+class SourceTest(unittest.TestCase):
+    def test_the_runner_reads_the_release_through_cohort_ids_load_and_published(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release, path, inventory = release_fixture(root)
+            widget = next(row for row in inventory["tasks"] if row["id"] == "acme__widget-7")
+            widget["issuePublished"] = "2026-05-16"
+            path.write_text(json.dumps(inventory))
+            with mock.patch.object(swe_rebench, "version", return_value="9.9.9"):
+                snapshot = inspect(release, path)
+                found = next(task for task in snapshot["tasks"] if task["id"] == "acme__widget-7")
+                keys = ("id", "taskSha256", "statementSha256", "instructionSha256", "verifierSha256", "harborTaskChecksum",
+                        "harborTaskName", "image")
+                cohort = root / "cohort.json"
+                cohort.write_text(json.dumps({"schemaVersion": 1, "dataset": "fixture/dataset", "revision": "r1",
+                                              "sourceTreeSha256": snapshot["sourceTreeSha256"], "networkMode": "no-network",
+                                              "tasks": [{key: found[key] for key in keys}]}))
+                settings = {"release": str(release), "releaseInventory": str(path), "cohort": str(cohort), "tasks": None}
+                self.assertEqual(swe_rebench.cohort_ids(settings), ["acme__widget-7"])
+                with self.assertRaisesRegex(ValueError, "^Tasks not in the cohort: acme__gadget-9$"):
+                    swe_rebench.cohort_ids({**settings, "tasks": ["acme__gadget-9"]})
+                source = swe_rebench.load(settings, fetch=False)
+        self.assertEqual((source["dataset"], source["revision"], [row["id"] for row in source["rows"]]),
+                         ("fixture/dataset", "r1", ["acme__widget-7"]))
+        self.assertEqual(swe_rebench.published(source), {"acme__widget-7": ["2026-05-16", "2026-05-17"]})
+        # An unknown issue date stays unknown, so the review cannot count the task as published after a cutoff.
+        source["inventory"]["acme__widget-7"].pop("issuePublished")
+        self.assertEqual(swe_rebench.published(source), {"acme__widget-7": [None, "2026-05-17"]})
+
+    def test_the_release_is_always_checked_against_a_named_inventory(self):
+        for function in (inspect, validate_source):
+            with self.subTest(function=function.__name__), self.assertRaises(TypeError):
+                function(Path("release"), *(({},) if function is validate_source else ()))
 
 
 if __name__ == "__main__":

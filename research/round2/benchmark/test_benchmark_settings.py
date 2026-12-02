@@ -1,10 +1,13 @@
 """Benchmark settings and setups come from data files; no trial, container or provider calls."""
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
+from unittest import mock
 
 from benchmark_settings import DEFAULTS, load_settings, resolve_setups
+from harbor_benchmark import BENCHMARK, describe_setups
 
 RESEARCH = {"research": {"decision": {"mode": "native-classifier", "model": {"provider": "acme", "id": "ranker"}}}}
 
@@ -18,32 +21,83 @@ def write(path, value):
 class DefaultsTest(unittest.TestCase):
     def test_defaults_are_the_shipped_data_file(self):
         settings = load_settings()
-        self.assertEqual(settings["file"], str(DEFAULTS))
+        self.assertEqual(settings["file"], str(DEFAULTS["swe-rebench"]))
         self.assertEqual((settings["attempts"], settings["parallel"], settings["taskTimeLimits"]), (3, 12, False))
         self.assertIsNone(settings["tasks"])
         self.assertEqual(settings["prices"], {})
-        here = DEFAULTS.parent
+        here = DEFAULTS["swe-rebench"].parent
         self.assertEqual(settings["cohort"], str(here / "swe-rebench-control-cohort.json"))
         self.assertEqual(settings["releaseInventory"], str(here / "swe-rebench-2026-07-r4-provenance.json"))
         self.assertEqual(settings["release"], str(Path.home() / ".cache/chungus/benchmarks/swe-rebench-07-2026"))
         self.assertEqual(settings["runs"], str(Path.home() / ".cache/chungus/benchmarks/swe-rebench-runs"))
-        self.assertEqual((settings["review"], settings["cutoffs"]), (None, {}))
+        self.assertEqual(settings["cutoffs"], {})
+        self.assertNotIn("review", settings, "the readiness review has no folder setting")
         self.assertEqual(settings["setups"], [
             {"id": "pi", "agent": "pi"}, {"mode": "pi-standard"}, {"mode": "pi-gvs5h"}, {"mode": "pi-task-driven"},
             {"mode": "pi-single-budgeted"}, {"settingsFolder": str(here / "settings"), "modes": ["pi-task-driven"]}])
+
+    def test_the_kind_picks_its_defaults_and_its_own_keys(self):
+        settings = load_settings()
+        self.assertEqual(settings["benchmark"], "swe-rebench")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "s.json"
+            for kind in ("no-such-benchmark", ["swe-rebench"]):
+                write(path, {"benchmark": kind})
+                with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "benchmark must be one of swe-rebench"):
+                    load_settings(path)
+            write(path, {"benchmark": "swe-rebench", "attempts": 1})
+            self.assertEqual((load_settings(path)["benchmark"], load_settings(path)["defaults"]),
+                             ("swe-rebench", str(DEFAULTS["swe-rebench"])))
+
+    def test_the_shipped_livecodebench_settings_run_standalone_pi_and_the_paper_s_two_arms_on_lcb100(self):
+        described = describe_setups(BENCHMARK / "livecodebench.json")
+        self.assertEqual(described["benchmark"], "livecodebench")
+        self.assertEqual([(s["id"], s["agent"], s["mode"], s["settings"] and Path(s["settings"]).name) for s in described["setups"]],
+                         [("pi", "pi", None, None),
+                          ("pi-standard_paper-lcb-single", "chungus", "pi-standard", "paper-lcb-single.json"),
+                          ("pi-gvs5h_paper-lcb-gvs5h", "chungus", "pi-gvs5h", "paper-lcb-gvs5h.json")])
+        self.assertEqual(described["tasks"], len(json.loads((BENCHMARK / "lcb100_hardest_v6.json").read_text())))
+        self.assertEqual(set(load_settings(BENCHMARK / "livecodebench.json")["images"]), {"task", "verifier"})
+
+    def test_the_smoke_settings_are_five_problems_each_with_a_reference(self):
+        settings = load_settings(BENCHMARK / "livecodebench-smoke.json")
+        ids = json.loads(Path(settings["cohort"]).read_text())
+        self.assertEqual(len(ids), 5)
+        self.assertEqual(sorted(json.loads(Path(settings["references"]).read_text())), sorted(ids))
+        # Every other value comes from the kind's defaults file, livecodebench.json.
+        full = load_settings(BENCHMARK / "livecodebench.json")
+        self.assertEqual(settings["defaults"], str(DEFAULTS["livecodebench"]))
+        own = ("cohort", "references", "file", "sha256")
+        self.assertEqual({k: v for k, v in settings.items() if k not in own}, {k: v for k, v in full.items() if k not in own})
+
+    def test_a_kind_s_defaults_file_must_exist_and_name_every_value(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            shipped = json.loads(DEFAULTS["livecodebench"].read_text())
+            defaults = root / "livecodebench.json"
+            for own in ({"benchmark": "livecodebench"}, shipped):
+                settings = write(root / "bench.json", own)
+                with self.subTest(settings=sorted(own)), mock.patch.dict(DEFAULTS, {"livecodebench": defaults}), \
+                        self.assertRaisesRegex(FileNotFoundError, re.escape(str(defaults))):
+                    load_settings(settings)
+            # A settings file overrides the defaults; it does not complete them.
+            write(defaults, {key: value for key, value in shipped.items() if key != "sampleCheckTimeoutMs"})
+            with mock.patch.dict(DEFAULTS, {"livecodebench": defaults}), \
+                    self.assertRaisesRegex(ValueError, "default benchmark settings omit sampleCheckTimeoutMs"):
+                load_settings(write(root / "bench.json", shipped))
 
     def test_a_settings_file_overrides_only_what_it_names_and_its_paths_resolve_beside_it(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             own = write(root / "mine/benchmark.json", {"attempts": 1, "parallel": 2, "tasks": ["a"],
                                                        "cohort": "cohort.json", "taskTimeLimits": True, "runs": "runs",
-                                                       "review": "reviewed", "cutoffs": {"acme/coder": "2026-05-18"}})
+                                                       "cutoffs": {"acme/coder": "2026-05-18"}})
             settings = load_settings(own)
         defaults = load_settings()
         self.assertEqual((settings["attempts"], settings["parallel"], settings["tasks"], settings["taskTimeLimits"]),
                          (1, 2, ["a"], True))
         self.assertEqual(settings["cohort"], str(root / "mine/cohort.json"))
-        self.assertEqual((settings["runs"], settings["review"]), (str(root / "mine/runs"), str(root / "mine/reviewed")))
+        self.assertEqual(settings["runs"], str(root / "mine/runs"))
         self.assertEqual(settings["cutoffs"], {"acme/coder": "2026-05-18"})
         self.assertEqual(settings["setups"], defaults["setups"])
         self.assertEqual(settings["file"], str(own))
@@ -56,7 +110,7 @@ class DefaultsTest(unittest.TestCase):
                  ({"prices": {"acme/ranker": {"input": 1, "output": 2}}}, "cacheRead"),
                  ({"prices": {"ranker": {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1}}}, "provider/id"),
                  ({"prices": {"acme/ranker": {"input": -1, "output": 1, "cacheRead": 1, "cacheWrite": 1}}}, "price"),
-                 ({"runs": ""}, "runs"), ({"review": 3}, "review"), ({"cutoffs": []}, "cutoffs"),
+                 ({"runs": ""}, "runs"), ({"review": "reviewed"}, "Unknown benchmark setting review"), ({"cutoffs": []}, "cutoffs"),
                  ({"cutoffs": {"coder": "2026-05-18"}}, "provider/id"), ({"cutoffs": {"acme/coder": "May 2026"}}, "cutoff"),
                  ({"cutoffs": {"acme/coder": "2026-02-30"}}, "cutoff")]
         with tempfile.TemporaryDirectory() as directory:

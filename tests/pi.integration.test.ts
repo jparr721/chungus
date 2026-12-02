@@ -55,13 +55,13 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   faux.setResponses([record(toolReply("first")), record(toolReply("second")), record(fauxAssistantMessage("finished"))]);
   const run = await startRun("pi-task-driven", parseConfig({ output, maxCalls: 5 }), {}, async (context) => {
     const runner = createPiRoleRunner(host, context, models, true);
-    return runner({ role: "worker:1", cwd: output, prompt: "Use the fixture", instructions: ["Keep this instruction"], tools,
+    return (await runner({ role: "worker:1", cwd: output, prompt: "Use the fixture", instructions: ["Keep this instruction"], tools,
       signal: context.signal, projectContext: (request) => {
         originals.push(request.messages.flatMap((message) => message.role === "toolResult"
           ? message.content.flatMap((part) => part.type === "text" ? [part.text] : []) : []));
         return { ...request, messages: request.messages.map((message) => message.role === "toolResult"
           ? { ...message, content: [{ type: "text" as const, text: "masked observation" }] } : message) };
-      } });
+      } })).text.trim();
   });
   const result = await run.result;
   assert.equal(result.state, "completed", JSON.stringify(result.summary));
@@ -102,7 +102,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   const providerFailure = await startRun("pi-standard", parseConfig({ output, maxTokens: 10, maxCostUsd: 0.01 }), {}, async (context) =>
     createPiRoleRunner(host, context, undefined, true)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
       signal: context.signal }));
-  assert.equal((await providerFailure.result).state, "infra_error");
+  assert.equal((await providerFailure.result).state, "infra_error", "a non-retryable provider error is not a provider failure");
 
   // Transient provider failures are recovered exactly as standalone Pi's AgentSession does by default:
   // drop the failed reply, back off, continue; at most three consecutive retries (pi-coding-agent retry defaults).
@@ -113,8 +113,8 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     retrySeen.push(structuredClone(context.messages)); return reply; };
   faux.setResponses([recordRetry(throttled()), recordRetry(fauxAssistantMessage("recovered"))]);
   const recovered = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
-      signal: context.signal }));
+    (await createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+      signal: context.signal })).text.trim());
   const recoveredResult = await recovered.result;
   assert.equal(recoveredResult.state, "completed", JSON.stringify(recoveredResult.summary));
   assert.equal(recoveredResult.summary, "recovered");
@@ -129,8 +129,33 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   const exhausted = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
     createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
       signal: context.signal }));
-  assert.equal((await exhausted.result).state, "infra_error");
+  assert.equal((await exhausted.result).state, "provider_error", "a transient failure whose retries ran out is a provider failure");
   assert.equal(faux.state.callCount - callsBefore, 4, "one request and three retries, like standalone Pi");
+
+  // Retries that end on a non-retryable reply are not a provider failure: the last reply decides.
+  faux.setResponses([throttled(), throttled(), throttled(),
+    fauxAssistantMessage("", { stopReason: "error", errorMessage: "401 Unauthorized" }), fauxAssistantMessage("never reached")]);
+  const mixedBefore = faux.state.callCount;
+  const mixed = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
+    createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+      signal: context.signal }));
+  assert.equal((await mixed.result).state, "infra_error", "a non-retryable last reply after retries is not a provider failure");
+  assert.equal(faux.state.callCount - mixedBefore, 4);
+
+  // A cancel during the retry wait is a cancellation, not a provider failure.
+  const slow = { maxRetries: 3, baseDelayMs: 5_000, maxAgentDelayMs: 5_000 };
+  let cancelWaiting = () => {};
+  faux.setResponses([() => { setTimeout(() => cancelWaiting(), 200); return throttled(); }, fauxAssistantMessage("never reached")]);
+  const waitingBefore = faux.state.callCount;
+  const waiting = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
+    createPiRoleRunner(host, context, undefined, true, slow)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+      signal: context.signal }));
+  cancelWaiting = () => waiting.cancel();
+  assert.equal((await waiting.result).state, "cancelled");
+  assert.equal(faux.state.callCount - waitingBefore, 1, "cancelled before the retry was sent");
+  const waitingEvents = (await readFile(join(waiting.directory, "events.jsonl"), "utf8")).trim().split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.deepEqual(waitingEvents.filter(({ type }) => type === "provider_retry").map(({ attempt }) => attempt), [1], "cancelled in the retry wait");
 
   // Real native classifier registry path using a locally scripted provider, not the chat faux transport.
   const classifierProvider = "chungus-fixture-classifier";
@@ -272,21 +297,4 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   const standardResult = await standardRun.result;
   assert.equal(standardResult.state, "completed", JSON.stringify(standardResult.summary));
   assert.match(await readFile(join(standardResult.directory, "attempts", "initial", "candidate", "change.patch"), "utf8"), /\+standard candidate/);
-
-  // The original GVS5H sequence must retain its completed code checkpoint after an equal call cutoff.
-  const { startReference } = await import("../src/run-reference.ts");
-  const taskFile = join(output, "reference-task.txt");
-  await writeFile(taskFile, "Print the integer one.");
-  faux.setResponses([
-    fauxAssistantMessage("### PLAN\nWrite the code\n### TASKS\n- Write solution"),
-    fauxAssistantMessage("### NOTES\nUse print\n### NEXT\n- Write solution"),
-    fauxAssistantMessage("### STATUS\ncontinue\n### NEXT\nWrite solution\n### TASKS\n- [todo] Write solution"),
-    fauxAssistantMessage("### STATUS\ndone\n### CODE\n\x60\x60\x60python\nprint(1)\n\x60\x60\x60\n### NOTES\nDone"),
-  ]);
-  const cappedReference = await startReference("gvs5h-v2", parseConfig({ output, maxCalls: 4 }), { taskFile, pi: host });
-  const referenceResult = await cappedReference.result;
-  assert.equal(referenceResult.state, "budget_exhausted", JSON.stringify(referenceResult.summary));
-  const code = await readFile(join(referenceResult.directory, "attempts", "initial", "candidate", "solution.py"), "utf8");
-  assert.equal(code, "print(1)");
-  assert.equal((referenceResult.summary as { candidateSha256: string }).candidateSha256, sha256(code));
 });

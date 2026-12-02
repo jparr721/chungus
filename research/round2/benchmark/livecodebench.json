@@ -1,0 +1,22 @@
+{
+  "benchmark": "livecodebench",
+  "release": "~/.cache/chungus/benchmarks/livecodebench",
+  "releaseInventory": "../../../reference/manifest.json",
+  "cohort": "lcb100_hardest_v6.json",
+  "runs": "~/.cache/chungus/benchmarks/livecodebench-runs",
+  "tasks": null,
+  "attempts": 3,
+  "parallel": 12,
+  "taskTimeLimits": false,
+  "setupHosts": ["registry.npmjs.org", "nodejs.org", "raw.githubusercontent.com", "github.com"],
+  "prices": {},
+  "cutoffs": {},
+  "images": { "task": "python:3.12-bookworm", "verifier": "python:3.12-slim-bookworm" },
+  "references": null,
+  "sampleCheckTimeoutMs": 10000,
+  "setups": [
+    {"id": "pi", "agent": "pi"},
+    {"mode": "pi-standard", "settings": "../../../configs/paper-lcb-single.json"},
+    {"mode": "pi-gvs5h", "settings": "../../../configs/paper-lcb-gvs5h.json"}
+  ]
+}

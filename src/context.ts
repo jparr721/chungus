@@ -128,7 +128,7 @@ export async function selectContext(required: string, query: string, available: 
 type MessageLike = { readonly role: string; readonly content: unknown };
 
 /** Pi's auto-compaction reserve: act only when a request would exceed contextWindow - reserveTokens. */
-export const CONTEXT_RESERVE_TOKENS = 16_384;
+const CONTEXT_RESERVE_TOKENS = 16_384;
 
 /** Conservative token estimate for request data, about four characters per token as Pi estimates text. */
 export function estimateRequestTokens(value: unknown): number {

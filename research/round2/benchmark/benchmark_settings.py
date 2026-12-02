@@ -1,9 +1,11 @@
 """Benchmark settings: every choice the Harbor benchmark makes, read from data.
 
-The defaults are the shipped data file `harbor-benchmark.json`. A benchmark settings file overrides any of
-its top-level values; a relative path resolves against the file that names it. The run plan records the
-values used and the hash of each file they came from. `runs`, `review` and `cutoffs` are read only by the Pi
-commands, through the `setups` phase: where they create runs, and the readiness review's folder and training cutoffs.
+A benchmark settings file names its benchmark kind (`benchmark`; without one, swe-rebench). The kind's shipped
+data file holds the defaults (`harbor-benchmark.json` for swe-rebench, `livecodebench.json` for livecodebench), and
+the settings file overrides any of their top-level values; a relative path resolves against the file that names it.
+The run plan records the values used and the hash of each file they came from. `runs` is read only by the Pi
+commands, through the `setups` phase: where they create runs. `cutoffs` (training cutoffs by provider/id) is read only
+by the review phase.
 """
 from datetime import date
 import hashlib
@@ -11,9 +13,20 @@ import json
 from pathlib import Path
 import re
 
-DEFAULTS = Path(__file__).resolve().parent / "harbor-benchmark.json"
+HERE = Path(__file__).resolve().parent
+# Each benchmark kind's shipped defaults; a settings file names its kind and overrides any value.
+DEFAULTS = {"swe-rebench": HERE / "harbor-benchmark.json", "livecodebench": HERE / "livecodebench.json"}
 PATHS = ("release", "releaseInventory", "cohort", "runs")
-KEYS = (*PATHS, "review", "tasks", "attempts", "parallel", "taskTimeLimits", "setupHosts", "prices", "cutoffs", "setups")
+# Paths that may also be null.
+OPTIONAL_PATHS = ("references",)
+COMMON = ("benchmark", *PATHS, "tasks", "attempts", "parallel", "taskTimeLimits", "setupHosts", "prices", "cutoffs",
+          "setups")
+# The settings only one kind reads. LiveCodeBench: `images` names the task image (agents and sample checks run in it)
+# and the verifier image; `references` is null or a file mapping task IDs to reference programs for the oracle
+# control; `sampleCheckTimeoutMs` limits each sample check.
+KIND_KEYS = {"swe-rebench": (), "livecodebench": ("images", "references", "sampleCheckTimeoutMs")}
+# Settings that do not change what a run executes (where runs are created, training cutoffs), so a run plan does not record them.
+UNRECORDED = ("runs", "cutoffs")
 PRICE_PARTS = ("input", "output", "cacheRead", "cacheWrite")
 HOST = re.compile(r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
 MODEL = re.compile(r"[^/\s]+/\S+")
@@ -56,13 +69,15 @@ def _setup_entry(entry, base):
     return entry
 
 
-def _apply(settings, raw, base):
-    unknown = sorted(set(raw) - set(KEYS))
+def _apply(settings, raw, base, keys):
+    unknown = sorted(set(raw) - set(keys))
     if unknown:
         raise ValueError(f"Unknown benchmark setting {unknown[0]}")
     for key, value in raw.items():
-        if key in PATHS or (key == "review" and value is not None):
+        if key in PATHS:
             settings[key] = _path(value, base, key)
+        elif key in OPTIONAL_PATHS:
+            settings[key] = None if value is None else _path(value, base, key)
         elif key == "setups":
             if not isinstance(value, list) or not value:
                 raise ValueError("Benchmark setting setups must be a nonempty list")
@@ -101,6 +116,12 @@ def _validate(settings):
             raise ValueError(f"Cutoff key {model!r} must have the form provider/id")
         if not _is_day(day):
             raise ValueError(f"The {model} cutoff must be a YYYY-MM-DD date")
+    images = settings.get("images")
+    if "images" in settings and (not isinstance(images, dict) or set(images) != {"task", "verifier"} or not all(
+            isinstance(image, str) and image and not re.search(r"\s", image) for image in images.values())):
+        raise ValueError("Benchmark setting images must name the task image and the verifier image")
+    if "sampleCheckTimeoutMs" in settings:
+        _positive(settings["sampleCheckTimeoutMs"], "sampleCheckTimeoutMs")
 
 
 def _is_day(value):
@@ -114,18 +135,25 @@ def _is_day(value):
 
 
 def load_settings(path=None):
-    """The defaults, overridden by `path` when given. Each run records the result."""
-    raw, digest = _read(DEFAULTS)
-    settings = {}
-    _apply(settings, raw, DEFAULTS.parent)
-    missing = [key for key in KEYS if key not in settings]
-    if missing:
-        raise ValueError(f"The default benchmark settings omit {missing[0]}")
-    sources = {"defaults": str(DEFAULTS), "defaultsSha256": digest, "file": str(DEFAULTS), "sha256": digest}
+    """The defaults of the benchmark kind `path` names, overridden by `path` when given. Each run records the result."""
+    raw = digest = None
     if path is not None:
         path = Path(path).resolve()
         raw, digest = _read(path)
-        _apply(settings, raw, path.parent)
+    kind = (raw or {}).get("benchmark", "swe-rebench")
+    if not isinstance(kind, str) or kind not in DEFAULTS:
+        raise ValueError(f"Benchmark setting benchmark must be one of {', '.join(DEFAULTS)}")
+    keys = COMMON + KIND_KEYS[kind]
+    defaults = DEFAULTS[kind]
+    default_raw, default_digest = _read(defaults)
+    settings = {}
+    _apply(settings, default_raw, defaults.parent, keys)
+    missing = [key for key in keys if key not in settings]
+    if missing:
+        raise ValueError(f"The default benchmark settings omit {missing[0]}")
+    sources = {"defaults": str(defaults), "defaultsSha256": default_digest, "file": str(defaults), "sha256": default_digest}
+    if path is not None:
+        _apply(settings, raw, path.parent, keys)
         sources.update(file=str(path), sha256=digest)
     _validate(settings)
     return {**settings, **sources}

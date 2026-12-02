@@ -56,6 +56,11 @@ test("chungus run starts a repository task without consent flags", async t => {
   await assert.rejects(main([...args, "--live"], host), /Unknown option '--live'/);
 });
 
+test("run is the only CLI command; any other is refused by name", async () => {
+  await assert.rejects(main(["benchmark", "--provider", "fixture", "--model", "fixture", "--manifest", "manifest.json", "--output", "runs"]),
+    { message: "Unknown command 'benchmark'; see --help" });
+});
+
 test("without --thinking the CLI uses the thinking level a new Pi session would use for that model", async t => {
   const { registry, provider } = await fixture(t);
   const thinker = registry.find(provider, "thinker")!, plain = registry.find(provider, "plain")!;
@@ -100,12 +105,12 @@ test("the same task through /chungus and through chungus run gives Chungus the s
     return reply;
   };
   const script = () => [
-    record(fauxAssistantMessage(JSON.stringify({ plan: "Edit the README", tasks: ["Update README.md"] }))),
-    record(fauxAssistantMessage(JSON.stringify({ notes: "Keep it short" }))),
-    record(fauxAssistantMessage(JSON.stringify({ action: "continue", next: "Update README.md", tasks: ["Update README.md"] }))),
+    record(fauxAssistantMessage("### PLAN\nEdit the README.\n### TASKS\n- Update README.md")),
+    record(fauxAssistantMessage("### NOTES\n- **README:** keep it short\n### NEXT\n- Update README.md")),
+    record(fauxAssistantMessage("### STATUS\ncontinue\n### NEXT\nUpdate README.md\n### TASKS\n- [todo] Update README.md")),
     record(fauxAssistantMessage(fauxToolCall("repo_write", { path: "README.md", text: "new\n" }, { id: "write" }), { stopReason: "toolUse" })),
-    record(fauxAssistantMessage(JSON.stringify({ notes: "Updated", summary: "Rewrote README.md" }))),
-    record(fauxAssistantMessage(JSON.stringify({ action: "done", next: "", tasks: [] }))),
+    record(fauxAssistantMessage("### CODE\n```python\nprint(1)\n```\n### NOTES\n- **README:** updated\n### NEXT\nnone\n### STATUS\nsolved")),
+    record(fauxAssistantMessage("### STATUS\ndone\n### NEXT\n\n### TASKS\n- [done] Update README.md")),
   ];
 
   // /chungus typed in a fresh Pi session inside the repository.
@@ -151,7 +156,6 @@ test("the same task through /chungus and through chungus run gives Chungus the s
   assert.deepEqual(seen(requests, cli.directory), seen(extensionRequests, extension.artifacts));
   const first = JSON.stringify(extensionRequests[0]);
   assert.match(first, /Project notes for Chungus/);
-  assert.match(first, /repo_read/);
   assert.match(first, /"reasoning":"medium"/);
   const patch = (directory: string) => readFile(join(directory, "attempts", "initial", "candidate", "change.patch"), "utf8");
   assert.equal(await patch(cli.directory), await patch(extension.artifacts));
@@ -167,9 +171,10 @@ test("chungus run works for every repository mode with no settings file", async 
   const scripts = {
     "pi-standard": [write(), reply("Done.")],
     "pi-single-budgeted": [write(), reply("Done."), reply("Reviewed; no change needed.")],
-    "pi-gvs5h": [reply({ plan: "Edit", tasks: ["Update README.md"] }), reply({ notes: "Short" }),
-      reply({ action: "continue", next: "Update README.md", tasks: ["Update README.md"] }), write(),
-      reply({ notes: "Updated", summary: "Rewrote README.md" }), reply({ action: "done", next: "", tasks: [] })],
+    "pi-gvs5h": [reply("### PLAN\nEdit.\n### TASKS\n- Update README.md"), reply("### NOTES\n- **README:** short\n### NEXT\n- Update README.md"),
+      reply("### STATUS\ncontinue\n### NEXT\nUpdate README.md\n### TASKS\n- [todo] Update README.md"), write(),
+      reply("### CODE\n```python\nprint(1)\n```\n### NOTES\n- **README:** updated\n### NEXT\nnone\n### STATUS\nsolved"),
+      reply("### STATUS\ndone\n### NEXT\n\n### TASKS\n- [done] Update README.md")],
     "pi-task-driven": [reply({ plan: "Edit", tasks: [{ id: "readme", description: "Update README.md", dependsOn: [] }] }), write(),
       reply({ status: "done", notes: "Updated", summary: "Rewrote README.md" })],
   };

@@ -20,8 +20,10 @@ def _number(value):
     return value if type(value) in (int, float) and value >= 0 else None
 
 
-def _json_lines(text):
-    for line in (text or "").splitlines():
+def json_lines(text):
+    """The JSON objects in a log of one event per line. Only "\n" ends a line: JSON.stringify leaves U+2028, U+2029 and
+    U+0085 unescaped inside strings, and str.splitlines would split an event on them."""
+    for line in (text or "").split("\n"):
         try:
             value = json.loads(line)
         except json.JSONDecodeError:
@@ -43,7 +45,7 @@ def pi_calls(text):
     if text is None:
         return None
     calls = []
-    for event in _json_lines(text):
+    for event in json_lines(text):
         message = event.get("message")
         if event.get("type") != "message_end" or not isinstance(message, dict) or message.get("role") != "assistant":
             continue
@@ -60,7 +62,7 @@ def chungus_calls(text):
     if text is None:
         return None
     calls, started, ended = [], {}, set()
-    for event in _json_lines(text):
+    for event in json_lines(text):
         if event.get("type") == "inference_start":
             started[event.get("id")] = event.get("role")
         elif event.get("type") == "inference_end":
@@ -76,7 +78,7 @@ def chungus_calls(text):
 def chungus_decisions(text):
     """How Chungus made each decision (by the decision model, from cache, or a fallback reason), or None if it made none."""
     by_reason, by_purpose = {}, {}
-    for event in _json_lines(text):
+    for event in json_lines(text):
         if event.get("type") != "decision":
             continue
         reason, purpose = str(event.get("reason")), str(event.get("purpose"))

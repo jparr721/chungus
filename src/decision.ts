@@ -2,10 +2,10 @@ import type { AssistantMessage, ClassifierContext, ClassifierResult, ModelCost, 
 import type { DecisionPolicy } from "./config.ts";
 import type { PiSession } from "./pi/session.ts";
 import { lexicalScores } from "./context.ts";
-import { PI_RECOVERY, withRecovery } from "./provider-recovery.ts";
+import { isTransientFailure, PI_RECOVERY, withRecovery } from "./provider-recovery.ts";
 import type { ProviderAttempt, ProviderRecovery } from "./provider-recovery.ts";
 import type { RunContext } from "./run.ts";
-import { UnsupportedRun } from "./run.ts";
+import { ProviderFailure, UnsupportedRun } from "./run.ts";
 import { sha256 } from "./storage/runs.ts";
 import { priceTokens } from "./usage.ts";
 import type { PriceRates, PriceSource } from "./usage.ts";
@@ -77,7 +77,7 @@ function classifierScores(reply: ClassifierResult, candidates: readonly Decision
 
 function chatScores(reply: AssistantMessage, candidates: readonly DecisionCandidate[]): DecisionScores | undefined {
   if (reply.stopReason !== "stop" || !Array.isArray(reply.content)) return;
-  const text = reply.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("").trim();
+  const text = replyText(reply).trim();
   try { return exactScores(JSON.parse(text) as unknown, candidates); }
   catch { return; }
 }
@@ -134,6 +134,11 @@ export function describeUsage(usage?: Usage, catalog?: ModelCost, price?: PriceR
 export function redactCredentials(text: string): string {
   return text.replace(/\b(sk|pk|rk)-[A-Za-z0-9_*.-]+/g, "$1-[redacted]")
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [redacted]").slice(0, 500);
+}
+
+/** An assistant message's text parts, untrimmed. */
+export function replyText(message: AssistantMessage): string {
+  return message.content.flatMap((content) => content.type === "text" ? [content.text] : []).join("");
 }
 
 export function describePiReply(message: AssistantMessage, catalogCost?: ModelCost, price?: PriceRates): Record<string, unknown> {
@@ -221,7 +226,9 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
           outcome = await ask(purpose, query, group, signal, countRequest, true);
         }
       }
-      if (outcome.kind === "failed") throw providerFailure(outcome.errorMessage);
+      // `ask` returns a transient failure only once its retries are spent (withRecovery).
+      if (outcome.kind === "failed") throw providerFailure(outcome.errorMessage,
+        isTransientFailure(outcome, (classifier ?? chat)?.contextWindow));
       if (!outcome.value) return fallback("invalid_response");
       Object.assign(merged, outcome.value);
     }
@@ -312,8 +319,9 @@ export function createDecisionRanker(host: PiSession, run: RunContext, policy: D
   }
 }
 
-function providerFailure(message?: string): Error {
-  return new Error(`Decision model request failed: ${message ? redactCredentials(message) : "no response"}`);
+function providerFailure(message: string | undefined, spent: boolean): Error {
+  const text = `Decision model request failed: ${message ? redactCredentials(message) : "no response"}`;
+  return spent ? new ProviderFailure(text) : new Error(text);
 }
 
 function chatSystemPrompt(purpose: DecisionPurpose): string {
