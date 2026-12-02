@@ -16,6 +16,7 @@ import {
   trimPython,
 } from "./parse.ts";
 import type { Task } from "./parse.ts";
+import { protocol } from "./protocol.ts";
 import {
   buildCodePrompt,
   cutoffRequest,
@@ -112,7 +113,7 @@ export async function runReference(input: ReferenceInput, ports: ReferencePorts)
   const signal = input.signal ?? new AbortController().signal;
   signal.throwIfAborted();
   const problem = getProblem(input);
-  const maxRounds = input.maxRounds ?? 10;
+  const maxRounds = input.maxRounds ?? protocol.maxRounds;
   if (!Number.isSafeInteger(maxRounds)) throw new TypeError("Reference maxRounds must be a safe integer");
 
   let finishReason: string | null = null;
@@ -208,9 +209,9 @@ export async function runReference(input: ReferenceInput, ports: ReferencePorts)
     }
     await mark(request.role);
     const next = parseBullets(sections.get("NEXT") ?? "").filter((item) => item.toLowerCase() !== "none");
-    const topic = crop(task?.desc ?? "finalize", 0, 80);
+    const topic = crop(task?.desc ?? "finalize", 0, protocol.summary.taskChars);
     let summary = "worker reported '" + (sections.get("STATUS") ?? "continue").toLowerCase() +
-      "' on: " + topic + ". " + crop(notes, 0, 200);
+      "' on: " + topic + ". " + crop(notes, 0, protocol.summary.notesChars);
     if (task !== null && finishReason === "length") {
       const cutoff = cutoffRequest(stripThink(text) || text, task.desc);
       const { text: digest } = await generate(cutoff);
@@ -219,7 +220,7 @@ export async function runReference(input: ReferenceInput, ports: ReferencePorts)
         topic + ". No complete solution was produced -- the approach was " +
         "too long to finish in one call, so prefer a simpler or different approach " +
         "next. Summary of its partial thinking: " +
-        crop(stripThink(digest) || "(the cut-off attempt could not be summarized)", 0, 500);
+        crop(stripThink(digest) || "(the cut-off attempt could not be summarized)", 0, protocol.cutoff.digestChars);
     }
     return { next, summary, wrote: Boolean(code) };
   }

@@ -1,4 +1,5 @@
 import { crop } from "./parse.ts";
+import { protocol } from "./protocol.ts";
 import type { Task } from "./parse.ts";
 import type { ReferenceInput, ReferenceRequest, ReferenceRole } from "./types.ts";
 
@@ -104,9 +105,10 @@ export function buildCodePrompt({ questionContent, starterCode }: {
 }
 
 export function useStrictFormat(input: Pick<ReferenceInput, "model" | "strictFormat">): boolean {
-  const format = input.strictFormat ?? "auto";
+  const format = input.strictFormat ?? protocol.strictFormat.default;
+  const model = (input.model ?? "").toLowerCase();
   return format === true || format === "1" ||
-    (format === "auto" && /muse|glimmer/.test((input.model ?? "").toLowerCase()));
+    (format === "auto" && protocol.strictFormat.modelSubstrings.some((name) => model.includes(name)));
 }
 
 export function singleRequest(problem: string): ReferenceRequest {
@@ -160,8 +162,9 @@ export function workerRequest({ problem, plan, notes, solution, task }: {
 }
 
 export function cutoffRequest(attempt: string, task: string): ReferenceRequest {
-  const snippet = [...attempt].length <= 9000
+  const { fullChars, headChars, tailChars } = protocol.cutoff;
+  const snippet = [...attempt].length <= fullChars
     ? attempt
-    : crop(attempt, 0, 3500) + "\n...[middle omitted]...\n" + crop(attempt, -5500);
+    : crop(attempt, 0, headChars) + "\n...[middle omitted]...\n" + crop(attempt, -tailChars);
   return request("cutoff_summary", CUTOFF_SYSTEM, "TASK: " + task + "\n\nCUT-OFF ATTEMPT:\n" + snippet, 0.2);
 }

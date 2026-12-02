@@ -59,6 +59,36 @@ test("the oracle fixture was generated from the upstream commit pinned in the ma
   assert.deepEqual(oracle.sourceSha256, manifest.gvs5h.sha256);
 });
 
+test("the protocol limits are data and equal the upstream defaults", () => {
+  const protocol = readJson("../src/reference/gvs5h-v2.json") as Record<string, unknown>;
+  assert.equal(protocol.maxRounds, oracle.defaults.MAX_ITERS);
+  assert.equal(protocol.maxTasks, oracle.defaults.MAX_TASKS);
+  assert.equal(protocol.maxPlanChars, oracle.defaults.MAX_PLAN_CHARS);
+  assert.equal(protocol.maxNotesChars, 2 * Number(oracle.defaults.MAX_PLAN_CHARS));
+  assert.deepEqual(protocol.strictFormat, { default: oracle.defaults.STRICT_FORMAT, modelSubstrings: ["muse", "glimmer"] });
+});
+
+test("an unset round budget runs the protocol's number of worker rounds", async () => {
+  const protocol = readJson("../src/reference/gvs5h-v2.json") as { maxRounds: number };
+  let assignment = 0;
+  const roles: string[] = [];
+  const result = await runReference({ mode: "gvs5h-v2", problem: "Print one." }, {
+    async generate(request) {
+      roles.push(request.role);
+      if (request.role !== "primary_manage") return { text: "### CODE\n```python\nprint(1)\n```" };
+      assignment += 1;
+      return { text: "### STATUS\ncontinue\n### NEXT\nTask " + assignment };
+    },
+    async verify() {
+      assert.fail("no public samples were supplied");
+    },
+  });
+  assert.equal(result.rounds, protocol.maxRounds);
+  assert.equal(result.reason, "round_limit");
+  assert.equal(roles.filter((role) => role.startsWith("worker:")).length, protocol.maxRounds);
+  assert.equal(roles.at(-1), "finalize");
+});
+
 for (const fixture of oracle.cases) {
   test("upstream GVS5H parity / " + fixture.id, async () => {
     const { expected, mode, model, maxRounds, strictFormat, task } = fixture;
