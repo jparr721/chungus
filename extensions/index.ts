@@ -260,7 +260,8 @@ export default function chungus(pi: ExtensionAPI, dependencies: {
           "For the readiness review (data only, no model calls), run /chungus benchmark review [DIR] [--settings FILE].\n" +
           "For a repository task, run /chungus TASK, or /chungus --mode MODE --config FILE -- TASK.\n" +
           "Without a settings file (--config, $CHUNGUS_CONFIG or .chungus.json) Chungus may edit any file and runs no checks.\n" +
-          "For a reference task, run /chungus --mode gvs5h-v2 --task-file FILE.", "info");
+          "For a programming problem, put Chungus's configs/paper-lcb-gvs5h.json settings plus output checks for the problem's " +
+          "samples in .chungus.json in its Git folder, then run /chungus --task-file FILE there.", "info");
         return;
       }
       starting = true;
