@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentEvent, AgentInitialState, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { clampThinkingLevel, getSupportedThinkingLevels, retryDelayMs } from "@earendil-works/pi-ai";
-import type { Api, AssistantMessageEventStream, Context, Model } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessageEventStream, Context, Model, StopReason } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import type { ModelPolicy, ModelSpec } from "../config.ts";
 import { estimateRequestTokens, fitContextWindow } from "../context.ts";
@@ -56,14 +56,22 @@ export interface RoleSessionInput {
   readonly signal: AbortSignal;
   readonly projectContext?: (context: Context, signal: AbortSignal) => Context | Promise<Context>;
   readonly thinkingLevel?: ThinkingLevel;
-  /** Sampling temperature sent to the provider. Unset sends none: the provider default. */
+  /** Sampling temperature requested from Pi; the provider adapter may drop it (e.g. Anthropic with thinking). */
   readonly temperature?: number;
+}
+
+/** How a finished reply ended. Any other stop reason (error, aborted, deferred, pending) is not a settled reply. */
+export type SettledStopReason = Extract<StopReason, "stop" | "length" | "toolUse">;
+
+function settled(reason: StopReason): reason is SettledStopReason {
+  return reason === "stop" || reason === "length" || reason === "toolUse";
 }
 
 export interface RoleReply {
   /** The final assistant message's text parts, untrimmed. */
   readonly text: string;
-  readonly stopReason: "stop" | "length" | "toolUse";
+  /** `stop`: the model finished; `length`: cut off by the output limit; `toolUse`: the loop ended on a tool call. */
+  readonly stopReason: SettledStopReason;
 }
 
 export type RunRole = (input: RoleSessionInput) => Promise<RoleReply>;
@@ -122,7 +130,7 @@ export class RoleSessionRecorder {
     this.#role = role;
   }
 
-  async start(offered: { provider: string; model: string; thinkingLevel: ThinkingLevel; temperature: number | null; systemPrompt: string;
+  async start(offered: { provider: string; model: string; thinkingLevel: ThinkingLevel; temperature?: number; systemPrompt: string;
     prompt: string; tools: readonly RoleTools[number][] }): Promise<void> {
     await this.#safely("role_session_start", async () => {
       const { systemPrompt, prompt, tools, ...model } = offered;
@@ -200,6 +208,9 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
       ...input.instructions,
     ].map(portable).join("\n\n");
     const prompt = portable(input.prompt);
+    // A role without a temperature requests none, and no record carries one: the provider default applies.
+    const temperature = input.temperature === undefined ? {} : { temperature: input.temperature };
+    const requestedTemperature = input.temperature === undefined ? {} : { requestedTemperature: input.temperature };
     const recorder = new RoleSessionRecorder(run.store, input.role);
     let settlement = Promise.resolve();
     let dispatchFailure: { error: unknown } | undefined;
@@ -245,8 +256,7 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
           settlement = run.dispatch(input.role, async () => {
             signal.throwIfAborted();
             try {
-              const stream = selected.stream(model, projected, { ...options, signal,
-                ...(input.temperature === undefined ? {} : { temperature: input.temperature }),
+              const stream = selected.stream(model, projected, { ...options, signal, ...temperature,
                 ...(disableRetries || input.projectContext ? { maxRetries: 0 } : {}),
                 ...(changed ? { disableContinuation: true } : {}) });
               resolve(stream);
@@ -257,10 +267,10 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
               throw new Error(`Pi model request failed${detail}`);
             }
           }, (message) => ({ ...describePiReply(message, model.cost), requestedThinkingLevel: selected.thinkingLevel,
-            ...(input.temperature === undefined ? {} : { temperature: input.temperature }),
-            // A failed provider stream with no usage receipt is infrastructure,
-            // not a successfully graded model budget cutoff.
-            transportFailure: message.stopReason === "error" || message.stopReason === "aborted" })).then(() => {}, (error: unknown) => {
+            ...requestedTemperature,
+            // A provider stream that did not settle (failed, aborted, or deferred and never resolved) is
+            // infrastructure, not a successfully graded model budget cutoff.
+            transportFailure: !settled(message.stopReason) })).then(() => {}, (error: unknown) => {
             dispatchFailure = { error };
             reject(error);
           });
@@ -273,7 +283,7 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
     let failure: { error: unknown } | undefined;
     try {
       await recorder.start({ provider: selected.model.provider, model: selected.model.id, thinkingLevel: selected.thinkingLevel,
-        temperature: input.temperature ?? null, systemPrompt, prompt, tools: input.tools });
+        ...temperature, systemPrompt, prompt, tools: input.tools });
       roleSignal.throwIfAborted();
       await agent.prompt(prompt);
       await settlement;
@@ -298,11 +308,11 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
       }
       roleSignal.throwIfAborted();
       const reply = agent.state.messages.findLast((message) => message.role === "assistant");
-      // Only a finished reply counts: an error, an abort, or a deferred or pending reply the Agent never resolved does not.
-      if (reply?.role !== "assistant" || (reply.stopReason !== "stop" && reply.stopReason !== "length" && reply.stopReason !== "toolUse")) {
-        // Keep the provider's own explanation (e.g. a 401 or a blocked connection) for diagnosis.
+      if (reply?.role !== "assistant" || !settled(reply.stopReason)) {
+        // Keep the stop reason and the provider's own explanation (e.g. a 401 or a blocked connection) for diagnosis.
+        const reason = reply?.role === "assistant" ? ` (stopReason: ${reply.stopReason})` : "";
         const detail = reply?.role === "assistant" && reply.errorMessage ? `: ${redactCredentials(reply.errorMessage)}` : "";
-        throw new Error(`Pi role did not settle with a usable response${detail}`);
+        throw new Error(`Pi role did not settle with a usable response${reason}${detail}`);
       }
       return { text: reply.content.flatMap((content) => content.type === "text" ? [content.text] : []).join(""),
         stopReason: reply.stopReason };

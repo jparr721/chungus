@@ -54,8 +54,8 @@ test("a role without tools sees exactly its system prompt; temperature reaches t
   assert.equal(seen[0]!.options?.temperature, 0.3);
   assert.equal(systemText(seen[0]!.context), "Paper system.");
   const { session, receipts } = await recorded(outcome.directory);
-  assert.equal(session.temperature, 0.3, "the role session records the temperature it sent");
-  assert.deepEqual(receipts.map(({ temperature }) => temperature), [0.3], "every request receipt records the temperature");
+  assert.equal(session.temperature, 0.3, "the role session records the temperature it requested");
+  assert.deepEqual(receipts.map(({ requestedTemperature }) => requestedTemperature), [0.3], "every request receipt records the requested temperature");
 });
 
 test("without a temperature none is sent; a role with tools keeps the repository instructions", async (t) => {
@@ -71,9 +71,9 @@ test("without a temperature none is sent; a role with tools keeps the repository
   assert.equal(seen[0]!.options && "temperature" in seen[0]!.options, false);
   assert.match(systemText(seen[0]!.context), /Use the supplied repository tools and checkout-relative paths/);
   const { session, receipts } = await recorded(outcome.directory);
-  assert.equal(session.temperature, null, "no temperature is recorded as none sent");
+  assert.equal("temperature" in session, false, "no temperature requested, none recorded");
   assert.equal(receipts.length, 1);
-  assert.equal("temperature" in receipts[0]!, false);
+  assert.equal("requestedTemperature" in receipts[0]!, false);
 });
 
 test("a reply that never settled (deferred) is not returned as the role's answer", async (t) => {
@@ -83,5 +83,16 @@ test("a reply that never settled (deferred) is not returned as the role's answer
     createPiRoleRunner(pi, context)({ role: "standard", cwd: output, prompt: "Go", instructions: [], tools: [], signal: context.signal }));
   const outcome = await run.result;
   assert.equal(outcome.state, "infra_error", JSON.stringify(outcome.summary));
-  assert.match(String((outcome.summary as { reason: string }).reason), /did not settle with a usable response/);
+  assert.match(String((outcome.summary as { reason: string }).reason), /did not settle with a usable response \(stopReason: deferred\)/);
+});
+
+test("a reply that never settled is a transport failure, never a budget stop", async (t) => {
+  const { faux, pi, output } = await setup(t);
+  faux.setResponses([fauxAssistantMessage("not yet ".repeat(50), { stopReason: "deferred" })]);
+  const run = await startRun("pi-standard", parseConfig({ output, maxTokens: 1 }), {}, async (context) =>
+    createPiRoleRunner(pi, context)({ role: "standard", cwd: output, prompt: "Go", instructions: [], tools: [], signal: context.signal }));
+  const outcome = await run.result;
+  assert.equal(outcome.state, "infra_error", JSON.stringify(outcome.summary));
+  const { receipts } = await recorded(outcome.directory);
+  assert.deepEqual(receipts.map(({ transportFailure }) => transportFailure), [true]);
 });
