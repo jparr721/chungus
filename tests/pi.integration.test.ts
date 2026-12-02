@@ -55,7 +55,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   faux.setResponses([record(toolReply("first")), record(toolReply("second")), record(fauxAssistantMessage("finished"))]);
   const run = await startRun("pi-task-driven", parseConfig({ output, maxCalls: 5 }), {}, async (context) => {
     const runner = createPiRoleRunner(host, context, models, true);
-    return (await runner({ role: "worker:1", cwd: output, prompt: "Use the fixture", instructions: ["Keep this instruction"], tools,
+    return (await runner({ role: "worker:1", prompt: "Use the fixture", instructions: ["Keep this instruction"], tools,
       signal: context.signal, projectContext: (request) => {
         originals.push(request.messages.flatMap((message) => message.role === "toolResult"
           ? message.content.flatMap((part) => part.type === "text" ? [part.text] : []) : []));
@@ -82,7 +82,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
 
   // Agent's lifecycle may translate stream failures into messages; the original gate must survive.
   const blocked = await startRun("pi-task-driven", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner(host, context)({ role: "planner", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+    createPiRoleRunner(host, context)({ role: "planner", prompt: "Fixture", instructions: [], tools: [],
       signal: context.signal, projectContext: () => { throw new BudgetExhausted("projection budget fixture"); } }));
   assert.equal((await blocked.result).state, "budget_exhausted");
   assert.equal(faux.state.callCount, 3);
@@ -91,7 +91,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   let executed = 0;
   faux.setResponses([toolReply("over-budget")]);
   const overBudget = await startRun("pi-task-driven", parseConfig({ output, maxTokens: 1 }), {}, async (context) =>
-    createPiRoleRunner(host, context)({ role: "worker", cwd: output, prompt: "Read the fixture only if admitted", instructions: [],
+    createPiRoleRunner(host, context)({ role: "worker", prompt: "Read the fixture only if admitted", instructions: [],
       tools: [{ ...tools[0]!, execute: async () => { executed++; return { content: [{ type: "text", text: "unexpected" }], details: {} }; } }], signal: context.signal }));
   assert.equal((await overBudget.result).state, "budget_exhausted");
   assert.equal(executed, 0);
@@ -100,7 +100,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   // exhaustion (which would permit a model failure grade from a partial run).
   faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "offline fixture provider failure" })]);
   const providerFailure = await startRun("pi-standard", parseConfig({ output, maxTokens: 10, maxCostUsd: 0.01 }), {}, async (context) =>
-    createPiRoleRunner(host, context, undefined, true)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+    createPiRoleRunner(host, context, undefined, true)({ role: "standard", prompt: "Fixture", instructions: [], tools: [],
       signal: context.signal }));
   assert.equal((await providerFailure.result).state, "infra_error", "a non-retryable provider error is not a provider failure");
 
@@ -113,7 +113,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     retrySeen.push(structuredClone(context.messages)); return reply; };
   faux.setResponses([recordRetry(throttled()), recordRetry(fauxAssistantMessage("recovered"))]);
   const recovered = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-    (await createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+    (await createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", prompt: "Fixture", instructions: [], tools: [],
       signal: context.signal })).text.trim());
   const recoveredResult = await recovered.result;
   assert.equal(recoveredResult.state, "completed", JSON.stringify(recoveredResult.summary));
@@ -127,7 +127,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   faux.setResponses([throttled(), throttled(), throttled(), throttled(), fauxAssistantMessage("never reached")]);
   const callsBefore = faux.state.callCount;
   const exhausted = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+    createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", prompt: "Fixture", instructions: [], tools: [],
       signal: context.signal }));
   assert.equal((await exhausted.result).state, "provider_error", "a transient failure whose retries ran out is a provider failure");
   assert.equal(faux.state.callCount - callsBefore, 4, "one request and three retries, like standalone Pi");
@@ -137,7 +137,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     fauxAssistantMessage("", { stopReason: "error", errorMessage: "401 Unauthorized" }), fauxAssistantMessage("never reached")]);
   const mixedBefore = faux.state.callCount;
   const mixed = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+    createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", prompt: "Fixture", instructions: [], tools: [],
       signal: context.signal }));
   assert.equal((await mixed.result).state, "infra_error", "a non-retryable last reply after retries is not a provider failure");
   assert.equal(faux.state.callCount - mixedBefore, 4);
@@ -148,7 +148,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   faux.setResponses([() => { setTimeout(() => cancelWaiting(), 200); return throttled(); }, fauxAssistantMessage("never reached")]);
   const waitingBefore = faux.state.callCount;
   const waiting = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner(host, context, undefined, true, slow)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
+    createPiRoleRunner(host, context, undefined, true, slow)({ role: "standard", prompt: "Fixture", instructions: [], tools: [],
       signal: context.signal }));
   cancelWaiting = () => waiting.cancel();
   assert.equal((await waiting.result).state, "cancelled");
@@ -278,7 +278,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     .concat(windowReply(fauxAssistantMessage("read everything"))));
   const windowRun = await startRun("pi-task-driven", parseConfig({ output }), {}, async (context) => {
     const runner = createPiRoleRunner(host, context, { roles: { worker: { provider, id: "small-window" } } }, true);
-    return runner({ role: "worker:1", cwd: output, prompt: "Read the files", instructions: [], tools: bigTools, signal: context.signal });
+    return runner({ role: "worker:1", prompt: "Read the files", instructions: [], tools: bigTools, signal: context.signal });
   });
   const windowResult = await windowRun.result;
   assert.equal(windowResult.state, "completed", JSON.stringify(windowResult.summary));

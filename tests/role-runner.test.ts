@@ -46,7 +46,7 @@ test("a role without tools sees exactly its system prompt; temperature reaches t
   const seen: { context: Context; options: SimpleStreamOptions | undefined }[] = [];
   faux.setResponses([(context, options) => { seen.push({ context, options }); return fauxAssistantMessage("  partial\n", { stopReason: "length" }); }]);
   const input = (signal: AbortSignal): RoleSessionInput =>
-    ({ role: "worker:1", cwd: output, prompt: "Solve", systemPrompt: "Paper system.", instructions: [], tools: [], signal, temperature: 0.3 });
+    ({ role: "worker:1", prompt: "Solve", systemPrompt: "Paper system.", instructions: [], tools: [], signal, temperature: 0.3 });
   const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) => createPiRoleRunner(pi, context)(input(context.signal)));
   const outcome = await run.result;
   assert.equal(outcome.state, "completed", JSON.stringify(outcome.summary));
@@ -58,13 +58,30 @@ test("a role without tools sees exactly its system prompt; temperature reaches t
   assert.deepEqual(receipts.map(({ requestedTemperature }) => requestedTemperature), [0.3], "every request receipt records the requested temperature");
 });
 
+// A checkout's folder is often named after its project (/ruff holds crates/ruff_linter): its name in the task, patch or
+// notes is the project's own text, and a role reads it exactly as written.
+test("a role's prompts reach the model unchanged, even where they name the checkout's folder", async (t) => {
+  const { faux, pi, output } = await setup(t);
+  const seen: Context[] = [];
+  faux.setResponses([(context) => { seen.push(context); return fauxAssistantMessage("done"); }]);
+  const prompt = `Fix ${output}/crates${output}_linter/src/lib.rs`;
+  const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
+    createPiRoleRunner(pi, context)({ role: "worker:1", prompt, systemPrompt: `Work in ${output}.`, instructions: [],
+      tools: [], signal: context.signal }));
+  const outcome = await run.result;
+  assert.equal(outcome.state, "completed", JSON.stringify(outcome.summary));
+  assert.equal(systemText(seen[0]!), `Work in ${output}.`);
+  assert.equal(seen[0]!.messages.filter((message) => message.role === "user").map((message) =>
+    typeof message.content === "string" ? message.content : message.content.map((part) => part.type === "text" ? part.text : "").join("")).join(""), prompt);
+});
+
 test("without a temperature none is sent; a role with tools sees exactly its system prompt and the project's instructions", async (t) => {
   const { faux, pi, output } = await setup(t);
   const seen: { context: Context; options: SimpleStreamOptions | undefined }[] = [];
   faux.setResponses([(context, options) => { seen.push({ context, options }); return fauxAssistantMessage("done"); }]);
   const tools = [noopTool];
   const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner(pi, context)({ role: "standard", cwd: output, prompt: "Go", systemPrompt: "Edit.", instructions: ["Project note."],
+    createPiRoleRunner(pi, context)({ role: "standard", prompt: "Go", systemPrompt: "Edit.", instructions: ["Project note."],
       tools, signal: context.signal }));
   const outcome = await run.result;
   assert.equal(outcome.state, "completed", JSON.stringify(outcome.summary));
@@ -82,7 +99,7 @@ test("a reply that never settled (deferred) is not returned as the role's answer
   const { faux, pi, output } = await setup(t);
   faux.setResponses([fauxAssistantMessage("not yet", { stopReason: "deferred" })]);
   const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner(pi, context)({ role: "standard", cwd: output, prompt: "Go", instructions: [], tools: [], signal: context.signal }));
+    createPiRoleRunner(pi, context)({ role: "standard", prompt: "Go", instructions: [], tools: [], signal: context.signal }));
   const outcome = await run.result;
   assert.equal(outcome.state, "infra_error", JSON.stringify(outcome.summary));
   assert.match(String((outcome.summary as { reason: string }).reason), /did not settle with a usable response \(stopReason: deferred\)/);
@@ -92,7 +109,7 @@ test("a reply that never settled is a transport failure, never a budget stop", a
   const { faux, pi, output } = await setup(t);
   faux.setResponses([fauxAssistantMessage("not yet ".repeat(50), { stopReason: "deferred" })]);
   const run = await startRun("pi-standard", parseConfig({ output, maxTokens: 1 }), {}, async (context) =>
-    createPiRoleRunner(pi, context)({ role: "standard", cwd: output, prompt: "Go", instructions: [], tools: [], signal: context.signal }));
+    createPiRoleRunner(pi, context)({ role: "standard", prompt: "Go", instructions: [], tools: [], signal: context.signal }));
   const outcome = await run.result;
   assert.equal(outcome.state, "infra_error", JSON.stringify(outcome.summary));
   const { receipts } = await recorded(outcome.directory);
@@ -113,7 +130,7 @@ test("a role's reply is saved untrimmed in the run folder under a file-safe name
   const { faux, pi, output } = await setup(t);
   faux.setResponses([fauxAssistantMessage("  partial\n", { stopReason: "length" })]);
   const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner(pi, context)({ role: "standard:repair-2", cwd: output, prompt: "Go", instructions: [], tools: [], signal: context.signal }));
+    createPiRoleRunner(pi, context)({ role: "standard:repair-2", prompt: "Go", instructions: [], tools: [], signal: context.signal }));
   const outcome = await run.result;
   assert.equal(outcome.state, "completed", JSON.stringify(outcome.summary));
   const { receipts } = await recorded(outcome.directory);
@@ -125,7 +142,7 @@ test("a reply that did not settle is saved too when it has text", async (t) => {
   const { faux, pi, output } = await setup(t);
   faux.setResponses([fauxAssistantMessage("not yet", { stopReason: "deferred" })]);
   const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner(pi, context)({ role: "standard", cwd: output, prompt: "Go", instructions: [], tools: [], signal: context.signal }));
+    createPiRoleRunner(pi, context)({ role: "standard", prompt: "Go", instructions: [], tools: [], signal: context.signal }));
   const outcome = await run.result;
   assert.equal(outcome.state, "infra_error", JSON.stringify(outcome.summary));
   const { receipts } = await recorded(outcome.directory);
@@ -152,7 +169,7 @@ test("a request cancelled mid-reply still saves the text it got", async (t) => {
     return events;
   };
   const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner({ ...pi, stream }, context)({ role: "standard", cwd: output, prompt: "Go", instructions: [], tools: [], signal: context.signal }));
+    createPiRoleRunner({ ...pi, stream }, context)({ role: "standard", prompt: "Go", instructions: [], tools: [], signal: context.signal }));
   handle = run;
   started();
   const outcome = await run.result;
@@ -164,7 +181,7 @@ test("a reply without text creates no file and its receipt has no replyPath", as
   const { faux, pi, output } = await setup(t);
   faux.setResponses([fauxAssistantMessage("")]);
   const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner(pi, context)({ role: "standard", cwd: output, prompt: "Go", instructions: [], tools: [], signal: context.signal }));
+    createPiRoleRunner(pi, context)({ role: "standard", prompt: "Go", instructions: [], tools: [], signal: context.signal }));
   const outcome = await run.result;
   assert.equal(outcome.state, "completed", JSON.stringify(outcome.summary));
   assert.deepEqual(outcome.summary, { text: "", stopReason: "stop" });
@@ -180,7 +197,7 @@ test("a reply that cannot be saved fails the run with a plain message", async (t
   const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) => {
     // A file where the replies folder belongs: saving any reply must fail.
     await writeFile(join(context.store.directory, "replies"), "");
-    return createPiRoleRunner(pi, context)({ role: "standard", cwd: output, prompt: "Go", instructions: [], tools: [], signal: context.signal });
+    return createPiRoleRunner(pi, context)({ role: "standard", prompt: "Go", instructions: [], tools: [], signal: context.signal });
   });
   const outcome = await run.result;
   assert.equal(outcome.state, "infra_error", JSON.stringify(outcome.summary));

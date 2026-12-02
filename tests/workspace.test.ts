@@ -147,6 +147,15 @@ test("versions hold the folder's exact bytes, whatever the repository's attribut
   assert.deepEqual(await gitDirectory(source), before);
 });
 
+test("an empty path lists the whole checkout and a folder may end in a slash, as with Pi's ls; \"/\" stays refused", async t => {
+  const { source, store } = await project(t, { "top.txt": "top\n", "src/value.txt": "value\n", "src/deep/other.txt": "other\n" });
+  const workspace = await openRepository(await resolveRepository(source), store, { allowedPaths: [WHOLE_REPOSITORY], protectedPaths: [] });
+  assert.deepEqual(visible(await workspace.list("")), visible(await workspace.list()));
+  assert.deepEqual(await workspace.list("src/"), ["src/deep/other.txt", "src/value.txt"]);
+  assert.deepEqual(await workspace.list("src/deep/"), ["src/deep/other.txt"]);
+  await assert.rejects(workspace.list("/"), /traversal/);
+});
+
 test("paths that traverse, leave the folder through a symlink, or collide by case or Unicode are refused", async t => {
   const { root, source, store } = await project(t, { "src/value.txt": "original\n" });
   const outside = join(root, "outside");

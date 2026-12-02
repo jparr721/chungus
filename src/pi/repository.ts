@@ -334,7 +334,7 @@ async function runRepository(mode: Mode, context: RunContext, source: Repository
       // prompts are Chungus's own.
       const base = own?.systemPrompt ?? systemPrompt ?? defaultSystemPrompt;
       const system = tools.length && !exactPrompts[mode] ? `${base}\n\n${toolsInstruction}` : base;
-      const reply = await runRole({ role, cwd: workspace.directory, prompt, instructions, tools, signal,
+      const reply = await runRole({ role, prompt, instructions, tools, signal,
         systemPrompt: system, projectContext, thinkingLevel, ...(chosen === undefined ? {} : { temperature: chosen }),
         ...(leftOut ? { temperatureLeftOut: "reasoning model" as const } : {}) });
       signal.throwIfAborted();

@@ -35,9 +35,10 @@ test("chungus-gorilla runs the paper's roles: advisors without tools at the pape
   assert.equal(run.requests[0]!.system, protocol.prompts.plan);
   assert.equal(run.requests[1]!.system, protocol.prompts.ideation);
   assert.equal(run.requests[2]!.system, protocol.prompts.manage);
-  // A worker with file tools is told to make its changes with them, and is asked for no CODE section.
+  // A worker with file tools makes its code changes with them and is asked for no CODE section; its notes go only in its
+  // reply, as in the paper, never in a file in the repository.
   assert.ok(run.requests[3]!.tools.includes("repo_write"));
-  assert.match(workerSystem, /Make ALL your changes by editing files with your tools, not in your reply\./);
+  assert.match(workerSystem, /Make ALL your code changes by editing files with your tools, not in your reply\. The notes are not a file in the repository: write them only in your reply's NOTES section\./);
   assert.doesNotMatch(workerSystem, /### CODE/);
   assert.equal(run.requests[3]!.system, workerSystem);
   assert.equal(run.requests[4]!.system, workerSystem);

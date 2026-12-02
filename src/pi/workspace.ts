@@ -726,7 +726,9 @@ export async function openRepository(
       });
     },
     async list(path) {
-      const name = path === undefined || path === "." ? undefined : readPath(path);
+      // As with Pi's ls: no path, "" and "." are the checkout's top folder, and a folder may end in "/".
+      const folder = path !== undefined && path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
+      const name = !folder || folder === "." ? undefined : readPath(folder);
       return serial(async () => [...(await snapshot()).entries.keys(),
         ...(name === undefined || containsPath(".git", name) ? await metadataFiles() : [])]
         .filter((file) => !access.isProtected(file) && (name === undefined || containsPath(name, file))).sort());

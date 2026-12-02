@@ -50,7 +50,6 @@ export function sessionForRole(host: PiSession, models: ModelPolicy | undefined,
 
 export interface RoleSessionInput {
   readonly role: string;
-  readonly cwd: string;
   readonly prompt: string;
   /** The role's system prompt, sent as given; the project's instructions follow it. */
   readonly systemPrompt?: string;
@@ -204,9 +203,8 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
     const roleSession = sessionForRole(host, models, input.role);
     const selected = input.thinkingLevel ? resolvePiSession(roleSession, { provider: roleSession.model.provider,
       id: roleSession.model.id, thinkingLevel: input.thinkingLevel }) : roleSession;
-    const portable = (value: string) => value.replaceAll(input.cwd, "/workspace");
-    const systemPrompt = [...(input.systemPrompt === undefined ? [] : [input.systemPrompt]), ...input.instructions].map(portable).join("\n\n");
-    const prompt = portable(input.prompt);
+    const systemPrompt = [...(input.systemPrompt === undefined ? [] : [input.systemPrompt]), ...input.instructions].join("\n\n");
+    const prompt = input.prompt;
     // A role without a temperature requests none, and no record carries one: the provider default applies.
     const temperature = input.temperature === undefined ? {} : { temperature: input.temperature };
     const requestedTemperature = input.temperature === undefined ? {} : { requestedTemperature: input.temperature };

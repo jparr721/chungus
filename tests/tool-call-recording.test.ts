@@ -128,7 +128,7 @@ test("a role session records every tool call: arguments, timing, outcome and the
   ];
   const requests = script(faux, replies);
   const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner(pi, context)({ role: "worker:1", cwd: output, prompt: "Read the notes", instructions: ["Fixture instruction"],
+    createPiRoleRunner(pi, context)({ role: "worker:1", prompt: "Read the notes", instructions: ["Fixture instruction"],
       tools, signal: context.signal }));
   const result = await run.result;
   assert.equal(result.state, "completed", JSON.stringify(result.summary));
@@ -181,7 +181,7 @@ test("recording changes nothing the model sees: requests and replies are byte-id
     const output = await temporary(t, "chungus-tool-identity-");
     const requests = script(faux, replies());
     const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-      createPiRoleRunner(pi, context)({ role: "standard", cwd: output, prompt: `Work in ${output}`, instructions: [], tools, signal: context.signal }));
+      createPiRoleRunner(pi, context)({ role: "standard", prompt: "Work in the checkout", instructions: [], tools, signal: context.signal }));
     const result = await run.result;
     return { requests, result, recorded: recorded(await events(result.directory)) };
   }
@@ -204,7 +204,7 @@ test("a recording failure is recorded and never reaches the model or changes the
     const output = await temporary(t, "chungus-tool-failure-");
     const requests = script(faux, [toolUse(fauxToolCall("read_note", {}, { id: "c1" })), fauxAssistantMessage("done")]);
     const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-      createPiRoleRunner(pi, context)({ role: "standard", cwd: output, prompt: "Read", instructions: [], tools, signal: context.signal }));
+      createPiRoleRunner(pi, context)({ role: "standard", prompt: "Read", instructions: [], tools, signal: context.signal }));
     const result = await run.result;
     return { requests, result, all: await events(result.directory) };
   }
@@ -228,7 +228,7 @@ test("a request that withholds a recorded tool result from the model names the c
     execute: async (id) => ({ content: [{ type: "text", text: `${id} ` + "y".repeat(40_000) }], details: undefined }) }];
   const requests = script(faux, ["w1", "w2", "w3"].map((id) => toolUse(fauxToolCall("big_read", {}, { id }))).concat(fauxAssistantMessage("read")));
   const run = await startRun("pi-task-driven", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner(pi, context, { roles: { worker: { provider, id: "small-window" } } })({ role: "worker:1", cwd: output,
+    createPiRoleRunner(pi, context, { roles: { worker: { provider, id: "small-window" } } })({ role: "worker:1",
       prompt: "Read the files", instructions: [], tools, signal: context.signal }));
   const result = await run.result;
   assert.equal(result.state, "completed", JSON.stringify(result.summary));
