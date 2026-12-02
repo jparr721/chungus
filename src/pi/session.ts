@@ -4,6 +4,7 @@ import type { AgentEvent, AgentInitialState, ThinkingLevel } from "@earendil-wor
 import { clampThinkingLevel, getSupportedThinkingLevels, retryDelayMs } from "@earendil-works/pi-ai";
 import type { Api, AssistantMessageEventStream, Context, Model, StopReason } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { forRole } from "../config.ts";
 import type { ModelPolicy, ModelSpec } from "../config.ts";
 import { estimateRequestTokens, fitContextWindow } from "../context.ts";
 import { describePiReply, redactCredentials } from "../decision.ts";
@@ -42,7 +43,7 @@ export function resolvePiSession(host: PiSession, spec?: ModelSpec): PiSession {
 }
 
 export function sessionForRole(host: PiSession, models: ModelPolicy | undefined, role: string): PiSession {
-  const spec = models?.roles?.[role] ?? models?.roles?.[role.split(":", 1)[0]!] ?? models?.default;
+  const spec = forRole(models?.roles, role) ?? models?.default;
   return resolvePiSession(host, spec);
 }
 

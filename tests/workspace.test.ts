@@ -317,21 +317,22 @@ test("large frozen artifacts use streaming hashes with no default size ceiling",
 
 test("one access policy: allowed containment, protected reads, protected writes in both directions, case-folded", () => {
   const access = accessPolicy({ allowedPaths: ["src", "docs/guide.md"], protectedPaths: ["src/Secrets", "tests"] });
-  assert.equal(access.isAllowed("src/a.ts"), true);
-  assert.equal(access.isAllowed("src"), true);
-  assert.equal(access.isAllowed("srcx/a.ts"), false, "a sibling with a common prefix is not inside");
-  assert.equal(access.isAllowed("docs/guide.md"), true);
-  assert.equal(access.isAllowed("docs/other.md"), false);
+  const outside = /The repository path is outside the write policy/, protectedPath = /The repository path is protected/;
+  assert.equal(access.writable("src/a.ts"), "src/a.ts");
+  assert.equal(accessPolicy({ allowedPaths: ["src"], protectedPaths: [] }).writable("src"), "src", "an allowed path itself is inside");
+  assert.throws(() => access.writable("srcx/a.ts"), outside, "a sibling with a common prefix is not inside");
+  assert.equal(access.writable("docs/guide.md"), "docs/guide.md");
+  assert.throws(() => access.writable("docs/other.md"), outside);
   assert.equal(access.isProtected("src/secrets/key.txt"), true, "inside a protected path, compared case-insensitively");
   assert.equal(access.isProtected("SRC/ＳＥＣＲＥＴＳ/key.txt"), true, "compatibility forms fold too");
   assert.equal(access.isProtected("src"), false, "reads and listings of a parent stay possible");
-  assert.equal(access.touchesProtected("src"), true, "but a write to a path containing a protected path is refused");
-  assert.equal(access.touchesProtected("src/secrets/key.txt"), true);
-  assert.equal(access.touchesProtected("src/other.ts"), false);
+  assert.throws(() => access.writable("src"), protectedPath, "but a write to a path containing a protected path is refused");
+  assert.throws(() => access.writable("src/secrets/key.txt"), protectedPath);
+  assert.equal(access.writable("src/other.ts"), "src/other.ts");
   assert.equal(access.isProtected("src/other.ts"), false);
   assert.equal(access.isProtected("Tests"), true);
+  assert.throws(() => access.writable("src/.GIT/x"), /Git metadata/, "Git metadata is never writable, whatever its case");
   const whole = accessPolicy({ allowedPaths: [WHOLE_REPOSITORY], protectedPaths: [] });
-  assert.equal(whole.isAllowed("any/path/at/all.txt"), true);
+  assert.equal(whole.writable("any/path/at/all.txt"), "any/path/at/all.txt");
   assert.equal(whole.isProtected("any/path/at/all.txt"), false);
-  assert.equal(whole.touchesProtected("any/path/at/all.txt"), false);
 });
