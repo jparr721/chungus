@@ -107,6 +107,7 @@ export class RoleSessionRecorder {
   readonly #role: string;
   readonly #open = new Map<string, { index: number; startedAt: string; started: number }>();
   #calls = 0;
+  #requests = 0;
 
   constructor(store: RunStore, role: string) {
     this.#store = store;
@@ -146,6 +147,19 @@ export class RoleSessionRecorder {
           resultFormat: format, resultSha256: stored.sha256, resultBytes: stored.bytes });
       });
     }
+  }
+
+  /** Number each model request; when one carries other content than a recorded tool result, name those calls. */
+  request(original: Context, sent: Context, changed: boolean): void {
+    const request = ++this.#requests;
+    if (!changed) return;
+    void this.#safely("tool_results_projected", () => {
+      const results = (context: Context) => new Map(context.messages.flatMap((message) =>
+        message.role === "toolResult" ? [[message.toolCallId, JSON.stringify(message.content)] as const] : []));
+      const delivered = results(sent);
+      const toolCallIds = [...results(original)].flatMap(([id, content]) => delivered.get(id) === content ? [] : [id]);
+      if (toolCallIds.length) this.#store.event("tool_results_projected", { role: this.#role, session: this.session, request, toolCallIds });
+    });
   }
 
   end(failure?: { error: unknown }): void {
@@ -217,6 +231,7 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
           dispatchFailure = { error };
           throw error;
         }
+        recorder.request(context, projected, changed);
         // Let Pi consume the original stream as soon as the run admits the request.
         return new Promise<AssistantMessageEventStream>((resolve, reject) => {
           settlement = run.dispatch(input.role, async () => {

@@ -22,12 +22,12 @@ type Faux = ReturnType<typeof fauxProvider>;
 
 async function fauxPi() {
   const provider = "tool-recording-fixture";
-  const faux = fauxProvider({ provider, models: [{ id: "model" }] });
+  const faux = fauxProvider({ provider, models: [{ id: "model" }, { id: "small-window", contextWindow: 40_000 }] });
   const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
     allowModelNetwork: false, refreshOnCreate: false });
   runtime.registerNativeProvider(faux.provider);
   const registry = new ModelRegistry(runtime);
-  return { faux, pi: createPiSession(registry, registry.find(provider, "model")!, "off") };
+  return { faux, pi: createPiSession(registry, registry.find(provider, "model")!, "off"), provider };
 }
 
 async function temporary(t: TestContext, prefix: string): Promise<string> {
@@ -53,6 +53,7 @@ async function withoutRecorder<T>(t: TestContext, run: () => Promise<T>): Promis
   const stubs = [
     t.mock.method(RoleSessionRecorder.prototype, "start", async () => undefined),
     t.mock.method(RoleSessionRecorder.prototype, "observe", async () => undefined),
+    t.mock.method(RoleSessionRecorder.prototype, "request", () => undefined),
     t.mock.method(RoleSessionRecorder.prototype, "end", () => undefined),
   ];
   try { return await run(); } finally { for (const stub of stubs) stub.mock.restore(); }
@@ -67,7 +68,8 @@ function artifact(directory: string, address: unknown): Promise<string> {
   return readFile(join(directory, "attempts", "initial", "artifacts", "ledger", String(address)), "utf8");
 }
 
-const recorded = (all: readonly Event[]) => all.filter(({ type }) => type.startsWith("tool_call_") || type.startsWith("role_session_"));
+const recorded = (all: readonly Event[]) => all.filter(({ type }) =>
+  type.startsWith("tool_call_") || type.startsWith("role_session_") || type === "tool_results_projected");
 const calls = (message: AssistantMessage) => message.content.flatMap((part) => part.type === "toolCall" ? [part] : []);
 const toolUse = (...parts: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMessage(parts, { stopReason: "toolUse" });
 
@@ -216,6 +218,37 @@ test("a recording failure is recorded and never reaches the model or changes the
     [["role_session_start", "disk full fixture"], ["tool_call_end", "disk full fixture"]]);
   assert.deepEqual(failing.all.filter(({ type }) => type === "tool_call_start").map(({ toolCallId }) => toolCallId), ["c1"],
     "what could be recorded still is");
+});
+
+test("a request that withholds a recorded tool result from the model names the calls it changed", async (t) => {
+  const { faux, pi, provider } = await fauxPi();
+  const output = await temporary(t, "chungus-tool-projection-");
+  const tools: RoleTools = [{ name: "big_read", label: "Read a large file", description: "Return a large observation",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+    execute: async (id) => ({ content: [{ type: "text", text: `${id} ` + "y".repeat(40_000) }], details: undefined }) }];
+  const requests = script(faux, ["w1", "w2", "w3"].map((id) => toolUse(fauxToolCall("big_read", {}, { id }))).concat(fauxAssistantMessage("read")));
+  const run = await startRun("pi-task-driven", parseConfig({ output }), {}, async (context) =>
+    createPiRoleRunner(pi, context, { roles: { worker: { provider, id: "small-window" } } })({ role: "worker:1", cwd: output,
+      prompt: "Read the files", instructions: [], tools, signal: context.signal }));
+  const result = await run.result;
+  assert.equal(result.state, "completed", JSON.stringify(result.summary));
+  const all = await events(result.directory);
+  const projected = all.filter(({ type }) => type === "tool_results_projected");
+  assert.ok(projected.length > 0, "the context window guard changed at least one request");
+  const [session] = all.filter(({ type }) => type === "role_session_start");
+  const ends = new Map(all.filter(({ type }) => type === "tool_call_end").map((end) => [end.toolCallId, end]));
+  for (const event of projected) {
+    assert.equal(event.session, session!.session);
+    assert.ok(Array.isArray(event.toolCallIds) && event.toolCallIds.length > 0);
+    // The model's request carried something other than the recorded result for exactly these calls.
+    const request = requests[Number(event.request) - 1]!;
+    const seen = seenResults([request]);
+    for (const [id, text] of seen) {
+      const recordedText = await artifact(result.directory, ends.get(id)!.resultSha256);
+      assert.equal((event.toolCallIds as string[]).includes(id), text !== recordedText, `${id} is listed only if the model saw it changed`);
+    }
+  }
+  assert.ok(projected.some(({ toolCallIds }) => (toolCallIds as string[]).includes("w1")), "the oldest output was withheld");
 });
 
 async function repository(t: TestContext): Promise<{ repo: string; output: string }> {
