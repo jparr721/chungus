@@ -539,6 +539,15 @@ class CommandLineTest(unittest.TestCase):
         self.assertEqual([s["id"] for s in described["setups"]], ["pi", "pi-gvs5h_s"])
         self.assertEqual((described["decisionModels"], described["tasks"], described["trials"]), (["ranker/small"], 1, 2))
 
+    def test_a_refused_choice_is_one_line_on_stderr_with_exit_status_1(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Path(directory) / "bench.json"
+            settings.write_text(json.dumps({"attempts": 0}))
+            with mock.patch("sys.argv", ["harbor_benchmark.py", "setups", "--settings", str(settings)]), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as err, self.assertRaises(SystemExit) as stop:
+                harbor_benchmark.main()
+        self.assertEqual((stop.exception.code, err.getvalue()), (1, "Benchmark setting attempts must be a positive integer\n"))
+
     def test_prepare_requires_the_model_thinking_hosts_and_key_name(self):
         for missing in ("--model", "--thinking", "--allow-host", "--key-env"):
             argv = ["harbor_benchmark.py", "prepare", "--output", "/nonexistent/run", "--model", "acme/big", "--thinking", "high",

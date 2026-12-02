@@ -793,6 +793,13 @@ def parser():
 def main():
     arguments = parser()
     args = arguments.parse_args()
+    try:
+        run_phase(arguments, args)
+    except (ValueError, RuntimeError) as error:
+        arguments.exit(1, f"{error}\n")
+
+
+def run_phase(arguments, args):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         if args.phase == "setups":
