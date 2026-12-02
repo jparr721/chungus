@@ -26,17 +26,19 @@ const advisorsWithoutTools: Partial<Record<Mode, readonly string[]>> = {
   "pi-gvs5h": ["primary_plan", "ideation", "primary_manage", "cutoff_summary"],
 };
 
-function leaves(value: unknown, path: readonly string[] = []): string[][] {
-  if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length) {
-    return Object.entries(value).flatMap(([key, child]) => leaves(child, [...path, key]));
-  }
-  return path.length ? [[...path]] : [];
+/** Each setting in a settings file: a value, or an object with nothing in it (empty). */
+function leaves(value: unknown, path: readonly string[] = []): { path: readonly string[]; empty: boolean }[] {
+  const entries = value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value) : undefined;
+  if (entries?.length) return entries.flatMap(([key, child]) => leaves(child, [...path, key]));
+  return path.length ? [{ path, empty: entries !== undefined }] : [];
 }
 
-function covers(pattern: string, path: readonly string[]): boolean {
+/** An empty object is also read when it is on the way to a setting the pattern names (research: {} for research.rollback). */
+function covers(pattern: string, path: readonly string[], empty: boolean): boolean {
   const parts = pattern.split(".");
   const wide = parts.at(-1) === "*";
   const fixed = wide ? parts.slice(0, -1) : parts;
+  if (empty && path.length <= fixed.length && path.every((part, index) => fixed[index] === part)) return true;
   return fixed.every((part, index) => path[index] === part) && (wide ? path.length > fixed.length : path.length === fixed.length);
 }
 
@@ -48,10 +50,10 @@ function entryRouting(settings: unknown): boolean {
 /** Refuse any setting the mode does not read, naming the setting and the mode. Reads the raw file, before defaults. */
 export function refuseUnusedSettings(mode: Mode, settings: unknown): void {
   const refuse = (path: readonly string[]): never => { throw new Error(`Setting ${path.join(".")} is not used by mode ${mode}`); };
-  for (const path of leaves(settings)) {
-    if (!modeSettings[mode].some((pattern) => covers(pattern, path))) refuse(path);
+  for (const { path, empty } of leaves(settings)) {
+    if (!modeSettings[mode].some((pattern) => covers(pattern, path, empty))) refuse(path);
     const at = path[0] === "roles" ? 1 : path[0] === "models" && path[1] === "roles" ? 2 : -1;
-    if (at < 0) continue;
+    if (at < 0 || path.length <= at) continue;
     const role = baseRole(path[at]!);
     if (!modeRoles[mode].includes(role) || (role === "standard" && mode === "pi-task-driven" && !entryRouting(settings))) {
       refuse(path.slice(0, at + 1));

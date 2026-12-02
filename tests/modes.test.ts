@@ -40,6 +40,18 @@ test("every mode accepts the settings it declares", () => {
     decision: { mode: "disabled" }, roleGuidance: { planner: "x" } }, models: { roles: { "worker:2": { provider: "p", id: "m" } } } });
 });
 
+test("an empty object is read when it leads to a setting the mode reads, and refused otherwise", () => {
+  refuseUnusedSettings("pi-gvs5h", { repo: {} });
+  refuseUnusedSettings("pi-task-driven", { research: {} });
+  refuseUnusedSettings("pi-single-budgeted", { research: {} });
+  refuseUnusedSettings("pi-standard", { models: {} });
+  refuseUnusedSettings("pi-standard", { roles: {} });
+  refuseUnusedSettings("pi-standard", { models: { roles: {} } });
+  assert.throws(() => refuseUnusedSettings("pi-standard", { research: {} }), /Setting research is not used by mode pi-standard/);
+  assert.throws(() => refuseUnusedSettings("pi-single-budgeted", { research: { scheduler: {} } }),
+    /Setting research.scheduler is not used by mode pi-single-budgeted/);
+});
+
 test("every shipped settings file is accepted by the mode it is used with", async () => {
   const root = join(import.meta.dirname, "..");
   const variants = join(root, "research", "round2", "benchmark", "settings");
