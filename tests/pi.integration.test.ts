@@ -102,7 +102,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   const providerFailure = await startRun("pi-standard", parseConfig({ output, maxTokens: 10, maxCostUsd: 0.01 }), {}, async (context) =>
     createPiRoleRunner(host, context, undefined, true)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
       signal: context.signal }));
-  assert.equal((await providerFailure.result).state, "infra_error");
+  assert.equal((await providerFailure.result).state, "infra_error", "a non-retryable provider error is not a provider failure");
 
   // Transient provider failures are recovered exactly as standalone Pi's AgentSession does by default:
   // drop the failed reply, back off, continue; at most three consecutive retries (pi-coding-agent retry defaults).
@@ -129,7 +129,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   const exhausted = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
     createPiRoleRunner(host, context, undefined, true, quick)({ role: "standard", cwd: output, prompt: "Fixture", instructions: [], tools: [],
       signal: context.signal }));
-  assert.equal((await exhausted.result).state, "infra_error");
+  assert.equal((await exhausted.result).state, "provider_error", "a transient failure whose retries ran out is a provider failure");
   assert.equal(faux.state.callCount - callsBefore, 4, "one request and three retries, like standalone Pi");
 
   // Real native classifier registry path using a locally scripted provider, not the chat faux transport.

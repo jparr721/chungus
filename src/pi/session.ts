@@ -10,6 +10,7 @@ import { estimateRequestTokens, fitContextWindow } from "../context.ts";
 import { describePiReply, redactCredentials, replyText } from "../decision.ts";
 import { abortableDelay, isTransientFailure, PI_RECOVERY } from "../provider-recovery.ts";
 import type { ProviderRecovery } from "../provider-recovery.ts";
+import { ProviderFailure } from "../run.ts";
 import type { RunContext } from "../run.ts";
 import type { RunStore } from "../storage/runs.ts";
 
@@ -317,7 +318,9 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
         // Keep the stop reason and the provider's own explanation (e.g. a 401 or a blocked connection) for diagnosis.
         const reason = reply?.role === "assistant" ? ` (stopReason: ${reply.stopReason})` : "";
         const detail = reply?.role === "assistant" && reply.errorMessage ? `: ${redactCredentials(reply.errorMessage)}` : "";
-        throw new Error(`Pi role did not settle with a usable response${reason}${detail}`);
+        // A transient failure here means its retries ran out (the loop above leaves on one only then).
+        const spent = reply?.role === "assistant" && isTransientFailure(reply, selected.model.contextWindow);
+        throw new (spent ? ProviderFailure : Error)(`Pi role did not settle with a usable response${reason}${detail}`);
       }
       return { text: replyText(reply), stopReason: reply.stopReason };
     } catch (error) {
