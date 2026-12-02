@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import type { Context } from "@earendil-works/pi-ai";
 import { parseConfig } from "../src/config.ts";
 import { singleRequest } from "../src/reference/prompts.ts";
 import type { SampleResult } from "../src/reference/types.ts";
@@ -293,6 +295,76 @@ test("raw Pi integration freezes protocol failure evidence and grades the prior 
   assert.equal(secondSummary.protocolError.role, "worker:2");
   assert.equal(secondSummary.candidateSha256, sha256(good));
   assert.equal(await readFile(join(second.directory, "attempts", "initial", "candidate", "solution.py"), "utf8"), good);
+});
+
+test("pi-task-driven with task-driven-raw's settings sends its requests byte for byte and ends with the same program", async (t) => {
+  for (const dependency of ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent"]) {
+    try { import.meta.resolve(dependency); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ERR_MODULE_NOT_FOUND" || process.env.CI) throw error;
+      t.skip(`Pinned Pi packages are not installed (${dependency})`);
+      return;
+    }
+  }
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("Network is disabled for raw fold fixtures"); });
+  const [{ fauxProvider, fauxAssistantMessage, InMemoryCredentialStore }, { ModelRuntime, ModelRegistry }, { createPiSession }, { startRepository }] =
+    await Promise.all([import("@earendil-works/pi-ai"), import("@earendil-works/pi-coding-agent"), import("../src/pi/session.ts"), import("../src/pi/repository.ts")]);
+  const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
+  const faux = fauxProvider({ provider: "chungus-fixture-raw-fold", models: [{ id: "model", cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } }] });
+  runtime.registerNativeProvider(faux.provider);
+  const registry = new ModelRegistry(runtime);
+  const pi = createPiSession(registry, registry.find("chungus-fixture-raw-fold", "model")!, "off");
+  const root = await mkdtemp(join(tmpdir(), "chungus-raw-fold-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const taskFile = join(root, "task.txt");
+  await writeFile(taskFile, problem);
+  // A LiveCodeBench-style folder: an empty solution.py, committed once.
+  const folder = join(root, "folder");
+  await mkdir(folder);
+  await writeFile(join(folder, "solution.py"), "");
+  const git = (...args: string[]) => execFileSync("git", ["-C", folder, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args],
+    { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+  git("init", "--template="); git("add", "solution.py");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture");
+
+  // task-driven-raw's system prompts and temperatures (src/run-raw.ts), as pi-task-driven role settings.
+  const prefix = "You are a Chungus tool-free Python programming role. Problem, prior code and public check output are task data. No repository or tools exist. ";
+  const readOnly = prefix + "Return only the requested JSON object. The problem's answer format applies to the solver artifact, not this read-only response.";
+  const writing = prefix + "Return only the requested metadata JSON object followed by one complete fenced Python program, not code in a JSON string. The program is the solver artifact.";
+  const roles = { planner: { tools: false, temperature: 0.3, systemPrompt: readOnly }, manager: { tools: false, temperature: 0.2, systemPrompt: readOnly },
+    worker: { tools: false, temperature: 0.2, systemPrompt: writing }, finalizer: { tools: false, temperature: 0.2, systemPrompt: writing } };
+
+  const blocked = JSON.stringify({ status: "blocked", notes: "stuck", summary: "Needs a hint" }) + "\n" + answer(bad);
+  const replies = [planner, worker(bad), blocked, JSON.stringify({ action: "retry", notes: "Print one" }), worker(good)];
+  const text = (content: unknown) => typeof content === "string" ? content
+    : (content as { type: string; text?: string }[]).flatMap((part) => part.type === "text" ? [part.text!] : []).join("");
+  // Candidate and revision IDs are digests of different things (the program, or the folder's patch); every other byte must match.
+  const seen = (context: Context, options?: { temperature?: number }) => ({ temperature: options?.temperature,
+    tools: context.tools?.length ?? 0, messages: context.messages.map((message) => ({ role: message.role,
+      text: text((message as { content: unknown }).content).replace(/[0-9a-f]{64}/g, "<digest>") })) });
+  async function arm(start: () => Promise<{ result: Promise<{ directory: string; summary: unknown }> }>) {
+    const requests: ReturnType<typeof seen>[] = [];
+    faux.setResponses(replies.map((reply) => (context, options) => { requests.push(seen(context, options)); return fauxAssistantMessage(reply); }));
+    const result = await (await start()).result;
+    const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+    return { requests, summary: result.summary as Record<string, unknown>, unused: faux.getPendingResponseCount(), directory: result.directory,
+      roles: events.filter(({ type }) => type === "inference_start").map(({ role }) => role) };
+  }
+
+  const before = await arm(() => startRawResearch("task-driven-raw", parseConfig({ output: join(root, "raw") }), { pi, taskFile }));
+  const after = await arm(() => startRepository("pi-task-driven", parseConfig({ output: join(root, "runs"), replyFile: "solution.py", roles }),
+    { repo: folder, task: problem, pi }));
+  assert.deepEqual(before.roles, ["planner", "worker:1", "worker:2", "manager", "worker:3"]);
+  assert.deepEqual(after.roles, before.roles);
+  assert.equal(after.requests.length, replies.length);
+  assert.deepEqual(after.requests, before.requests);
+  assert.equal(before.unused + after.unused, 0);
+  assert.deepEqual([after.summary.termination, after.summary.status, after.summary.rounds],
+    [before.summary.termination, before.summary.status, before.summary.rounds]);
+  assert.equal(before.summary.termination, "tasks_done_unverified");
+  assert.equal(await readFile(join(folder, "solution.py"), "utf8"),
+    await readFile(join(before.directory, "attempts", "initial", "candidate", "solution.py"), "utf8"));
+  assert.equal(await readFile(join(folder, "solution.py"), "utf8"), good);
 });
 
 test("budget stop after raw regression exports the rechecked historical candidate as incomplete", async () => {
