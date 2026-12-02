@@ -179,9 +179,11 @@ test("pi-task-driven: a tool-less worker or finalizer without its own role-level
     // Instances are created at run time, so one instance's prompt leaves the others without one.
     [{ worker: { tools: false }, "worker:1": { systemPrompt: "Write." }, finalizer: { tools: false, systemPrompt: "Write." } },
       `roles.worker.tools false needs roles.worker.systemPrompt ${why}`],
+    // A missing replyFile is named first: setting it is needed whatever the prompts.
+    [{ worker: { tools: false }, finalizer: { tools: false } }, "roles.worker.tools false needs replyFile in mode pi-task-driven", false],
   ] as const;
-  for (const [roles, message] of refused) {
-    await assert.rejects(fixture.run("pi-task-driven", { settings: { replyFile: "src/value.txt", roles } }, []), { message }, JSON.stringify(roles));
+  for (const [roles, message, withReply = true] of refused) {
+    await assert.rejects(fixture.run("pi-task-driven", { settings: { ...withReply ? { replyFile: "src/value.txt" } : {}, roles } }, []), { message }, JSON.stringify(roles));
   }
   const roles = { worker: { tools: false, systemPrompt: "Write." }, finalizer: { tools: false, systemPrompt: "Finish." } };
   const run = await fixture.run("pi-task-driven", { settings: { replyFile: "src/value.txt", roles } }, [plan,

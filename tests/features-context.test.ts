@@ -108,7 +108,7 @@ test("compaction mask, pi-standard", { skip: "Chungus refuses research settings 
 test("compaction mask, pi-gvs5h: old large tool outputs are masked", { skip: "pi-gvs5h follows the paper; research.context does not apply" });
 
 test("compaction mask, pi-task-driven routed to its standard role: old large tool outputs are masked", {
-  todo: "entry routing's standard role skips context management and effort (role !== \"standard\", src/pi/repository.ts:274,300)",
+  todo: "entry routing's standard role skips context management and effort (role !== \"standard\", src/pi/repository.ts:282,308)",
 }, async () => {
   const run = await fixture.run("pi-task-driven", {
     research: research({ scheduler: { entryRouting: true }, context: { compaction: "mask" }, decision: judge }),
