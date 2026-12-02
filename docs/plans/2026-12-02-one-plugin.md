@@ -1732,6 +1732,8 @@ The owner decided that checks run "in the project folder: run directly in your f
   - `patch()` is the diff from the start to that version.
   - The candidate digest comes from it, so a check that writes files never creates a new candidate.
 - **Edge case.** A check that rewrites a file a role edited (a formatter, say) changes that file's content, and so the next version. This is the same caveat Claude Code documents.
+- **The checkpoint is the version the checks judged.** That is the tree behind the digest taken before the checks ran, not a fresh read afterwards. Otherwise a formatter-style check makes rollback fail with "Restored candidate does not match its checkpoint" (found in the Task 4 review).
+- **Ignored files** (owner, 2026-12-02: "Track them"). A role's edit to a path the ignore rules exclude (`.env.local`, a build output) is part of the version, the patch and rollback, as in Claude Code. The write policy is unchanged. Files that checks write stay untracked whether ignored or not.
 - **Tests:**
   - A fixture check that writes a timestamped, non-ignored file inside `allowedPaths` and another outside them. Rollback works in `pi-task-driven`. `pi-single-budgeted` makes the expected number of calls. Both files stay in the folder. The patch has only the role's edit.
   - A role-edited file that a check rewrites is part of the next version.
