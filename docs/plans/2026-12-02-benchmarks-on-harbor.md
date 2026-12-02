@@ -2042,6 +2042,7 @@ The body of this plan follows every decision below.
 10. **History.** `benchmark-history.mjs` skips schema-2 runs. The published 2026-12-01 pages stay in `snapshots/`.
 11. **Old run folders cannot be resumed.** The fingerprint now covers every built file, and the plan schema is 3.
 12. **Standalone Pi: a non-retryable error on its last allowed retry counts as a provider failure.** Pi 1.7.0 emits the same `auto_retry_end {success: false, attempt: maxRetries}` when retries run out and when the last retry fails with a 400, a 401 or a context overflow (`pi-coding-agent/dist/core/agent-session.js:1613-1630`). Only the error text differs, and telling the two apart would copy Pi's classifier (`pi-ai/dist/utils/retry.js:254`, `isRetryableAssistantError`) into the runner. So the runner does not, and resume runs that rare trial again.
+13. **A settings file that does not fit its mode is refused only inside each trial.** One-plugin Task 11 makes Chungus refuse a setting its mode does not read, and the Harbor agent always passes `--mode`. The runner's `resolve_setups` does not check a settings file against its modes up front, so an unfitting file in a `settingsFolder` would fail every trial of that setup as a harness failure while the other setups keep running. The shipped files are covered by one-plugin Task 11's test that every shipped settings file is accepted by the mode it is used with. An up-front check is a possible follow-up; this plan does not build it.
 
 ## Steps that cost money or need Docker (each needs the owner's approval)
 
