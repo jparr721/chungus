@@ -50,7 +50,7 @@ bun run build
 pi -e "$PWD/dist/extensions/index.js"
 ```
 
-[Usage guide](docs/usage.md) · Run Chungus on your own repository, configure it, or start and resume a benchmark.
+[Usage guide](docs/usage.md) · Run Chungus on your own repository, configure it, or run, resume and review a benchmark.
 
 ## Modes
 
