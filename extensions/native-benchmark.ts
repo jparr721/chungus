@@ -334,8 +334,9 @@ export function startNativeSmokeBenchmark(host: PiSession, options: {
       graderId: prepared.grader.graderId, signal, onProgress: options.onProgress,
       async execute(input, attemptSignal) {
         attemptSignal.throwIfAborted();
+        // The same entry `/chungus` and `chungus run` use; Pi's confirmation above is the consent.
         const handle = await launch(["--mode", input.condition.mode, "--config", input.condition.configFile,
-          "--task-file", input.task.taskFile, "--output", input.output, "--live"], { cwd: paths.root, pi: host });
+          "--task-file", input.task.taskFile, "--output", input.output], { cwd: paths.root, pi: host });
         input.observeRun(handle.directory);
         return waitForRun(handle, attemptSignal);
       },
