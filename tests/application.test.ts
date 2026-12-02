@@ -157,3 +157,32 @@ test("the same task through /chungus and through chungus run gives Chungus the s
   assert.equal(await patch(cli.directory), await patch(extension.artifacts));
   assert.match(await patch(cli.directory), /\+new/);
 });
+
+test("chungus run works for every repository mode with no settings file", async t => {
+  const { repo, output, taskFile, faux, registry, provider } = await fixture(t);
+  const printed: string[] = [];
+  t.mock.method(console, "log", (text: string) => { printed.push(text); });
+  const write = () => fauxAssistantMessage(fauxToolCall("repo_write", { path: "README.md", text: "new\n" }), { stopReason: "toolUse" });
+  const reply = (value: unknown) => fauxAssistantMessage(typeof value === "string" ? value : JSON.stringify(value));
+  const scripts = {
+    "pi-standard": [write(), reply("Done.")],
+    "pi-single-budgeted": [write(), reply("Done."), reply("Reviewed; no change needed.")],
+    "pi-gvs5h": [reply({ plan: "Edit", tasks: ["Update README.md"] }), reply({ notes: "Short" }),
+      reply({ action: "continue", next: "Update README.md", tasks: ["Update README.md"] }), write(),
+      reply({ notes: "Updated", summary: "Rewrote README.md" }), reply({ action: "done", next: "", tasks: [] })],
+    "pi-task-driven": [reply({ plan: "Edit", tasks: [{ id: "readme", description: "Update README.md", dependsOn: [] }] }), write(),
+      reply({ status: "done", notes: "Updated", summary: "Rewrote README.md" })],
+  };
+  for (const [mode, script] of Object.entries(scripts)) {
+    faux.setResponses(script);
+    const code = await main(["run", "--provider", provider, "--model", "thinker", "--mode", mode, "--repo", repo,
+      "--task-file", taskFile, "--output", output], { registry, settings: SettingsManager.inMemory() });
+    assert.equal(code, 0, mode);
+    assert.equal(faux.getPendingResponseCount(), 0, mode);
+    const outcome = JSON.parse(printed.at(-1)!);
+    assert.equal(outcome.mode, mode);
+    assert.deepEqual(outcome.summary.changedFiles, ["README.md"], mode);
+    await git(repo, ["checkout", "--", "."]);
+    await git(repo, ["clean", "-fdq"]);
+  }
+});
