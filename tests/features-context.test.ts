@@ -103,10 +103,12 @@ test("compaction mask, pi-task-driven: old large tool outputs are masked before 
   assert.ok(run.of("context_compaction").some(({ compacted }) => (compacted as string[]).length === 2));
 });
 
+test("compaction mask, pi-standard", { skip: "Chungus refuses research settings for pi-standard (src/modes.ts)" });
+
 test("compaction mask, pi-gvs5h: old large tool outputs are masked", { skip: "pi-gvs5h follows the paper; research.context does not apply" });
 
 test("compaction mask, pi-task-driven routed to its standard role: old large tool outputs are masked", {
-  todo: "entry routing's standard role skips context management and effort (role !== \"standard\", src/pi/repository.ts:323,354)",
+  todo: "entry routing's standard role skips context management and effort (role !== \"standard\", src/pi/repository.ts:274,300)",
 }, async () => {
   const run = await fixture.run("pi-task-driven", {
     research: research({ scheduler: { entryRouting: true }, context: { compaction: "mask" }, decision: judge }),
@@ -139,7 +141,7 @@ test("threshold, compaction decision: when every score is below minScore every e
   assert.ok(isMasked(keep) && isMasked(drop));
 });
 
-test("compaction decision, pi-standard", { skip: "pi-standard never applies research.context; see the compaction mask todo above" });
+test("compaction decision, pi-standard", { skip: "Chungus refuses research settings for pi-standard (src/modes.ts)" });
 test("compaction decision, pi-gvs5h", { skip: "pi-gvs5h follows the paper; research.context does not apply" });
 
 // --- Retrieval ---------------------------------------------------------------------------------------
@@ -182,5 +184,7 @@ test("retrieval, pi-task-driven: an earlier note that is no longer current is re
   const selection = run.of("context_selection").find(({ role }) => role === "worker:3");
   assert.ok((selection?.retrieved as string[]).length > 0);
 });
+
+test("retrieval, pi-standard", { skip: "Chungus refuses research settings for pi-standard (src/modes.ts)" });
 
 test("retrieval, pi-gvs5h: the context_retrieve tool is offered", { skip: "pi-gvs5h follows the paper; research.context does not apply" });

@@ -173,7 +173,7 @@ test("threshold, early stop: a stop score below the threshold continues with the
 });
 
 test("early stop with decision.mode heuristic: a run can stop early at a passing checkpoint", {
-  todo: "heuristic decisions score stop and continue 0 (src/decision.ts:177-178), so it never stops; src/config.ts:244 still accepts earlyStop with mode heuristic",
+  todo: "heuristic decisions score stop and continue 0 (src/decision.ts:189-190), so it never stops; src/config.ts:250 still accepts earlyStop with mode heuristic",
 }, async () => {
   const run = await fixture.run("pi-task-driven", { checks: true,
     research: research({ scheduler: { earlyStop: true }, decision: { mode: "heuristic", threshold: 0.6 } }) },
@@ -182,7 +182,7 @@ test("early stop with decision.mode heuristic: a run can stop early at a passing
 });
 
 test("early stop, pi-standard", { skip: "does not apply: pi-standard has no remaining tasks to skip" });
-test("early stop, pi-gvs5h", { skip: "does not apply today: GVS5H's manager decides when to stop and research.scheduler is never read (src/pi/repository.ts:156,408)" });
+test("early stop, pi-gvs5h", { skip: "pi-gvs5h follows the paper: its manager decides when to stop, and Chungus refuses research settings for pi-gvs5h (src/modes.ts)" });
 
 // --- Without checks ----------------------------------------------------------------------------------
 
