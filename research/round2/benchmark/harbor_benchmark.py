@@ -19,14 +19,13 @@ import subprocess
 from uuid import uuid4
 import warnings
 
-from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig
+from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig, VerifierConfig
 from harbor.models.trial.result import TrialResult
 from harbor.trial.trial import Trial
 
-from harbor_agent import MODEL, PI_VERSION
-from harbor_pair import NO_AGENT_DEADLINE_SEC, NO_DEADLINES, VERSION_PATTERN, derived_package, implementation_identity as base_identity, reward
-from inspect_swe_rebench import read_regular, tree_digest
-from run_swe_rebench_controls import load_scope, require_docker, validate_source
+from harbor_agent import MODEL, PI_VERSION, pinned_lock
+from inspect_swe_rebench import Task, read_regular, sha, tree_digest
+from run_swe_rebench_controls import load_scope, materialize_control, require_docker, validate_source
 
 ROOT = Path(__file__).resolve().parents[3]
 BENCHMARK = ROOT / "research/round2/benchmark"
@@ -41,6 +40,31 @@ CONDITION_SETTINGS = {"decisionModel": DECISION_MODEL, "decisionMode": "native-c
                       "effortLevelsFor": {"provider": "openai", "id": "gpt-6-luna"}}
 CHUNGUS_AGENT = "chungus-pi-diagnostic"
 PHASES = ("prepare", "controls", "live", "resume", "report", "cleanup")
+VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
+# The task declares a 3000 s agent deadline and Harbor a 360 s agent-install limit.
+# Neither model arm is cut off by wall-clock
+# time; the shared model-turn budget bounds both. Harbor needs a finite value here
+# (an infinite one could serialize as null and fall back to the task deadline).
+NO_AGENT_DEADLINE_SEC = 30 * 24 * 3600
+# No deadline anywhere in a trial: the task spec's verifier (3000 s) and image build/start (1800 s) limits
+# are lifted like the agent's. The build limit is a multiplier of the task's value; any value of at least
+# one second becomes at least NO_AGENT_DEADLINE_SEC.
+NO_DEADLINES = {"verifier": VerifierConfig(override_timeout_sec=NO_AGENT_DEADLINE_SEC),
+                "environment_build_timeout_multiplier": float(NO_AGENT_DEADLINE_SEC)}
+
+
+def base_identity(root):
+    files = sorted((root / "dist/src").rglob("*.js"))
+    if not files or not (root / "dist/src/harbor-diagnostic.js").is_file():
+        raise ValueError("Build the pinned Chungus package first")
+    entries = [[p.relative_to(root).as_posix(), hashlib.sha256(p.read_bytes()).hexdigest()] for p in files]
+    for name in ("package.json", "configs/research.json",
+                 "research/round2/benchmark/harbor_agent.py"):
+        entries.append([name, hashlib.sha256((root / name).read_bytes()).hexdigest()])
+    entries.append(["bun.lock", hashlib.sha256(pinned_lock(root).read_bytes()).hexdigest()])
+    return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
+
+
 
 
 def implementation_identity(root):
@@ -101,6 +125,36 @@ def prepare(release, output, version, attempts, calls=None, *, parallel, system_
             "timeoutSec": None, "tasks": tasks, "conditions": conditions, "studies": generated["studies"]}
     (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
     return plan
+
+
+def derived_package(release, destination, reviewed):
+    package = materialize_control(release, destination, reviewed)
+    # Tool installation uses Harbor's explicit setup phase. Source repositories
+    # and verifier outputs are not allowed network destinations during a trial.
+    # Harbor adds only the configured provider endpoint to the agent phase.
+    config = package / "task.toml"
+    raw = read_regular(config)
+    for section in (b"[agent]\n", b"[verifier]\n"):
+        if raw.count(section) != 1:
+            raise ValueError("Unexpected task network configuration")
+        raw = raw.replace(section, section + b'network_mode = "no-network"\n')
+    raw = raw.replace(b'network_mode = "no-network"\nbuild_timeout_sec', 
+        b'network_mode = "allowlist"\nallowed_hosts = ["registry.npmjs.org", "nodejs.org", "raw.githubusercontent.com", "github.com"]\nbuild_timeout_sec')
+    config.write_bytes(raw)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        task = Task(package)
+        checksum = task.checksum
+    if (task.name != reviewed["harborTaskName"] or tree_digest(package / "tests") != reviewed["verifierSha256"]
+            or sha(read_regular(package / "instruction.md")) != reviewed["statementSha256"]
+            or read_regular(package / "environment/Dockerfile") != read_regular(release / reviewed["id"] / "environment/Dockerfile")
+            or task.config.agent.explicit_phase_policy().network_mode.value != "no-network"
+            or task.config.verifier.explicit_phase_policy().network_mode.value != "no-network"
+            or task.config.environment.network_mode.value != "allowlist"):
+        raise ValueError("The derived package changed the reviewed verification contract")
+    if sha(task.instruction.encode()) != reviewed["instructionSha256"]:
+        raise ValueError("Harbor's instruction differs from the reviewed task instruction")
+    return task, checksum
 
 
 def load_plan(output):
@@ -218,6 +272,13 @@ def seconds(phase):
     if phase is None or phase.started_at is None or phase.finished_at is None:
         return None
     return (phase.finished_at - phase.started_at).total_seconds()
+
+
+def reward(result):
+    if result is None or not result.reward_valid or result.exception_info is not None:
+        return None
+    values = result.verifier_result.rewards
+    return values["reward"] if values and set(values) == {"reward"} and values["reward"] in (0, 1) else None
 
 
 def harbor_grade(saved):

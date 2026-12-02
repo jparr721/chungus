@@ -4,13 +4,14 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { accountInferenceEvents } from "../../../src/usage.ts";
-import { piUsage } from "./harbor-report.mjs";
 
 const defaultRoot = join(homedir(), ".cache/chungus/benchmarks/swe-rebench-july-2026/benchmarks");
 const pricePerMillion = 0.042; // TypeSafe public Jev reference price, verified 2026-12-01.
 const sha = value => createHash("sha256").update(value).digest("hex");
 const known = value => Number.isFinite(value) && value >= 0;
 const read = file => readFile(file, "utf8");
+const value = n => typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : null;
+const sum = values => values.some(n => n === null) ? null : values.reduce((a, b) => a + b, 0);
 async function optional(file) {
   try { return await read(file); } catch (e) { if (e.code === "ENOENT") return null; throw e; }
 }
@@ -37,6 +38,30 @@ export function eventCosts(events) {
   if (out.unpriced > 0 && out.unpriced === audit.callsStarted) out.usd = null;
   out.complete = audit.runEnded && audit.runEndValid && out.unpriced === 0;
   return out;
+}
+
+// Read raw Pi events instead of trusting aggregate totals that can silently
+// sum an absent receipt as zero. Cross-check known totals against Harbor.
+export function piUsage(lines, harbor) {
+  if (typeof lines !== "string" || !harbor) return null;
+  const receipts = [];
+  for (const line of lines.split("\n")) {
+    if (!line.trim()) continue;
+    let event;
+    try { event = JSON.parse(line); } catch { continue; } // installer/CLI diagnostics
+    if (event.type === "message_end" && event.message?.role === "assistant") receipts.push(event.message.usage ?? {});
+  }
+  if (!receipts.length) return null;
+  const total = key => sum(receipts.map(r => value(r[key])));
+  let inputTokens = sum([total("input"), total("cacheRead"), total("cacheWrite")]);
+  let outputTokens = total("output"), cachedInputTokens = total("cacheRead");
+  let costUsd = sum(receipts.map(r => value(r.cost?.total)));
+  if (inputTokens !== value(harbor.n_input_tokens)) inputTokens = null;
+  if (outputTokens !== value(harbor.n_output_tokens)) outputTokens = null;
+  if (cachedInputTokens !== value(harbor.n_cache_tokens)) cachedInputTokens = null;
+  if (costUsd === null || value(harbor.cost_usd) === null || Math.abs(costUsd - harbor.cost_usd) > 1e-8) costUsd = null;
+  return { calls: receipts.length, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens: total("cacheWrite"),
+    reasoningTokens: total("reasoning"), costUsd, costKind: costUsd === null ? "unknown" : "estimated" };
 }
 
 const total = (rows, field) => rows.reduce((v, r) => v + (r[field] ?? 0), 0);

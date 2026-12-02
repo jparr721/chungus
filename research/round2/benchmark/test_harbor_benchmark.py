@@ -10,12 +10,48 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import shutil
+
 from harbor_agent import ChungusPi, MODEL, PI_VERSION
 from harbor.agents.installed.pi import Pi
-from harbor_benchmark import DECISION_HOST, INFERENCE_HOST, control_config, summarize, trial_config, work_items
-from inspect_swe_rebench import tree_digest
+from harbor_benchmark import DECISION_HOST, INFERENCE_HOST, control_config, derived_package, reward, summarize, trial_config, work_items
+from inspect_swe_rebench import Task, sha, tree_digest
 
 ROOT = Path(__file__).resolve().parents[3]
+
+TASK_TOML = """schema_version = "1.3"
+
+[task]
+name = "fixture/fixture-1"
+
+[verifier]
+timeout_sec = 3000.0
+
+[agent]
+timeout_sec = 3000.0
+
+[environment]
+network_mode = "public"
+build_timeout_sec = 1800.0
+"""
+
+
+def release_fixture(root):
+    """A one-task release whose instruction.md has CRLF line endings, and its reviewed cohort row."""
+    original = root / "release/fixture-1"
+    files = {"instruction.md": b"line one\r\nline two\r\n", "task.toml": TASK_TOML.encode(), "tests/test.sh": b"#!/bin/bash\n",
+             "environment/Dockerfile": b"FROM scratch\n", "solution/solve.sh": b"#!/bin/bash\n"}
+    for relative, data in files.items():
+        (original / relative).parent.mkdir(parents=True, exist_ok=True)
+        (original / relative).write_bytes(data)
+    offline = root / "offline"
+    shutil.copytree(original, offline)
+    (offline / "task.toml").write_text(TASK_TOML.replace('"public"', '"no-network"'))
+    row = {"id": "fixture-1", "harborTaskName": "fixture/fixture-1", "taskSha256": tree_digest(original),
+           "offlineConfigSha256": sha((offline / "task.toml").read_bytes()), "offlineTaskSha256": tree_digest(offline),
+           "offlineTaskChecksum": Task(offline).checksum, "verifierSha256": tree_digest(original / "tests"),
+           "statementSha256": sha(files["instruction.md"]), "instructionSha256": sha(b"line one\nline two\n")}
+    return root / "release", row
 
 
 def plan_fixture(root):
@@ -356,6 +392,25 @@ class RunnerTest(unittest.TestCase):
         comparison = summary["studies"][0]["comparisons"][0]
         self.assertEqual(comparison["pairedTrials"], 1, "only trials graded for both configurations are compared")
         self.assertAlmostEqual(comparison["solveRateDifference"], -1.0)
+
+
+class DerivedPackageTest(unittest.TestCase):
+    def test_a_derived_package_must_give_agents_the_frozen_instruction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release, row = release_fixture(root)
+            task, _ = derived_package(release, root / "accepted", row)
+            self.assertEqual(task.instruction, "line one\nline two\n")
+            with self.assertRaisesRegex(ValueError, "^Harbor's instruction differs from the reviewed task instruction$"):
+                derived_package(release, root / "refused", {**row, "instructionSha256": row["statementSha256"]})
+
+    def test_a_control_grade_requires_a_clean_verifier_result(self):
+        result = SimpleNamespace(reward_valid=True, exception_info=None,
+                                 verifier_result=SimpleNamespace(rewards={"reward": 0}))
+        self.assertEqual(reward(result), 0)
+        result.exception_info = object()
+        self.assertIsNone(reward(result))
+        self.assertIsNone(reward(None))
 
 
 def sha256(text):
