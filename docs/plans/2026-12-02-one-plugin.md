@@ -1513,6 +1513,12 @@ test("each mode refuses a setting it does not read, naming the setting and the m
   assert.throws(() => refuseUnusedSettings("pi-gvs5h", { roles: { planner: {} } }), /Setting roles.planner is not used by mode pi-gvs5h/);
   assert.throws(() => refuseUnusedSettings("pi-gvs5h", { roles: { primary_manage: { tools: true } } }),
     /Setting roles.primary_manage.tools is not used by mode pi-gvs5h/);
+  // pi-task-driven runs its standard role only through entry routing, which is off by default.
+  assert.throws(() => refuseUnusedSettings("pi-task-driven", { roles: { standard: { tools: false } } }),
+    /Setting roles.standard is not used by mode pi-task-driven/);
+  assert.throws(() => refuseUnusedSettings("pi-task-driven", { models: { roles: { standard: { provider: "p", id: "m" } } } }),
+    /Setting models.roles.standard is not used by mode pi-task-driven/);
+  refuseUnusedSettings("pi-task-driven", { research: { scheduler: { entryRouting: true } }, roles: { standard: { tools: false } } });
 });
 
 test("every mode accepts the settings it declares", () => {
@@ -1576,6 +1582,11 @@ function covers(pattern: string, path: readonly string[]): boolean {
   return fixed.every((part, index) => path[index] === part) && (wide ? path.length > fixed.length : path.length === fixed.length);
 }
 
+/** pi-task-driven runs its standard role only when research.scheduler.entryRouting is true (it defaults to false). */
+function entryRouting(settings: unknown): boolean {
+  return (settings as { research?: { scheduler?: { entryRouting?: unknown } } } | null)?.research?.scheduler?.entryRouting === true;
+}
+
 /** Refuse any setting the mode does not read, naming the setting and the mode. Reads the raw file, before defaults. */
 export function refuseUnusedSettings(mode: Mode, settings: unknown): void {
   const refuse = (path: readonly string[]): never => { throw new Error(`Setting ${path.join(".")} is not used by mode ${mode}`); };
@@ -1584,7 +1595,9 @@ export function refuseUnusedSettings(mode: Mode, settings: unknown): void {
     const at = path[0] === "roles" ? 1 : path[0] === "models" && path[1] === "roles" ? 2 : -1;
     if (at < 0) continue;
     const role = path[at]!.split(":", 1)[0]!;
-    if (!modeRoles[mode].includes(role)) refuse(path.slice(0, at + 1));
+    if (!modeRoles[mode].includes(role) || (role === "standard" && mode === "pi-task-driven" && !entryRouting(settings))) {
+      refuse(path.slice(0, at + 1));
+    }
     if (path[0] === "roles" && path[2] === "tools" && advisorsWithoutTools[mode]?.includes(role)) refuse(path);
   }
 }
