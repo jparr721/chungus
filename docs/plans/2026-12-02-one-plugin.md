@@ -1522,7 +1522,7 @@ test("each mode refuses a setting it does not read, naming the setting and the m
 });
 
 test("every mode accepts the settings it declares", () => {
-  refuseUnusedSettings("pi-standard", { repo: { checks: [] }, sandbox: { image: "i" }, replyFile: "solution.py",
+  refuseUnusedSettings("pi-standard", { repo: { checks: [] }, replyFile: "solution.py",
     roles: { standard: { tools: false } }, models: { default: { provider: "p", id: "m" } }, maxCalls: 2, timeoutMs: 5, maxCostUsd: 1, maxTokens: 9 });
   refuseUnusedSettings("pi-single-budgeted", { singleReview: false, research: { rollback: false }, maxRounds: 3, roles: { "standard:repair-2": {} } });
   refuseUnusedSettings("pi-gvs5h", { maxRounds: 10, replyFile: "solution.py",
@@ -1544,7 +1544,7 @@ Run: `node --experimental-strip-types --test tests/modes.test.ts` → FAIL, beca
 import type { Mode } from "./config.ts";
 
 /** Settings every mode reads. A trailing ".*" covers everything below it. */
-const shared = ["sandbox.*", "repo.*", "output", "models.default.*", "models.roles.*", "roles.*",
+const shared = ["repo.*", "output", "models.default.*", "models.roles.*", "roles.*",
   "maxCalls", "timeoutMs", "maxCostUsd", "maxTokens"];
 
 /** The settings each mode reads. Anything else in a settings file stops Chungus before it starts. */
@@ -1830,7 +1830,7 @@ The owner, 2026-12-02: when something is still unsure after reading the paper an
    - pi-ai drops temperature for Anthropic when thinking is on, so the paper's temperatures apply only with thinking off. Both should be checked in the owner's first live smoke.
 2. **The Python output-check path is not exercised offline.**
    - `prctl` is Linux-only, and this plan runs no Docker. Unit tests cover the TypeScript rule and framing with a stand-in runtime.
-   - Owner smoke: build an LCB folder with `tests/lcb-folder.ts`, then run `chungus run --mode pi-gvs5h --config <folder>/.chungus.json` with a real sandbox image. Check that `verification/*.json` has `sample` fields and that a wrong program fails.
+   - Owner smoke: build an LCB folder with `tests/lcb-folder.ts`, then run `chungus run --mode pi-gvs5h --config <folder>/.chungus.json` on Linux, where the checks run in the folder. Check that `verification/*.json` has `sample` fields and that a wrong program fails.
 3. **The check environment differs from the old sample worker.**
    - The program now runs as `python3 solution.py` in `/tmp/checkout` with `CI=true`.
    - Removed: `PYTHONIOENCODING`, the 11 CPU-second ulimit (`public-samples.ts:89`) and the Python 3.12 assertion.
@@ -1886,6 +1886,6 @@ The owner, 2026-12-02: when something is still unsure after reading the paper an
   - `tests/benchmark-view.test.ts:23-113` (condition ids only);
   - `tests/native-benchmark.test.ts`.
 - What the follow-up needs to build:
-  - an LCB folder builder: `task.md` from `buildCodePrompt` (now in `tests/lcb-folder.ts`), an empty `solution.py`, and `.chungus.json` = `configs/paper-lcb-gvs5h.json` or `configs/paper-lcb-single.json` + `sandbox` + output checks from the stdin samples (`ignoreExitCode: true`, `timeoutMs: 10000`), then `git init` and commit;
+  - an LCB folder builder: `task.md` from `buildCodePrompt` (now in `tests/lcb-folder.ts`), an empty `solution.py`, and `.chungus.json` = `configs/paper-lcb-gvs5h.json` or `configs/paper-lcb-single.json` + output checks from the stdin samples (`ignoreExitCode: true`, `timeoutMs: 10000`), then `git init` and commit;
   - the candidate becomes `candidate/change.patch` (the `solution.py` diff) instead of `candidate/solution.py`, so `lcb_grade.py`/`lcb-oci.ts` read `solution.py` from the patched folder;
   - best-of-N selection by public checks over N runs, if Open question 5 keeps it.
