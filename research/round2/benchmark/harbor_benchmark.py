@@ -1,16 +1,32 @@
-"""Full SWE-rebench benchmark through Harbor: every reviewed task x every configuration x attempts.
+"""The Harbor SWE-rebench benchmark: every cohort task x every setup x attempts, each graded by the task's own verifier.
 
-Preparation and the official controls make no model calls. Live trials run only on tasks whose
-controls pass (untouched repository scores 0, reference fix scores 1), and only with --confirm-live.
-Each trial runs in the task's own container and is graded by its unchanged official verifier.
+Every choice comes from a benchmark settings file (defaults: harbor-benchmark.json) or the command line, and the
+plan records what it used. Standalone Pi runs through Harbor's Pi agent; every Chungus setup runs
+`node dist/src/cli.js run ...`, the command a user runs, in the task's own container.
+
+Phases:
+  setups   [--settings FILE]                    what a settings file would run; no files written
+  prepare  --output DIR [--settings FILE] --model PROVIDER/ID --thinking LEVEL --allow-host HOST [--allow-host ...]
+           --key-env NAME [--decision-key-env NAME] [--version LABEL]
+  controls --output DIR [--parallel N]          the official controls (no model calls)
+  live     --output DIR --confirm-live [--parallel N]
+  resume   --output DIR                         what a live run would still do; changes nothing
+  report   --output DIR                         rewrite summary.json, trials.json and report.html
+  cleanup  --output DIR                         remove this run's leftover Docker containers and networks
+
+Preparation and the controls make no model calls. Live trials run only on tasks whose controls pass (the
+untouched repository scores 0, the reference fix scores 1), and only with --confirm-live. A trial Harbor
+finished is final: an errored trial counts as Harbor graded it and is never re-run. Keys are read by name from
+the environment of the live phase and are never written anywhere.
 """
 import argparse
 import asyncio
 from contextlib import contextmanager
-import errno
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import html
+from importlib.metadata import version as installed_version
 import json
 import os
 from pathlib import Path
@@ -18,238 +34,203 @@ import re
 import shutil
 import signal
 import subprocess
-import tempfile
 from uuid import uuid4
 import warnings
 
-from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig
+from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig, VerifierConfig
 from harbor.models.trial.result import TrialResult
 from harbor.trial.trial import Trial
 
-from harbor_agent import MODEL, PI_VERSION
-from harbor_pair import NO_AGENT_DEADLINE_SEC, NO_DEADLINES, VERSION_PATTERN, derived_package, implementation_identity as base_identity, reward
-from inspect_swe_rebench import read_regular, tree_digest
-from run_swe_rebench_controls import load_scope, require_docker, validate_source
+from benchmark_settings import HOST as HOST_PATTERN, MODEL as MODEL_PATTERN, load_settings, resolve_setups
+from benchmark_usage import chungus_calls, chungus_decisions, pi_calls, trial_usage
+from harbor_agent import chungus_argv, package_versions
+from inspect_swe_rebench import Task, read_regular, sha, tree_digest
+from run_swe_rebench_controls import load_scope, materialize_control, require_docker, validate_source
 
 ROOT = Path(__file__).resolve().parents[3]
 BENCHMARK = ROOT / "research/round2/benchmark"
-SCOPE = BENCHMARK / "swe-rebench-control-cohort.json"
-INFERENCE_HOST = "api.openai.com"
-# The chosen decision model: TypeSafe's Jev through Pi's native classifier interface.
-DECISION_MODEL = {"provider": "typesafe", "id": "jev-latest"}
-DECISION_HOST = "api.typesafe.ai"
-DECISION_KEY_ENV = "TYPESAFE_API_KEY"
-# Adaptive effort chooses among Luna's own supported reasoning levels, read from Pi's catalog.
-CONDITION_SETTINGS = {"decisionModel": DECISION_MODEL, "decisionMode": "native-classifier",
-                      "effortLevelsFor": {"provider": "openai", "id": "gpt-6-luna"}}
-CHUNGUS_AGENT = "chungus-pi-diagnostic"
-DOCKER_POOL_EXHAUSTED = "all predefined address pools have been fully subnetted"
+PHASES = ("setups", "prepare", "controls", "live", "resume", "report", "cleanup")
+# Harbor agent and the name its receipts carry, for each kind of setup.
+AGENTS = {"pi": ("harbor_agent:NativePi", "pi"), "chungus": ("harbor_agent:ChungusPi", "chungus")}
+# The runner's own files; with the built Chungus package they make up the implementation a run is tied to.
+RUNNER_FILES = ("harbor_benchmark.py", "harbor_agent.py", "benchmark_settings.py", "benchmark_usage.py",
+                "inspect_swe_rebench.py", "run_swe_rebench_controls.py")
+VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+THINKING = re.compile(r"[a-z][a-z0-9-]{0,31}")
+# A lifted limit. Harbor needs a finite value (an infinite one could serialize as null and fall back to the
+# task's own limit); a build multiplier of this size lifts any task build limit of at least one second.
+NO_LIMIT_SEC = 30 * 24 * 3600
+
+
+def harbor_version():
+    return installed_version("harbor")
+
+
+def file_sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def implementation_identity(root):
-    entries = [["base", base_identity(root)]]
-    for name in ("harbor_benchmark.py", "study.mjs", "harbor-conditions.mjs"):
-        entries.append([name, hashlib.sha256((root / "research/round2/benchmark" / name).read_bytes()).hexdigest()])
+    """The built Chungus package, its lockfile, the runner and the installed Harbor. Resume needs the same identity."""
+    files = sorted((root / "dist/src").rglob("*.js"))
+    if not (root / "dist/src/cli.js").is_file():
+        raise ValueError("Build Chungus first (npm run build)")
+    entries = [[p.relative_to(root).as_posix(), file_sha256(p)] for p in files]
+    entries += [[name, file_sha256(root / name)] for name in ("package.json", "bun.lock")]
+    entries += [[name, file_sha256(BENCHMARK / name)] for name in RUNNER_FILES]
+    entries.append(["harbor", harbor_version()])
     return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
 
 
-def generate_conditions(system_control=None):
-    settings = CONDITION_SETTINGS
-    if system_control is not None:
-        settings = {**settings, "systemControl": system_control}
-    try:
-        result = subprocess.run(["node", str(BENCHMARK / "harbor-conditions.mjs"), json.dumps(settings)],
-                                cwd=ROOT, check=True, capture_output=True, text=True)
-    except subprocess.CalledProcessError as error:
-        raise ValueError(f"Could not prepare benchmark configurations: {error.stderr.strip()}") from None
-    return json.loads(result.stdout)
+def derived_package(release, destination, row, setup_hosts):
+    """The cohort task with its agent and verifier offline; the environment may reach only the setup hosts."""
+    package = materialize_control(release, destination, row)
+    config = package / "task.toml"
+    raw = read_regular(config)
+    for section in (b"[agent]\n", b"[verifier]\n"):
+        if raw.count(section) != 1:
+            raise ValueError("Unexpected task network configuration")
+        raw = raw.replace(section, section + b'network_mode = "no-network"\n')
+    hosts = json.dumps(list(setup_hosts)).encode()
+    raw = raw.replace(b'network_mode = "no-network"\nbuild_timeout_sec',
+                      b'network_mode = "allowlist"\nallowed_hosts = ' + hosts + b"\nbuild_timeout_sec")
+    config.write_bytes(raw)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        task = Task(package)
+        checksum = task.checksum
+    if (task.name != row["harborTaskName"] or tree_digest(package / "tests") != row["verifierSha256"]
+            or sha(read_regular(package / "instruction.md")) != row["statementSha256"]
+            or read_regular(package / "environment/Dockerfile") != read_regular(release / row["id"] / "environment/Dockerfile")
+            or task.config.agent.explicit_phase_policy().network_mode.value != "no-network"
+            or task.config.verifier.explicit_phase_policy().network_mode.value != "no-network"
+            or task.config.environment.network_mode.value != "allowlist"):
+        raise ValueError("The derived package changed the task's verification contract")
+    if sha(task.instruction.encode()) != row["instructionSha256"]:
+        raise ValueError("Harbor's instruction differs from the frozen task instruction")
+    return task, checksum
 
 
-def prepare(release, output, version, attempts, calls=None, *, parallel, system_control=None):
-    if not VERSION_PATTERN.fullmatch(version) or attempts < 1 or (calls is not None and calls < 1):
-        raise ValueError("Provide a version label, a positive number of attempts and, optionally, a positive turn budget")
+def check_selection(model, thinking, allowed_hosts, key_env, decision_key_env, decision_models):
+    if not isinstance(model, str) or not MODEL_PATTERN.fullmatch(model):
+        raise ValueError("Select the model as provider/id")
+    if not isinstance(thinking, str) or not THINKING.fullmatch(thinking):
+        raise ValueError("Select a thinking level")
+    if not allowed_hosts or not all(isinstance(h, str) and HOST_PATTERN.fullmatch(h) for h in allowed_hosts):
+        raise ValueError("Name each model host the trials may reach (--allow-host), as a bare host name")
+    for name in (key_env, decision_key_env):
+        if name is not None and not ENV_NAME.fullmatch(name):
+            raise ValueError(f"{name!r} is not an environment variable name")
+    if key_env is None:
+        raise ValueError("Name the environment variable that holds the model's key (--key-env)")
+    if decision_models and decision_key_env is None:
+        raise ValueError("Setups use a decision model (" + ", ".join(decision_models)
+                         + "); name the environment variable that holds its key (--decision-key-env)")
+
+
+def cohort_tasks(scope, selected):
+    rows = scope["tasks"]
+    if selected is None:
+        return rows
+    known = {row["id"] for row in rows}
+    unknown = [task for task in selected if task not in known]
+    if unknown:
+        raise ValueError(f"Tasks not in the cohort: {', '.join(unknown)}")
+    return [row for row in rows if row["id"] in set(selected)]
+
+
+def describe_setups(settings_path=None):
+    """What a settings file would run, without preparing anything. The extension derives model hosts from this."""
+    settings = load_settings(settings_path)
+    setups = resolve_setups(settings)
+    tasks = cohort_tasks(json.loads(Path(settings["cohort"]).read_text()), settings["tasks"])
+    return {"settings": settings["file"], "setups": [{key: setup[key] for key in ("id", "agent", "mode", "settings", "decisionModel")}
+                                                      for setup in setups],
+            "decisionModels": sorted({s["decisionModel"] for s in setups if s["decisionModel"]}),
+            "tasks": len(tasks), "attempts": settings["attempts"], "parallel": settings["parallel"],
+            "trials": len(tasks) * len(setups) * settings["attempts"]}
+
+
+def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, decision_key_env=None, version=None):
+    loaded = load_settings(settings)
+    setups = resolve_setups(loaded)
+    decision_models = sorted({s["decisionModel"] for s in setups if s["decisionModel"]})
+    check_selection(model, thinking, allowed_hosts, key_env, decision_key_env, decision_models)
+    version = output.name if version is None else version
+    if not VERSION_PATTERN.fullmatch(version):
+        raise ValueError("A version label uses letters, digits, '.', '_' and '-'")
+    release, inventory_path, cohort_path = (Path(loaded[key]) for key in ("release", "releaseInventory", "cohort"))
     if output.exists() or output.is_relative_to(release):
         raise ValueError("Use a new run directory outside the benchmark download")
-    scope = load_scope(SCOPE)
-    inventory = validate_source(release, scope)
-    generated = generate_conditions(system_control)
+    scope = load_scope(cohort_path)
+    rows = cohort_tasks(scope, loaded["tasks"])
+    inventory = validate_source(release, scope, inventory_path)
+    versions = package_versions(ROOT)
     implementation = implementation_identity(ROOT)
     output.mkdir(parents=True, mode=0o700)
     tasks = []
-    for row in scope["tasks"]:
+    for row in rows:
         package = output / "tasks" / row["id"] / "package"
         package.parent.mkdir(parents=True)
-        task, checksum = derived_package(release, package, row)
-        tasks.append({"id": row["id"], "scope": row["scope"], "baseCommit": inventory[row["id"]]["baseCommit"],
-                      "taskName": task.name, "taskChecksum": checksum, "taskTreeSha256": tree_digest(package),
-                      "package": package.relative_to(output).as_posix(), "repository": inventory[row["id"]]["repository"]})
-    conditions = []
-    (output / "conditions").mkdir()
-    for condition in generated["conditions"]:
-        entry = {"id": condition["id"], "mode": condition["mode"], "configFile": None, "configSha256": None, "decision": False}
-        if condition["config"] is not None:
-            text = json.dumps(condition["config"], indent=2) + "\n"
-            path = output / "conditions" / f"{condition['id']}.json"
-            path.write_text(text)
-            decision = condition["config"].get("research", {}).get("decision", {}).get("mode")
-            entry.update(configFile=path.relative_to(output).as_posix(), configSha256=hashlib.sha256(text.encode()).hexdigest(),
-                         decision=decision in ("native-classifier", "chat-json"))
-        if "systemControl" in condition:
-            entry["systemControl"] = condition["systemControl"]
-        conditions.append(entry)
-    plan = {"schemaVersion": 1, "dataset": scope["dataset"], "revision": scope["revision"], "releasePath": str(release),
-            "version": version, "runNamespace": uuid4().hex[:12], "implementationSha256": implementation,
-            "piVersion": PI_VERSION, "model": MODEL,
-            "thinking": "medium", "decisionModel": DECISION_MODEL, "attempts": attempts, "parallel": parallel, "budgetCalls": calls,
-            "timeoutSec": None, "tasks": tasks, "conditions": conditions, "studies": generated["studies"]}
+        task, checksum = derived_package(release, package, row, loaded["setupHosts"])
+        tasks.append({"id": row["id"], "baseCommit": inventory[row["id"]]["baseCommit"],
+                      "repository": inventory[row["id"]]["repository"], "instructionSha256": row["instructionSha256"],
+                      "agentTimeoutSec": task.config.agent.timeout_sec, "taskName": task.name, "taskChecksum": checksum,
+                      "taskTreeSha256": tree_digest(package), "package": package.relative_to(output).as_posix()})
+    frozen = []
+    (output / "settings").mkdir()
+    for setup in setups:
+        entry = {"id": setup["id"], "agent": setup["agent"], "mode": setup["mode"], "source": setup["settings"],
+                 "settingsFile": None, "settingsSha256": setup["settingsSha256"], "decisionModel": setup["decisionModel"],
+                 "command": None}
+        if setup["settings"] is not None:
+            copy = output / "settings" / f"{setup['id']}.json"
+            shutil.copyfile(setup["settings"], copy)
+            if file_sha256(copy) != setup["settingsSha256"]:
+                raise ValueError(f"Settings file changed while preparing: {setup['settings']}")
+            entry["settingsFile"] = copy.relative_to(output).as_posix()
+        if setup["agent"] == "chungus":
+            entry["command"] = chungus_argv(model, thinking, setup["mode"], cli="dist/src/cli.js", task_file="TASK_FILE",
+                                            repo="REPOSITORY", settings=None if setup["settings"] is None else "SETTINGS_FILE",
+                                            output="OUTPUT")
+        frozen.append(entry)
+    values = {key: loaded[key] for key in ("release", "releaseInventory", "cohort", "tasks", "attempts", "parallel",
+                                           "taskTimeLimits", "setupHosts", "prices", "setups")}
+    plan = {"schemaVersion": 2, "version": version, "runNamespace": uuid4().hex[:12], "implementationSha256": implementation,
+            "harborVersion": harbor_version(), "piVersion": versions["pi"], "bunVersion": versions["bun"],
+            "dataset": scope["dataset"], "revision": scope["revision"], "releasePath": str(release),
+            "settings": {"file": loaded["file"], "sha256": loaded["sha256"], "defaults": loaded["defaults"],
+                         "defaultsSha256": loaded["defaultsSha256"], "values": values},
+            "inventory": {"path": str(inventory_path), "sha256": file_sha256(inventory_path)},
+            "cohort": {"path": str(cohort_path), "sha256": file_sha256(cohort_path)},
+            "model": model, "thinking": thinking, "keyEnv": key_env, "decisionKeyEnv": decision_key_env,
+            "allowedHosts": list(allowed_hosts), "decisionModels": decision_models,
+            "attempts": loaded["attempts"], "parallel": loaded["parallel"], "tasksFilter": loaded["tasks"],
+            "taskTimeLimits": loaded["taskTimeLimits"], "setupHosts": loaded["setupHosts"], "prices": loaded["prices"],
+            "tasks": tasks, "setups": frozen}
     (output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
     return plan
 
 
 def load_plan(output):
     plan = json.loads((output / "plan.json").read_text())
-    if ("retrySource" in plan) != (output / "retry-trials.json").exists():
-        raise ValueError("Incomplete retry plan or missing selection")
+    if plan.get("schemaVersion") != 2:
+        raise ValueError("This run was prepared by a different runner; prepare a new run")
     if implementation_identity(ROOT) != plan["implementationSha256"]:
         raise ValueError("The implementation changed since preparation; prepare a new run")
     return plan
 
 
-def confirmed_fault(error, events_path):
-    """Require the terminal diagnostic error and the corresponding failed run phase."""
-    if not error or error.get("exception_type") not in {"NonZeroAgentExitCodeError", "UnknownApiError"}:
-        return None
-    diagnostic = re.search(r"^Chungus did not settle a diagnostic attempt \(infra_error: (.+)\)$",
-                           error.get("exception_message") or "", re.MULTILINE)
-    if not diagnostic:
-        return None
-    reason = diagnostic[1]
-    map_error = re.fullmatch(r"System Control batch \[.+\]: (Unknown file description field behavior and assumptions"
-                             r"|symbols must be a nonempty string|system-control:build returned invalid JSON)", reason)
-    jev_error = re.fullmatch(r'Decision model request failed: (System One API error \(400\):\s*'
-                             r'\{\s*"detail"\s*:\s*\{\s*"error_type"\s*:\s*"max_tokens_exceeded"\s*\}\s*\})', reason)
-    if not (map_error or jev_error):
-        return None
-    start = end = last = {}
-    try:
-        with events_path.open() as stream:
-            for line in stream:
-                last = json.loads(line)
-                if last["type"] == "inference_start":
-                    start = last
-                elif last["type"] == "inference_end":
-                    end = last
-    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError):
-        return None
-    if last.get("type") != "run_end" or last.get("state") != "infra_error" or not start.get("id") or end.get("id") != start["id"]:
-        return None
-    if map_error and start.get("role") == "system-control:build" and not end.get("transportFailure"):
-        return "map-description"
-    if jev_error and start.get("role") == "decision:file_relevance" and end.get("errorMessage") == jev_error[1]:
-        return "jev-request-size"
-    return None
-
-
-def retry_candidates(source, plan, controls):
-    items = []
-    for task in plan["tasks"]:
-        if not controls[task["id"]]["eligible"]:
-            continue
-        for condition in plan["conditions"]:
-            if "systemControl" not in condition or condition["mode"] == "native-pi":
-                continue
-            for attempt in range(1, plan["attempts"] + 1):
-                config = trial_config(source, plan, task, condition, attempt)
-                result = saved_result(config)
-                # Harbor can validly grade the untouched checkout zero after an agent crash.
-                if not result or not result.get("exception_info") or not result.get("finished_at"):
-                    continue
-                if ((result.get("verifier_result") or {}).get("rewards") or {}).get("reward") == 1:
-                    continue
-                directory = config.trials_dir / config.trial_name
-                reason = confirmed_fault(result.get("exception_info"), directory / "agent/chungus-events.jsonl")
-                if reason:
-                    if (result.get("trial_name"), result.get("task_checksum"), result.get("task_name"), result["agent_info"]["name"]) != (
-                            config.trial_name, task["taskChecksum"], task["taskName"], CHUNGUS_AGENT):
-                        raise ValueError(f"Original trial identity mismatch: {directory}")
-                    items.append({"task": task["id"], "condition": condition["id"], "attempt": attempt, "reason": reason,
-                                  "sourceReceiptSha256": hashlib.sha256((directory / "result.json").read_bytes()).hexdigest()})
-    return items
-
-
-def source_plan(source, expected_hash=None):
-    data = (source / "plan.json").read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
-    if expected_hash is not None and digest != expected_hash:
-        raise ValueError("Original benchmark plan changed")
-    plan = json.loads(data)
-    if "retrySource" in plan or (plan["piVersion"], plan["model"], plan["decisionModel"], plan["thinking"]) != (
-            PI_VERSION, MODEL, DECISION_MODEL, "medium"):
-        raise ValueError("Use an original benchmark with the same Pi version and models")
-    return plan, digest
-
-
-def retry_items(output):
-    items = json.loads((output / "retry-trials.json").read_bytes())
-    if not isinstance(items, list) or not all(isinstance(item, dict) and type(item.get("attempt")) is int
-                                             and item["attempt"] >= 1 for item in items):
-        raise ValueError("Invalid retry trial list")
-    return items
-
-
-def trial_key(row):
-    return row["task"], row["condition"], row["attempt"]
-
-
-def prepare_retry(source, output):
-    if source.is_relative_to(output) or output.is_relative_to(source):
-        raise ValueError("Retry artifacts must be separate from the original run")
-    original, digest = source_plan(source)
-    validate_frozen_inputs(source, original)
-    controls = read_controls(source, original)
-    provenance = {"directory": str(source), "planSha256": digest, "implementationSha256": original["implementationSha256"]}
-    if not output.exists():
-        output.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=output.parent) as stage:
-            child = Path(stage) / "run"
-            child.mkdir(mode=0o700)
-            for name in ("tasks", "conditions"):
-                shutil.copytree(source / name, child / name)
-            (child / "controls.json").write_text(json.dumps(controls, indent=2) + "\n")
-            plan = {**original, "runNamespace": uuid4().hex[:12], "implementationSha256": implementation_identity(ROOT),
-                    "retrySource": provenance}
-            (child / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
-            (child / "retry-trials.json").write_text("[]\n")
-            validate_frozen_inputs(child, plan)
-            try:
-                child.rename(output)
-            except OSError as error:
-                if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
-                    raise
-    with inactive_run(output):
-        plan = load_plan(output)
-        if plan.get("retrySource") != provenance:
-            raise ValueError("Retry directory belongs to another source benchmark")
-        previous = retry_items(output)
-        items = retry_candidates(source, original, controls)
-        if any(row not in items for row in previous):
-            raise ValueError("Previously selected source receipt or evidence changed")
-        temporary = output / "retry-trials.tmp"
-        temporary.write_text(json.dumps(items, indent=2) + "\n")
-        temporary.replace(output / "retry-trials.json")
-        return resume_plan(output)
-
-
 def validate_frozen_inputs(output, plan):
-    for condition in plan["conditions"]:
-        if condition["configFile"] is not None:
-            config = output / condition["configFile"]
+    for setup in plan["setups"]:
+        if setup["settingsFile"] is not None:
             try:
-                matches = hashlib.sha256(read_regular(config)).hexdigest() == condition["configSha256"]
+                matches = sha(read_regular(output / setup["settingsFile"])) == setup["settingsSha256"]
             except (OSError, ValueError):
                 matches = False
             if not matches:
-                raise ValueError(f"Frozen condition changed: {condition['id']}")
+                raise ValueError(f"Frozen setup settings changed: {setup['id']}")
     for task in plan["tasks"]:
         try:
             matches = tree_digest(output / task["package"]) == task["taskTreeSha256"]
@@ -260,39 +241,44 @@ def validate_frozen_inputs(output, plan):
 
 
 def trial_name(plan, task, label):
-    # Harbor derives its Compose project from trial_name.
+    # Harbor derives its Compose project from trial_name, so it must be unique across the whole run.
     return f"{task['id']}__{label}__{plan['runNamespace']}"
 
 
-def trial_config(output, plan, task, condition, attempt):
-    options = {"version": PI_VERSION, "reasoning_effort": "medium",
-               **({} if plan["budgetCalls"] is None else {"max_turns": plan["budgetCalls"]})}
-    timeouts = {"override_timeout_sec": NO_AGENT_DEADLINE_SEC, "override_setup_timeout_sec": NO_AGENT_DEADLINE_SEC}
-    if condition["mode"] == "native-pi":
-        agent = AgentConfig(import_path="harbor_agent:NativePi", model_name=MODEL, kwargs=options, **timeouts)
-    else:
-        kwargs = {**options, "package_root": str(ROOT), "version_label": plan["version"], "calls": plan["budgetCalls"],
-                  "task_id": task["id"], "base_commit": task["baseCommit"], "mode": condition["mode"],
-                  "condition": condition["id"], "config_file": str(output / condition["configFile"]),
-                  "decision_key_env": DECISION_KEY_ENV if condition["decision"] else None}
-        if "systemControl" in condition:
-            kwargs.update(map_builder=condition["systemControl"]["builder"], repository=task["repository"])
-        # An explicit allowlist replaces Harbor's automatic inference host, so both hosts are named.
-        hosts = [INFERENCE_HOST, DECISION_HOST] if condition["decision"] else []
-        agent = AgentConfig(import_path="harbor_agent:ChungusPi", model_name=MODEL, kwargs=kwargs,
-                            extra_allowed_hosts=hosts, **timeouts)
-    # Harbor names the Docker Compose project after the trial, so the name must be unique across the whole run.
+def task_limits(plan):
+    """Lifted by default; with taskTimeLimits Harbor applies the task's own agent, verifier and build limits."""
+    if plan["taskTimeLimits"]:
+        return {}, {}
+    return ({"override_timeout_sec": NO_LIMIT_SEC},
+            {"verifier": VerifierConfig(override_timeout_sec=NO_LIMIT_SEC), "environment_build_timeout_multiplier": float(NO_LIMIT_SEC)})
+
+
+def trial_config(output, plan, task, setup, attempt):
+    agent_limits, trial_limits = task_limits(plan)
+    import_path, _ = AGENTS[setup["agent"]]
+    kwargs = {"version": plan["piVersion"], "reasoning_effort": plan["thinking"],
+              "instruction_sha256": task["instructionSha256"], "base_commit": task["baseCommit"]}
+    if setup["agent"] == "chungus":
+        kwargs.update(package_root=str(ROOT), mode=setup["mode"],
+                      settings_file=None if setup["settingsFile"] is None else str(output / setup["settingsFile"]),
+                      decision_key_env=plan["decisionKeyEnv"] if setup["decisionModel"] else None)
+    # Harbor reads the key named keyEnv from the live phase's environment and passes it only to the agent's run.
+    # An explicit host list replaces Harbor's own guess at the model host. Installing the agent is Harbor's step,
+    # not a limit the task declares, so it is never cut off.
+    agent = AgentConfig(import_path=import_path, model_name=plan["model"], model_api_key_name=plan["keyEnv"],
+                        extra_allowed_hosts=plan["allowedHosts"], kwargs=kwargs,
+                        override_setup_timeout_sec=NO_LIMIT_SEC, **agent_limits)
     return TrialConfig(task=TaskConfig(path=output / task["package"]),
-                       trial_name=trial_name(plan, task, f"{condition['id']}-{attempt}"),
+                       trial_name=trial_name(plan, task, f"{setup['id']}-{attempt}"),
                        trials_dir=output / "trials" / task["id"], agent=agent,
-                       environment=EnvironmentConfig(type="docker", delete=True, force_build=False), **NO_DEADLINES)
+                       environment=EnvironmentConfig(type="docker", delete=True, force_build=False), **trial_limits)
 
 
 def control_config(output, plan, task, name):
-    return TrialConfig(task=TaskConfig(path=output / task["package"]),
-                       trial_name=trial_name(plan, task, name),
+    _, trial_limits = task_limits(plan)
+    return TrialConfig(task=TaskConfig(path=output / task["package"]), trial_name=trial_name(plan, task, name),
                        trials_dir=output / "trials" / task["id"] / "controls", agent=AgentConfig(name=name),
-                       environment=EnvironmentConfig(type="docker", delete=True, force_build=False), **NO_DEADLINES)
+                       environment=EnvironmentConfig(type="docker", delete=True, force_build=False), **trial_limits)
 
 
 def saved_result(config):
@@ -309,16 +295,9 @@ def saved_result(config):
     return result
 
 
-def network_allocation_failed(result):
-    if result is None or result.get("agent_execution") is not None or not result.get("environment_setup"):
-        return False
-    error = result.get("exception_info")
-    return isinstance(error, dict) and DOCKER_POOL_EXHAUSTED in (error.get("exception_message") or "")
-
-
 def settled(config):
-    result = saved_result(config)
-    return result is not None and not network_allocation_failed(result)
+    # Any receipt Harbor finished is final: an errored trial counts as Harbor graded it and is never re-run.
+    return saved_result(config) is not None
 
 
 def archive_pending_attempt(config):
@@ -329,60 +308,110 @@ def archive_pending_attempt(config):
 
 
 def work_items(output, plan, eligible):
-    """Rotate conditions across task images so early completions cover more than one arm."""
+    """Rotate setups across task images so early completions cover more than one setup."""
     tasks = [task for task in plan["tasks"] if task["id"] in eligible]
-    conditions = plan["conditions"]
-    if "retrySource" in plan:
-        by_task = {task["id"]: task for task in tasks}
-        by_condition = {condition["id"]: condition for condition in conditions}
-        for item in retry_items(output):
-            task_id, condition_id, attempt = trial_key(item)
-            task, condition = by_task[task_id], by_condition[condition_id]
-            if not settled(trial_config(output, plan, task, condition, attempt)):
-                yield task, condition, attempt
-        return
+    setups = plan["setups"]
     for attempt in range(1, plan["attempts"] + 1):
-        for offset in range(len(conditions)):
+        for offset in range(len(setups)):
             for index, task in enumerate(tasks):
-                condition = conditions[(offset + index + attempt - 1) % len(conditions)]
-                if not settled(trial_config(output, plan, task, condition, attempt)):
-                    yield task, condition, attempt
+                setup = setups[(offset + index + attempt - 1) % len(setups)]
+                if not settled(trial_config(output, plan, task, setup, attempt)):
+                    yield task, setup, attempt
 
 
 def receipt(config, task, expected_agent):
-    path = config.trials_dir / config.trial_name / "result.json"
     saved = saved_result(config)
     if saved is None:
         return None
     result = TrialResult.model_validate(saved)
     if result.task_checksum != task["taskChecksum"] or result.task_name != task["taskName"] or result.agent_info.name != expected_agent:
-        raise ValueError(f"Trial receipt does not match its frozen condition: {path}")
+        raise ValueError(f"Trial receipt does not match its frozen setup: {config.trials_dir / config.trial_name}")
     return result
 
 
-def seconds(phase):
-    if phase is None or phase.started_at is None or phase.finished_at is None:
+def reward(result):
+    """A control's grade: only a clean verifier result counts."""
+    if result is None or not result.reward_valid or result.exception_info is not None:
         return None
-    return (phase.finished_at - phase.started_at).total_seconds()
+    values = result.verifier_result.rewards
+    return values["reward"] if values and set(values) == {"reward"} and values["reward"] in (0, 1) else None
 
 
-def trial_row(task, condition, attempt, result):
-    agent = result.agent_result
-    decision_receipt = ((getattr(agent, "metadata", None) or {}).get("chungus") or {})
-    map_build = decision_receipt.get("mapBuild") or {}
-    map_elapsed = map_build.get("elapsedMs")
-    return {"task": task["id"], "condition": condition["id"], "attempt": attempt, "reward": reward(result),
-            "error": result.exception_info.exception_type if result.exception_info else None,
-            "costUsd": getattr(agent, "cost_usd", None), "inputTokens": getattr(agent, "n_input_tokens", None),
-            "outputTokens": getattr(agent, "n_output_tokens", None), "agentSec": seconds(result.agent_execution),
-            "mapBuildCostUsd": map_build.get("costUsd"), "mapBuildSec": map_elapsed / 1000 if map_elapsed is not None else None,
-            # How each decision was made: by the decision model, from cache, or a recorded fallback reason.
-            "decisions": decision_receipt.get("decisions"), "decisionsByPurpose": decision_receipt.get("decisionsByPurpose")}
+def harbor_grade(saved):
+    """Harbor's grade for a trial, including one whose agent errored: Harbor grades the checkout it left."""
+    rewards = ((saved or {}).get("verifier_result") or {}).get("rewards") or {}
+    value = rewards.get("reward")
+    return int(value) if set(rewards) == {"reward"} and value in (0, 1) else None
+
+
+def outcome(saved):
+    """solved; a harness error (Harbor recorded an error, or gave no grade); or a model failure (graded 0, no error)."""
+    grade = harbor_grade(saved)
+    if grade == 1:
+        return "solved"
+    return "model failure" if grade == 0 and not saved.get("exception_info") else "harness error"
+
+
+def seconds(phase):
+    try:
+        started, finished = (datetime.fromisoformat(phase[key].replace("Z", "+00:00")) for key in ("started_at", "finished_at"))
+    except (TypeError, KeyError, AttributeError, ValueError):
+        return None
+    return (finished - started).total_seconds()
+
+
+def optional_text(path):
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        return None
+
+
+def agent_usage(setup, logs, prices):
+    """Tokens, cost and decisions from the agent's own records in a trial's agent log folder."""
+    if setup["agent"] == "pi":
+        return trial_usage(pi_calls(optional_text(logs / "pi.txt")), prices), None
+    events = optional_text(logs / "chungus-events.jsonl")
+    return trial_usage(chungus_calls(events), prices), chungus_decisions(events) if events is not None else None
+
+
+def trial_row(output, plan, task, setup, attempt):
+    config = trial_config(output, plan, task, setup, attempt)
+    saved = saved_result(config)
+    if saved is None:
+        return None
+    _, expected_agent = AGENTS[setup["agent"]]
+    if (saved.get("task_checksum"), saved.get("task_name"), (saved.get("agent_info") or {}).get("name")) != (
+            task["taskChecksum"], task["taskName"], expected_agent):
+        raise ValueError(f"Trial receipt does not match its frozen setup: {config.trials_dir / config.trial_name}")
+    usage, decisions = agent_usage(setup, config.trials_dir / config.trial_name / "agent", plan["prices"])
+    agent_sec = seconds(saved.get("agent_execution"))
+    limit = task.get("agentTimeoutSec")
+    error = saved.get("exception_info") or {}
+    metadata = ((saved.get("agent_result") or {}).get("metadata") or {}).get("chungus") or {}
+    return {"task": task["id"], "setup": setup["id"], "attempt": attempt, "outcome": outcome(saved),
+            "reward": harbor_grade(saved), "error": error.get("exception_type"), "chungusState": metadata.get("state"),
+            "agentSec": agent_sec, "trialSec": seconds(saved), "declaredAgentLimitSec": limit,
+            "overDeclaredLimit": None if agent_sec is None or limit is None else agent_sec > limit,
+            "usage": usage, "decisions": decisions}
+
+
+def interrupted_rows(output, plan):
+    """The spend of attempts that stopped before Harbor finished them; each was archived and run again."""
+    rows = []
+    for task in plan["tasks"]:
+        for setup in plan["setups"]:
+            for attempt in range(1, plan["attempts"] + 1):
+                config = trial_config(output, plan, task, setup, attempt)
+                for archive in sorted(config.trials_dir.glob(f"{config.trial_name}.interrupted-*")):
+                    usage, _ = agent_usage(setup, archive / "agent", plan["prices"])
+                    rows.append({"task": task["id"], "setup": setup["id"], "attempt": attempt, "archive": archive.name,
+                                 "usage": usage})
+    return rows
 
 
 def require_trial_networks(count):
-    # The reviewed tasks use shared verifiers and one Compose bridge per trial.
-    # Hold the probes simultaneously to verify capacity at the requested parallelism.
+    # The tasks use one Compose bridge per trial. Hold the probes simultaneously to check capacity at this parallelism.
     networks = []
     prefix = f"chungus-network-check-{uuid4().hex}"
     try:
@@ -391,9 +420,8 @@ def require_trial_networks(count):
             subprocess.run(["docker", "network", "create", "--driver", "bridge", "--internal", name],
                            check=True, capture_output=True, text=True, timeout=15)
             networks.append(name)
-    except (OSError, subprocess.SubprocessError) as error:
-        detail = f" ({DOCKER_POOL_EXHAUSTED})" if DOCKER_POOL_EXHAUSTED in str(getattr(error, "stderr", "")) else ""
-        raise RuntimeError(f"Docker allocated only {len(networks)} of {count} trial networks{detail}. "
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError(f"Docker allocated only {len(networks)} of {count} trial networks. "
                            "Free Docker network capacity or resume with lower parallelism.") from None
     finally:
         if networks:
@@ -403,20 +431,13 @@ def require_trial_networks(count):
                 raise RuntimeError(f"Docker could not remove temporary networks with prefix {prefix}") from None
 
 
-def cleanup_trial_projects(plan, selection=None):
-    # Only act on exact Compose project labels from this frozen run. The
-    # reviewed tasks use the agent environment for verification as well.
+def cleanup_trial_projects(plan):
+    # Only act on exact Compose project labels from this frozen run.
     if not re.fullmatch(r"[0-9a-f]{12}", plan["runNamespace"]):
         raise ValueError("Invalid benchmark Docker namespace")
-    if "retrySource" in plan:
-        if selection is None:
-            raise ValueError("Missing targeted cleanup selection")
-        projects = {f"{item['task']}__{item['condition']}-{item['attempt']}__{plan['runNamespace']}__env".lower()
-                    for item in selection}
-    else:
-        labels = ["nop", "oracle"] + [f"{condition['id']}-{attempt}" for condition in plan["conditions"]
-                                       for attempt in range(1, plan["attempts"] + 1)]
-        projects = {f"{trial_name(plan, task, label).lower()}__env" for task in plan["tasks"] for label in labels}
+    labels = ["nop", "oracle"] + [f"{setup['id']}-{attempt}" for setup in plan["setups"]
+                                   for attempt in range(1, plan["attempts"] + 1)]
+    projects = {f"{trial_name(plan, task, label).lower()}__env" for task in plan["tasks"] for label in labels}
     project_label = "com.docker.compose.project"
     output_format = '{{.ID}} {{.Label "com.docker.compose.project"}}'
     try:
@@ -430,16 +451,17 @@ def cleanup_trial_projects(plan, selection=None):
         raise RuntimeError("Docker could not complete cleanup for this benchmark. Resume after Docker recovers.") from None
 
 
+def record_phase(output, phase, parallel):
+    with (output / "phases.jsonl").open("a") as log:
+        log.write(json.dumps({"phase": phase, "parallel": parallel, "startedAt": datetime.now(timezone.utc).isoformat()}) + "\n")
+
+
 async def run_trials(configs, parallel, on_done):
     gate = asyncio.Semaphore(parallel)
     failures = []
-    network_blocked = False
 
     async def one(config, item):
-        nonlocal network_blocked
         async with gate:
-            if network_blocked:
-                return
             try:
                 trial = await Trial.create(config)
                 await trial.run()
@@ -447,16 +469,8 @@ async def run_trials(configs, parallel, on_done):
                 failures.append(config.trial_name)
                 print(f"trial {config.trial_name} could not run: {type(error).__name__}. See private trial logs.", flush=True)
                 return
-            if network_allocation_failed(saved_result(config)):
-                network_blocked = True
-                print(f"trial {config.trial_name} could not run: Docker subnet pool exhausted. "
-                      "Pausing new trials while active trials finish.", flush=True)
-                return
             on_done(config, item)
     await asyncio.gather(*(one(config, item) for config, item in configs))
-    if network_blocked:
-        raise RuntimeError("Docker subnet pool exhausted. Settled trials are kept. "
-                           "Free Docker network capacity and resume.")
     if failures:
         raise RuntimeError(f"{len(failures)} trial(s) could not run; see the lines above. Settled trials are kept.")
 
@@ -464,8 +478,6 @@ async def run_trials(configs, parallel, on_done):
 async def run_controls(output, parallel):
     require_docker()
     plan = load_plan(output)
-    if "retrySource" in plan:
-        raise ValueError("A targeted retry reuses the original verified controls")
     validate_frozen_inputs(output, plan)
     grades = {}
     pending = []
@@ -481,8 +493,7 @@ async def run_controls(output, parallel):
         task, name = item
         grade = reward(receipt(config, task, name))
         grades[task["id"], name] = grade
-        outcome = "no valid grade" if grade is None else f"reward {grade}"
-        print(f"control {task['id']} {name}: {outcome}", flush=True)
+        print(f"control {task['id']} {name}: {'no valid grade' if grade is None else f'reward {grade}'}", flush=True)
     cleanup_trial_projects(plan)
     require_trial_networks(min(parallel, len(pending)))
     for config, _ in pending:
@@ -506,28 +517,13 @@ async def run_controls(output, parallel):
 
 
 def collect(output, plan):
-    if "retrySource" in plan:
-        source = Path(plan["retrySource"]["directory"])
-        original, _ = source_plan(source, plan["retrySource"]["planSha256"])
-        rows = {trial_key(row): row for row in collect(source, original)}
-        by_task = {task["id"]: task for task in plan["tasks"]}
-        by_condition = {condition["id"]: condition for condition in plan["conditions"]}
-        for item in retry_items(output):
-            task_id, condition_id, attempt = trial_key(item)
-            task, condition = by_task[task_id], by_condition[condition_id]
-            config = trial_config(output, plan, task, condition, attempt)
-            result = receipt(config, task, CHUNGUS_AGENT)
-            if result is not None and not network_allocation_failed(saved_result(config)):
-                rows[trial_key(item)] = trial_row(task, condition, attempt, result)
-        return list(rows.values())
     rows = []
     for task in plan["tasks"]:
-        for condition in plan["conditions"]:
+        for setup in plan["setups"]:
             for attempt in range(1, plan["attempts"] + 1):
-                config = trial_config(output, plan, task, condition, attempt)
-                result = receipt(config, task, "pi" if condition["mode"] == "native-pi" else CHUNGUS_AGENT)
-                if result is not None:
-                    rows.append(trial_row(task, condition, attempt, result))
+                row = trial_row(output, plan, task, setup, attempt)
+                if row is not None:
+                    rows.append(row)
     return rows
 
 
@@ -536,98 +532,140 @@ def mean(values):
     return sum(known) / len(known) if known else None
 
 
-def decision_totals(rows):
-    counted = [row.get("decisions") for row in rows if row.get("decisions")]
-    if not counted:
+def add_counts(total, counts):
+    for key, value in (counts or {}).items():
+        if isinstance(value, dict):
+            add_counts(total.setdefault(key, {}), value)
+        else:
+            total[key] = total.get(key, 0) + value
+    return total
+
+
+def merge_counts(items):
+    """Sum (possibly nested) count maps; None when there are none."""
+    items = list(items)
+    if not items:
         return None
-    totals = {}
-    for counts in counted:
-        for reason, count in counts.items():
-            totals[reason] = totals.get(reason, 0) + count
-    return totals
+    total = {}
+    for counts in items:
+        add_counts(total, counts)
+    return total
 
 
-def decisions_by_purpose(rows):
-    reported = [row["decisionsByPurpose"] for row in rows if row.get("decisionsByPurpose") is not None]
-    if not reported:
-        return None
-    totals = {}
-    for report in reported:
-        for purpose, counts in report.items():
-            by_reason = totals.setdefault(purpose, {})
-            for reason, count in counts.items():
-                by_reason[reason] = by_reason.get(reason, 0) + count
-    return totals
+def setup_summary(setup, rows, interrupted):
+    usage = [row["usage"] for row in rows]
+    errors = [row["error"] or "no grade" for row in rows if row["outcome"] == "harness error"]
+    complete = [u for u in usage if u["costComplete"]]
+    agent_sec = [row["agentSec"] for row in rows if row["agentSec"] is not None]
+    decisions = [row["decisions"] for row in rows if row.get("decisions")]
+    return {"agent": setup["agent"], "mode": setup["mode"], "settingsSha256": setup["settingsSha256"],
+            "decisionModel": setup["decisionModel"], "trials": len(rows),
+            "solved": sum(row["outcome"] == "solved" for row in rows),
+            "modelFailures": sum(row["outcome"] == "model failure" for row in rows), "harnessErrors": len(errors),
+            "harnessErrorTypes": merge_counts({error: 1} for error in errors) or {},
+            "solveRate": sum(row["outcome"] == "solved" for row in rows) / len(rows) if rows else None,
+            # Known cost across every trial, and the mean over trials whose every call has a price.
+            "knownCostUsd": sum(u["costUsd"] for u in usage if u["costUsd"] is not None),
+            "meanCostUsd": mean(u["costUsd"] for u in complete), "costCompleteTrials": len(complete),
+            "costSources": sorted({source for u in usage for source in u["costSources"]}),
+            "unpricedCalls": sum(u["unpricedCalls"] or 0 for u in usage),
+            "meanInputTokens": mean(u["inputTokens"] for u in usage), "meanOutputTokens": mean(u["outputTokens"] for u in usage),
+            "meanCacheReadTokens": mean(u["cacheReadTokens"] for u in usage),
+            "decisionCalls": sum(u["decisionCalls"] or 0 for u in usage),
+            "decisionCostUsd": sum(u["decisionCostUsd"] or 0 for u in usage),
+            "meanAgentSec": mean(agent_sec), "maxAgentSec": max(agent_sec) if agent_sec else None,
+            "overDeclaredLimit": sum(row["overDeclaredLimit"] is True for row in rows),
+            "interruptedAttempts": len(interrupted),
+            "interruptedCostUsd": sum(r["usage"]["costUsd"] for r in interrupted if r["usage"]["costUsd"] is not None),
+            "decisions": merge_counts(d["byReason"] for d in decisions),
+            "decisionsByPurpose": merge_counts(d["byPurpose"] for d in decisions)}
 
 
-def summarize(plan, rows):
-    conditions = {}
-    for condition in plan["conditions"]:
-        mine = [row for row in rows if row["condition"] == condition["id"]]
-        graded = [row for row in mine if row["reward"] is not None]
-        conditions[condition["id"]] = {
-            "trials": len(mine), "solved": sum(row["reward"] == 1 for row in graded), "failed": sum(row["reward"] == 0 for row in graded),
-            "errors": len(mine) - len(graded), "solveRate": (sum(row["reward"] for row in graded) / len(graded)) if graded else None,
-            "meanCostUsd": mean(row["costUsd"] for row in mine),
-            "meanMapBuildCostUsd": mean(row.get("mapBuildCostUsd") for row in mine),
-            "meanMapBuildSec": mean(row.get("mapBuildSec") for row in mine),
-            "meanInputTokens": mean(row["inputTokens"] for row in mine),
-            "meanOutputTokens": mean(row["outputTokens"] for row in mine), "meanAgentSec": mean(row["agentSec"] for row in mine),
-            "decisions": decision_totals(mine), "decisionsByPurpose": decisions_by_purpose(mine)}
-    by_key = {(row["task"], row["attempt"], row["condition"]): row for row in rows}
-    studies = []
-    for study in plan["studies"]:
-        comparisons = []
-        for pair in study["comparisons"]:
-            paired = [(a, by_key.get((a["task"], a["attempt"], pair["condition"]))) for a in rows if a["condition"] == pair["baseline"]]
-            paired = [(a, b) for a, b in paired if b is not None and a["reward"] is not None and b["reward"] is not None]
-            costs = [(a["costUsd"], b["costUsd"]) for a, b in paired if a["costUsd"] is not None and b["costUsd"] is not None]
-            comparisons.append({**pair, "pairedTrials": len(paired),
-                                "solveRateDifference": (sum(b["reward"] - a["reward"] for a, b in paired) / len(paired)) if paired else None,
-                                "costRatio": (sum(b for _, b in costs) / sum(a for a, _ in costs)) if costs and sum(a for a, _ in costs) else None})
-        studies.append({"id": study["id"], "question": study.get("question"), "comparisons": comparisons})
-    return {"conditions": conditions, "studies": studies}
+def comparison(rows, setup, baseline, kind):
+    by_key = {(row["task"], row["attempt"]): row for row in rows if row["setup"] == baseline["id"]}
+    pairs = [(by_key[(row["task"], row["attempt"])], row) for row in rows
+             if row["setup"] == setup["id"] and (row["task"], row["attempt"]) in by_key]
+    costs = [(a["usage"]["costUsd"], b["usage"]["costUsd"]) for a, b in pairs if a["usage"]["costComplete"] and b["usage"]["costComplete"]]
+    base_cost = sum(a for a, _ in costs)
+    return {"setup": setup["id"], "baseline": baseline["id"], "kind": kind, "pairedTrials": len(pairs),
+            "solveRateDifference": (sum((b["outcome"] == "solved") - (a["outcome"] == "solved") for a, b in pairs) / len(pairs))
+            if pairs else None,
+            "costPairs": len(costs), "costRatio": sum(b for _, b in costs) / base_cost if costs and base_cost else None}
 
 
-def decisions_cell(totals):
-    if not totals:
+def summarize(plan, rows, interrupted=()):
+    setups = {setup["id"]: setup_summary(setup, [row for row in rows if row["setup"] == setup["id"]],
+                                         [row for row in interrupted if row["setup"] == setup["id"]]) for setup in plan["setups"]}
+    comparisons = []
+    standalone = [setup for setup in plan["setups"] if setup["agent"] == "pi"]
+    for setup in plan["setups"]:
+        if setup["agent"] != "chungus":
+            continue
+        comparisons += [comparison(rows, setup, pi, "standalone Pi") for pi in standalone]
+        if setup["settingsFile"] is not None:
+            comparisons += [comparison(rows, setup, plain, "same mode without settings") for plain in plan["setups"]
+                            if plain["agent"] == "chungus" and plain["mode"] == setup["mode"] and plain["settingsFile"] is None]
+    return {"setups": setups, "comparisons": comparisons}
+
+
+def phases_used(output):
+    path = output / "phases.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.is_file() else []
+
+
+def fmt(value, digits=3):
+    if value is None:
         return "–"
-    fallback = ", ".join(f"{reason} {count}" for reason, count in sorted(totals.items()) if reason not in ("model", "cache"))
-    return f"{totals.get('model', 0)} · {totals.get('cache', 0)} · {fallback or '0'}"
+    return f"{value:.{digits}f}" if isinstance(value, float) else str(value)
 
 
 def write_report(output, plan, rows, controls):
-    summary = {"version": plan["version"], "model": plan["model"], "decisionModel": plan["decisionModel"],
-               "attempts": plan["attempts"], "eligibleTasks": sorted(task for task, entry in controls.items() if entry["eligible"]),
-               **summarize(plan, rows)}
-    retry_note = ""
-    if "retrySource" in plan:
-        items = retry_items(output)
-        summary.update(retrySource=plan["retrySource"], retryImplementationSha256=plan["implementationSha256"], retryTrials=items)
-        retry_note = (f"<p>Targeted retry of {len(items)} confirmed Chungus errors. Completed retries replace their original "
-                      "rows in this comparison. Other rows come from the original run. Costs shown for replaced rows "
-                      "are for the retry alone. Original receipts and costs remain in the source run.</p>")
+    interrupted = interrupted_rows(output, plan)
+    summary = {"version": plan["version"], "model": plan["model"], "thinking": plan["thinking"],
+               "decisionModels": plan["decisionModels"], "attempts": plan["attempts"], "taskTimeLimits": plan["taskTimeLimits"],
+               "prices": plan["prices"], "phases": phases_used(output),
+               "eligibleTasks": sorted(task for task, entry in controls.items() if entry["eligible"]),
+               **summarize(plan, rows, interrupted)}
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    fmt = lambda value, digits=3: "–" if value is None else (f"{value:.{digits}f}" if isinstance(value, float) else str(value))
-    lines = "".join(f"<tr><td>{html.escape(cid)}</td><td>{fmt(c['solveRate'])}</td><td>{c['solved']}</td><td>{c['failed']}</td>"
-                    f"<td>{c['errors']}</td><td>{fmt(c['meanCostUsd'], 4)}</td><td>{fmt(c['meanMapBuildCostUsd'], 4)}</td><td>{fmt(c['meanMapBuildSec'], 2)}</td><td>{fmt(c['meanInputTokens'], 0)}</td>"
-                    f"<td>{fmt(c['meanOutputTokens'], 0)}</td><td>{fmt(c['meanAgentSec'], 0)}</td>"
-                    f"<td>{html.escape(decisions_cell(c['decisions']))}</td></tr>"
-                    for cid, c in summary["conditions"].items())
-    map_note = ""
-    if any("systemControl" in condition for condition in plan["conditions"]):
-        map_note = "<p>Mapped trials build their repository maps inside Harbor. Trial time and cost include map building.</p>"
-    compare = "".join(f"<tr><td>{html.escape(s['id'])}</td><td>{html.escape(p['baseline'])}</td><td>{html.escape(p['condition'])}</td>"
-                      f"<td>{p['pairedTrials']}</td><td>{fmt(p['solveRateDifference'])}</td><td>{fmt(p['costRatio'], 2)}</td></tr>"
-                      for s in summary["studies"] for p in s["comparisons"])
-    (output / "report.html").write_text(f"""<!doctype html><meta charset="utf-8"><title>Chungus SWE-rebench benchmark</title>
-<style>body{{font:14px system-ui;margin:24px;color:#111;background:#fff}}table{{border-collapse:collapse;margin:12px 0 28px}}td,th{{border:1px solid #ccc;padding:4px 8px;text-align:right}}td:first-child,th:first-child{{text-align:left}}
-@media (prefers-color-scheme: dark){{body{{color:#eee;background:#111}}td,th{{border-color:#444}}}}</style>
-<h1>Chungus SWE-rebench benchmark · {html.escape(plan['version'])}</h1>
-<p>{len(summary['eligibleTasks'])} tasks that pass the official controls · {plan['attempts']} attempts · {html.escape(plan['model'])} medium · decision model {html.escape(plan['decisionModel']['provider'])}/{html.escape(plan['decisionModel']['id'])} · no turn, time or dollar limit. Costs are Pi catalog estimates. Errors are infrastructure or provider failures, not task failures.</p>
-{retry_note}{map_note}
-<h2>By configuration</h2><table><tr><th>Configuration</th><th>Solve rate</th><th>Solved</th><th>Not solved</th><th>Errors</th><th>Mean trial cost $</th><th>Mean map build cost $</th><th>Mean map build s</th><th>Mean input tokens</th><th>Mean output tokens</th><th>Mean agent s</th><th>Decisions: model · cache · fallback</th></tr>{lines}</table>
-<h2>Comparisons (same task and attempt, both graded)</h2><table><tr><th>Study</th><th>Baseline</th><th>Configuration</th><th>Pairs</th><th>Solve-rate difference</th><th>Cost ratio</th></tr>{compare}</table>""")
+    (output / "trials.json").write_text(json.dumps({"trials": rows, "interrupted": interrupted}, indent=2) + "\n")
+    e = html.escape
+    by_setup = "".join(
+        f"<tr><td>{e(sid)}</td><td>{e(s['mode'] or 'standalone Pi')}</td><td>{fmt(s['solveRate'])}</td><td>{s['solved']}</td>"
+        f"<td>{s['modelFailures']}</td><td>{s['harnessErrors']}</td><td>{fmt(s['meanCostUsd'], 4)}</td>"
+        f"<td>{s['costCompleteTrials']}/{s['trials']}</td><td>{e(', '.join(s['costSources']) or '–')}</td>"
+        f"<td>{fmt(s['decisionCostUsd'], 4)}</td><td>{fmt(s['meanInputTokens'], 0)}</td><td>{fmt(s['meanOutputTokens'], 0)}</td>"
+        f"<td>{fmt(s['meanAgentSec'], 0)}</td><td>{fmt(s['maxAgentSec'], 0)}</td><td>{s['overDeclaredLimit']}</td>"
+        f"<td>{s['interruptedAttempts']} · {fmt(s['interruptedCostUsd'], 4)}</td></tr>"
+        for sid, s in summary["setups"].items())
+    compare = "".join(f"<tr><td>{e(c['setup'])}</td><td>{e(c['baseline'])}</td><td>{e(c['kind'])}</td><td>{c['pairedTrials']}</td>"
+                      f"<td>{fmt(c['solveRateDifference'])}</td><td>{c['costPairs']}</td><td>{fmt(c['costRatio'], 2)}</td></tr>"
+                      for c in summary["comparisons"])
+    trials = "".join(f"<tr><td>{e(r['task'])}</td><td>{e(r['setup'])}</td><td>{r['attempt']}</td><td>{e(r['outcome'])}</td>"
+                     f"<td>{e(r['error'] or '')}</td><td>{fmt(r['agentSec'], 0)}</td><td>{fmt(r['declaredAgentLimitSec'], 0)}</td>"
+                     f"<td>{fmt(r['usage']['costUsd'], 4)}</td><td>{e(', '.join(r['usage']['costSources']))}</td></tr>"
+                     for r in rows)
+    prices = ", ".join(f"{model}: {', '.join(f'{k} ${v}/M' for k, v in price.items())}" for model, price in plan["prices"].items())
+    limits = "the tasks' own declared limits" if plan["taskTimeLimits"] else "no time limit (the tasks' declared limits are lifted)"
+    (output / "report.html").write_text(f"""<!doctype html><meta charset="utf-8"><title>SWE-rebench benchmark</title>
+<style>:root{{--fg:#111;--bg:#fff;--line:#ccc}}@media (prefers-color-scheme: dark){{:root{{--fg:#eee;--bg:#111;--line:#444}}}}
+body{{font:14px system-ui;margin:24px;color:var(--fg);background:var(--bg)}}table{{border-collapse:collapse;margin:12px 0 28px}}
+td,th{{border:1px solid var(--line);padding:4px 8px;text-align:right}}td:first-child,th:first-child{{text-align:left}}</style>
+<h1>SWE-rebench benchmark · {e(plan['version'])}</h1>
+<p>{len(summary['eligibleTasks'])} tasks that pass the official controls · {plan['attempts']} attempts · {e(plan['model'])} thinking {e(plan['thinking'])}
+· decision models: {e(', '.join(plan['decisionModels']) or 'none')} · {limits}.</p>
+<p>Unsolved trials are split into model failures (Harbor graded the result 0 and recorded no error) and harness errors
+(Harbor recorded an error, or gave no grade). An errored trial counts as Harbor graded it and is not re-run.
+Each call's cost comes from the provider's bill, a price in the benchmark settings, or Pi's catalog, in that order; a call with
+none is unpriced and its tokens are still counted. Mean cost covers only trials whose every call is priced. An attempt
+interrupted before Harbor finished it is run again; its spend is shown separately.
+Price settings: {e(prices or 'none')}.</p>
+<h2>By setup</h2><table><tr><th>Setup</th><th>Mode</th><th>Solve rate</th><th>Solved</th><th>Model failures</th><th>Harness errors</th>
+<th>Mean cost $</th><th>Fully priced</th><th>Cost sources</th><th>Decision model $</th><th>Mean input tokens</th><th>Mean output tokens</th>
+<th>Mean agent s</th><th>Max agent s</th><th>Over declared limit</th><th>Interrupted attempts · known $</th></tr>{by_setup}</table>
+<h2>Comparisons (same task and attempt)</h2><table><tr><th>Setup</th><th>Baseline</th><th>Kind</th><th>Pairs</th>
+<th>Solve-rate difference</th><th>Cost pairs</th><th>Cost ratio</th></tr>{compare}</table>
+<h2>Trials</h2><table><tr><th>Task</th><th>Setup</th><th>Attempt</th><th>Outcome</th><th>Error</th><th>Agent s</th>
+<th>Declared limit s</th><th>Cost $</th><th>Cost source</th></tr>{trials}</table>""")
     return summary
 
 
@@ -635,7 +673,7 @@ def read_controls(output, plan):
     try:
         controls = json.loads((output / "controls.json").read_text())
     except FileNotFoundError:
-        raise ValueError("This benchmark has no completed controls and cannot resume live trials") from None
+        raise ValueError("This benchmark has no completed controls and cannot run live trials") from None
     if not isinstance(controls, dict) or controls.keys() != {task["id"] for task in plan["tasks"]}:
         raise ValueError("Saved controls do not match the frozen task set")
     for task, entry in controls.items():
@@ -649,35 +687,25 @@ def resume_plan(output):
     plan = load_plan(output)
     validate_frozen_inputs(output, plan)
     result = {"version": plan["version"], "parallel": plan["parallel"]}
-    if "retrySource" in plan:
-        selection, digest = verified_retry_selection(output, plan)
-        result.update(selectionSha256=digest, selected=len(selection))
     if (output / "controls.json").is_file():
         eligible = {task for task, entry in read_controls(output, plan).items() if entry["eligible"]}
     else:
-        # Until the controls finish, every reviewed task could still qualify.
+        # Until the controls finish, every task could still qualify.
         eligible = {task["id"] for task in plan["tasks"]}
         result["controlsPending"] = True
     return {**result, "remaining": sum(1 for _ in work_items(output, plan, eligible))}
 
 
-def verified_retry_selection(output, plan):
-    source = Path(plan["retrySource"]["directory"])
-    original, _ = source_plan(source, plan["retrySource"]["planSha256"])
-    if (plan["runNamespace"] == original["runNamespace"] or
-            any(plan.get(key) != value for key, value in original.items() if key not in {"implementationSha256", "runNamespace"})):
-        raise ValueError("Retry must preserve the original benchmark configuration and use its own Docker namespace")
-    controls = read_controls(source, original)
-    if read_controls(output, plan) != controls:
-        raise ValueError("Retry controls differ from the original")
-    items = retry_items(output)
-    approved = {trial_key(i): i for i in retry_candidates(source, original, controls)}
-    if len({trial_key(i) for i in items}) != len(items) or any(approved.get(trial_key(i)) != i for i in items):
-        raise ValueError("Retry selection contains a duplicate or an unconfirmed source failure")
-    return items, hashlib.sha256(json.dumps(items, sort_keys=True).encode()).hexdigest()
+def require_keys(plan):
+    names = [plan["keyEnv"]]
+    if any(setup["decisionModel"] for setup in plan["setups"]):
+        names.append(plan["decisionKeyEnv"])
+    for name in names:
+        if not os.environ.get(name, "").strip():
+            raise ValueError(f"{name} is required for live trials; no model calls were made")
 
 
-async def run_live(output, parallel, selection_sha256=None):
+async def run_live(output, parallel):
     require_docker()
     plan = load_plan(output)
     controls = read_controls(output, plan)
@@ -685,33 +713,23 @@ async def run_live(output, parallel, selection_sha256=None):
     eligible = [task for task, entry in controls.items() if entry["eligible"]]
     if not eligible:
         raise ValueError("No task passed its official controls; no model calls were made")
-    if not os.environ.get("OPENAI_API_KEY", "").strip():
-        raise ValueError("OPENAI_API_KEY is required for live trials; no model calls were made")
-    if any(condition["decision"] for condition in plan["conditions"]) and not os.environ.get(DECISION_KEY_ENV, "").strip():
-        raise ValueError(f"{DECISION_KEY_ENV} is required for the decision-model configurations; no model calls were made")
-    selection = None
-    total = len(eligible) * len(plan["conditions"]) * plan["attempts"]
-    if "retrySource" in plan or selection_sha256 is not None:
-        if "retrySource" not in plan:
-            raise ValueError("Expected a targeted retry")
-        selection, digest = verified_retry_selection(output, plan)
-        if digest != selection_sha256:
-            raise ValueError("Retry selection changed or was not confirmed. Preview it again.")
-        total = len(selection)
+    require_keys(plan)
+    total = len(eligible) * len(plan["setups"]) * plan["attempts"]
     items = list(work_items(output, plan, eligible))
     done_count = [total - len(items)]
 
     def done(config, item):
-        task, condition, attempt = item
-        result = receipt(config, task, "pi" if condition["mode"] == "native-pi" else CHUNGUS_AGENT)
+        task, setup, attempt = item
+        row = trial_row(output, plan, task, setup, attempt)
         done_count[0] += 1
-        row = trial_row(task, condition, attempt, result)
-        outcome = row["error"] or ("solved" if row["reward"] == 1 else "not solved")
-        print(f"trial {done_count[0]}/{total} {task['id']} {condition['id']} attempt {attempt}: {outcome}", flush=True)
+        detail = f" ({row['error'] or 'no grade'})" if row["outcome"] == "harness error" else ""
+        print(f"trial {done_count[0]}/{total} {task['id']} {setup['id']} attempt {attempt}: {row['outcome']}{detail}"
+              f" · {fmt(row['agentSec'], 0)} s", flush=True)
         write_report(output, plan, collect(output, plan), controls)
     pending = [(trial_config(output, plan, *item), item) for item in items]
-    cleanup_trial_projects(plan, selection)
+    cleanup_trial_projects(plan)
     require_trial_networks(min(parallel, len(pending)))
+    record_phase(output, "live", parallel)
     for config, _ in pending:
         archive_pending_attempt(config)
     try:
@@ -733,89 +751,84 @@ def inactive_run(output):
         yield
 
 
-async def run_managed_phase(output, phase, parallel, selection_sha256=None):
+async def run_managed_phase(output, phase, parallel):
     loop = asyncio.get_running_loop()
     loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     try:
         if phase == "controls":
+            record_phase(output, "controls", parallel)
             await run_controls(output, parallel)
         else:
-            await run_live(output, parallel, selection_sha256)
+            await run_live(output, parallel)
     finally:
         loop.remove_signal_handler(signal.SIGTERM)
 
 
+def parser():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    phases = parser.add_subparsers(dest="phase", required=True)
+    setups = phases.add_parser("setups", help="List what a benchmark settings file would run")
+    setups.add_argument("--settings", type=Path, help="Benchmark settings file (default: harbor-benchmark.json)")
+    prepare_phase = phases.add_parser("prepare", help="Freeze the tasks, setups and selection; no model calls")
+    prepare_phase.add_argument("--output", required=True, type=Path)
+    prepare_phase.add_argument("--settings", type=Path, help="Benchmark settings file (default: harbor-benchmark.json)")
+    prepare_phase.add_argument("--model", required=True, help="provider/id, for standalone Pi and every Chungus setup")
+    prepare_phase.add_argument("--thinking", required=True, help="Thinking level, for standalone Pi and every Chungus setup")
+    prepare_phase.add_argument("--allow-host", required=True, action="append", dest="allowed_hosts",
+                               help="A host the agents may reach: the model's, and each decision model's (repeat)")
+    prepare_phase.add_argument("--key-env", required=True, help="Environment variable holding the model's key")
+    prepare_phase.add_argument("--decision-key-env", help="Environment variable holding the decision model's key")
+    prepare_phase.add_argument("--version", help="Label for this run (default: the output folder's name)")
+    for name in ("controls", "live"):
+        phase = phases.add_parser(name)
+        phase.add_argument("--output", required=True, type=Path)
+        phase.add_argument("--parallel", type=int, help="Trials at once (default: the plan's)")
+        if name == "live":
+            phase.add_argument("--confirm-live", action="store_true", help="Explicitly approve paid model calls")
+    for name in ("resume", "report", "cleanup"):
+        phases.add_parser(name).add_argument("--output", required=True, type=Path)
+    return parser
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("prepare", "prepare-retry", "controls", "live", "resume", "report", "cleanup"))
-    parser.add_argument("--source", type=Path, help="Original benchmark for prepare-retry")
-    parser.add_argument("--selection-sha256", help="Confirmed targeted retry list for the live phase")
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--release", type=Path)
-    parser.add_argument("--version")
-    parser.add_argument("--attempts", type=int)
-    parser.add_argument("--calls", type=int)
-    parser.add_argument("--parallel", type=int)
-    parser.add_argument("--map-builder", help="In-trial System Control map builder (openai/model or none)")
-    parser.add_argument("--map-variant", choices=("plain", "criticality"))
-    parser.add_argument("--map-maintainer", help="Optional in-trial map maintenance model (openai/model)")
-    parser.add_argument("--map-maintainer-thinking", choices=("off", "minimal", "low", "medium", "high", "xhigh", "max"))
-    parser.add_argument("--handoff-tokens", type=int, help="Optional token budget for the joint handoff arm")
-    parser.add_argument("--all-conditions", action="store_true", help="Combine the full check-free decision suite and the map arms")
-    parser.add_argument("--confirm-live", action="store_true", help="Explicitly approve paid model calls")
-    args = parser.parse_args()
-    output = args.output.resolve()
-    map_flags = (args.map_builder, args.map_variant, args.map_maintainer, args.map_maintainer_thinking,
-                 args.handoff_tokens)
-    if (args.all_conditions or any(flag is not None for flag in map_flags)) and (args.phase != "prepare" or args.map_builder is None):
-        parser.error("System Control flags require prepare with --map-builder")
-    if args.map_maintainer_thinking is not None and args.map_maintainer is None:
-        parser.error("--map-maintainer-thinking requires --map-maintainer")
-    system_control = None
-    if args.map_builder is not None:
-        system_control = {"builder": args.map_builder, "variant": args.map_variant or "plain"}
-        if args.handoff_tokens is not None:
-            system_control["handoffTokens"] = args.handoff_tokens
-        if args.all_conditions:
-            system_control["allConditions"] = True
-        if args.map_maintainer is not None:
-            provider, separator, model = args.map_maintainer.partition("/")
-            if not separator:
-                parser.error("--map-maintainer must have the form openai/model")
-            system_control["maintain"] = {"provider": provider, "id": model,
-                                          **({"thinkingLevel": args.map_maintainer_thinking} if args.map_maintainer_thinking else {})}
+    arguments = parser()
+    args = arguments.parse_args()
+    try:
+        run_phase(arguments, args)
+    except (ValueError, RuntimeError) as error:
+        arguments.exit(1, f"{error}\n")
+
+
+def run_phase(arguments, args):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
-        if args.phase == "prepare-retry":
-            if args.source is None:
-                parser.error("prepare-retry requires --source")
-            print(json.dumps(prepare_retry(args.source.resolve(), output)), flush=True)
-        elif args.phase == "prepare":
-            if args.release is None or args.version is None or args.attempts is None or args.parallel is None or args.parallel < 1:
-                parser.error("prepare requires --release, --version, --attempts and --parallel N")
-            plan = prepare(args.release.resolve(), output, args.version, args.attempts, args.calls, parallel=args.parallel,
-                           system_control=system_control)
-            tasks, conditions, attempts = len(plan["tasks"]), len(plan["conditions"]), plan["attempts"]
-            mapped = sum("systemControl" in condition for condition in plan["conditions"])
-            print(json.dumps({"tasks": tasks, "conditions": conditions, "attempts": attempts,
-                              "trials": tasks * conditions * attempts,
-                              **({"mapBuilds": tasks * mapped * attempts} if mapped else {})}), flush=True)
-        else:
-            with inactive_run(output):
-                if args.phase == "resume":
-                    print(json.dumps(resume_plan(output)), flush=True)
-                elif args.phase == "report":
-                    plan = load_plan(output)
-                    write_report(output, plan, collect(output, plan), read_controls(output, plan))
-                elif args.phase == "cleanup":
-                    plan = load_plan(output)
-                    cleanup_trial_projects(plan, verified_retry_selection(output, plan)[0] if "retrySource" in plan else None)
-                else:
-                    if args.parallel is None or args.parallel < 1:
-                        parser.error(f"{args.phase} requires --parallel N")
-                    if args.phase == "live" and not args.confirm_live:
-                        parser.error("live requires --confirm-live")
-                    asyncio.run(run_managed_phase(output, args.phase, args.parallel, args.selection_sha256))
+        if args.phase == "setups":
+            print(json.dumps(describe_setups(args.settings)), flush=True)
+            return
+        output = args.output.resolve()
+        if args.phase == "prepare":
+            plan = prepare(output, settings=args.settings, model=args.model, thinking=args.thinking,
+                           allowed_hosts=args.allowed_hosts, key_env=args.key_env, decision_key_env=args.decision_key_env,
+                           version=args.version)
+            tasks, setups, attempts = len(plan["tasks"]), len(plan["setups"]), plan["attempts"]
+            print(json.dumps({"tasks": tasks, "setups": setups, "attempts": attempts, "parallel": plan["parallel"],
+                              "trials": tasks * setups * attempts}), flush=True)
+            return
+        with inactive_run(output):
+            if args.phase == "resume":
+                print(json.dumps(resume_plan(output)), flush=True)
+            elif args.phase == "report":
+                plan = load_plan(output)
+                write_report(output, plan, collect(output, plan), read_controls(output, plan))
+            elif args.phase == "cleanup":
+                cleanup_trial_projects(load_plan(output))
+            else:
+                parallel = args.parallel if args.parallel is not None else json.loads((output / "plan.json").read_text())["parallel"]
+                if parallel < 1:
+                    arguments.error("--parallel must be at least 1")
+                if args.phase == "live" and not args.confirm_live:
+                    arguments.error("live requires --confirm-live")
+                asyncio.run(run_managed_phase(output, args.phase, parallel))
 
 
 if __name__ == "__main__":

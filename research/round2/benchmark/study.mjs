@@ -26,7 +26,8 @@ const isoDate = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test
  * full private-judge provenance still require independent human audit. */
 export function requirePrimaryLcbCohort(cohort, expectedTasks) {
   if (cohort?.purpose !== "primary") throw new Error("Confirmatory LCB requires a reviewed primary cohort (not a historical or unknown-date dataset)");
-  if (cohort.modelProvider !== "openai" || !["gpt-6-luna", "gpt-5.6-luna"].includes(cohort.modelId) || !isoDate(cohort.modelCutoff) ||
+  if (typeof cohort.modelProvider !== "string" || !cohort.modelProvider || typeof cohort.modelId !== "string" || !cohort.modelId ||
+      !isoDate(cohort.modelCutoff) ||
       !isoDate(cohort.datasetAsOf) || cohort.datasetAsOf <= cohort.modelCutoff ||
       !Number.isSafeInteger(cohort.minimumTasks) || cohort.minimumTasks < 2 || !Number.isFinite(cohort.minimumMediumOrHardFraction) ||
       cohort.minimumMediumOrHardFraction <= 0 || cohort.minimumMediumOrHardFraction > 1 ||
@@ -49,17 +50,15 @@ export function requirePrimaryLcbCohort(cohort, expectedTasks) {
   return cohort;
 }
 
-/** `localChecks` applies the requirements of the local study path (dollar ceiling, pinned check
- * sandbox, public checks). Harbor runs tasks in their own environment with the official grader. */
-export function buildStudies(base, kind, settings = {}, { localChecks = true } = {}) {
+export function buildStudies(base, kind, settings = {}) {
   if (kind !== "swe" && kind !== "lcb") throw new Error("Expected a reviewed LCB or SWE preparation");
-  if (localChecks && (!Number.isFinite(base.maxCostUsd) || base.maxCostUsd <= 0)) throw new Error("Set a positive explicit maxCostUsd");
+  if (!Number.isFinite(base.maxCostUsd) || base.maxCostUsd <= 0) throw new Error("Set a positive explicit maxCostUsd");
   if (base.maxCalls !== undefined) integer(base.maxCalls, "maxCalls", 1, Number.MAX_SAFE_INTEGER);
   // A token ceiling is optional: cached input re-sent by multi-call arms would otherwise bind first.
   if (base.maxTokens !== undefined) integer(base.maxTokens, "maxTokens", 1, 1_000_000_000);
-  if (localChecks && !/@sha256:[a-f0-9]{64}$/.test(base.sandbox?.image ?? "")) throw new Error("Use a preloaded sandbox image pinned by digest");
+  if (!/@sha256:[a-f0-9]{64}$/.test(base.sandbox?.image ?? "")) throw new Error("Use a preloaded sandbox image pinned by digest");
   if (Object.keys(base.models?.roles ?? {}).length) throw new Error("Base must not override role models");
-  if (localChecks && kind === "swe" && (!base.repo?.allowedPaths?.length || !base.repo?.checks?.length))
+  if (kind === "swe" && (!base.repo?.allowedPaths?.length || !base.repo?.checks?.length))
     throw new Error("Use a reviewed local repository policy with real public checks");
 
   const s = {
@@ -151,8 +150,7 @@ export function buildStudies(base, kind, settings = {}, { localChecks = true } =
   add("scheduler", "Does conditional scheduling improve cost or quality compared with the same task-driven control?",
     [control, variant("unblock", r => { r.scheduler.order = "unblock"; }),
       variant("no-manager", r => { r.scheduler.manager = "never"; }),
-      // Without public checks, the finalizer never has a failing check to repair.
-      ...(localChecks ? [variant("no-finalizer", r => { r.scheduler.finalizer = false; })] : [])]);
+      variant("no-finalizer", r => { r.scheduler.finalizer = false; })]);
 
   // A separate, explicitly named comparison permits exactly one role change.
   if (settings.managerModel !== undefined) {
@@ -176,11 +174,9 @@ export function buildStudies(base, kind, settings = {}, { localChecks = true } =
       variant("decision-both", r => { paid(r); r.context.selection = "decision"; r.context.compaction = "decision"; }, compactRecall.config)]
       : [selectedRecall, ranked];
     add("context-decision", "Does a paid relevance/retention decision improve the cost–quality trade-off over lexical policies?", decisionContext);
-    add("routing", localChecks ? "Do entry routing and continuation save more than their decisions cost?"
-      : "Does entry routing save more than its decisions cost?",
+    add("routing", "Do entry routing and continuation save more than their decisions cost?",
       [control, variant("entry", r => { paid(r); r.scheduler.entryRouting = true; }),
-        // Harbor's final grade is private. Early stopping requires a public-valid candidate during the run.
-        ...(localChecks ? [variant("early-stop", r => { paid(r); r.scheduler.earlyStop = true; })] : [])]);
+        variant("early-stop", r => { paid(r); r.scheduler.earlyStop = true; })]);
     add("decision-order", "Does semantic ranking over ready tasks help compared with deterministic ordering?",
       [control, variant("heuristic-order", r => { r.decision.mode = "heuristic"; r.scheduler.order = "decision"; }),
         variant("model-order", r => { paid(r); r.scheduler.order = "decision"; })]);
@@ -195,76 +191,6 @@ export function buildStudies(base, kind, settings = {}, { localChecks = true } =
     }
   }
   return groups;
-}
-
-/** Every repository research configuration exactly once (identical configurations under several
- * study names are merged), plus standalone Pi, and each study's comparisons in terms of those IDs.
- * Configurations carry no call, round, time or cost ceiling. */
-export function benchmarkConditions(settings = {}) {
-  const groups = buildStudies({}, "swe", settings, { localChecks: false });
-  const mapped = settings.systemControl ? mappedBenchmarkConditions(groups, settings) : undefined;
-  if (mapped && !settings.systemControl.allConditions) return mapped;
-  const canonical = new Map(), alias = new Map();
-  const conditions = [{ id: "native-pi", mode: "native-pi", config: null }];
-  for (const group of groups) for (const condition of group.conditions) {
-    const config = JSON.parse(JSON.stringify(condition.config));
-    const key = JSON.stringify([condition.mode, config]);
-    if (!canonical.has(key)) {
-      canonical.set(key, condition.id);
-      conditions.push({ id: condition.id, mode: condition.mode, config });
-    }
-    alias.set(`${group.id}:${condition.id}`, canonical.get(key));
-  }
-  const ids = new Set(conditions.map(({ id }) => id));
-  if (ids.size !== conditions.length) throw new Error("Two different configurations share an ID");
-  const named = (group, id) => alias.get(`${group.id}:${id}`);
-  const studies = groups.map(group => ({ id: group.id, question: group.question,
-    conditions: [...new Set(group.conditions.map(({ id }) => named(group, id)))],
-    comparisons: group.comparisons.map(({ baseline, condition }) => ({ baseline: named(group, baseline), condition: named(group, condition) })) }));
-  const capability = studies.find(({ id }) => id === "capability");
-  const added = mapped ? mapped.conditions.filter(({ id }) => !ids.has(id)) : [];
-  conditions.push(...added);
-  const compared = [...capability.conditions, ...added.map(({ id }) => id)];
-  studies.unshift({ id: "versus-native-pi", question: "How does each Chungus mode compare with standalone Pi on the same tasks?",
-    conditions: ["native-pi", ...compared],
-    comparisons: compared.map(condition => ({ baseline: "native-pi", condition })) });
-  if (mapped) studies.push(...mapped.studies.slice(1));
-  return { conditions, studies };
-}
-
-function mappedBenchmarkConditions(groups, settings) {
-  const { allConditions, handoffTokens = 4096, ...systemControl } = settings.systemControl;
-  if (!settings.decisionModel) throw new Error("A mapped benchmark requires a decision model");
-  integer(handoffTokens, "handoffTokens", 0, Number.MAX_SAFE_INTEGER);
-  const capability = groups.find(group => group.id === "capability");
-  const modes = ["pi-standard", "pi-task-driven"];
-  const native = { id: "native-pi", mode: "native-pi", config: null };
-  const conditions = [native, ...modes.flatMap(mode => {
-    const plain = capability.conditions.find(condition => condition.id === mode);
-    const mapped = clone(plain);
-    mapped.id = `${mode}-map`;
-    mapped.systemControl = clone(systemControl);
-    mapped.config.research.systemControl = { localize: true, variant: systemControl.variant,
-      ...(systemControl.maintain === undefined ? {} : { maintain: clone(systemControl.maintain) }) };
-    mapped.config.research.decision = { ...mapped.config.research.decision, mode: settings.decisionMode ?? "chat-json",
-      model: clone(settings.decisionModel) };
-    return [plain, mapped];
-  })];
-  const localization = conditions.find(({ id }) => id === "pi-task-driven-map");
-  const handoff = clone(localization);
-  handoff.id = "pi-task-driven-map-handoff";
-  handoff.systemControl.handoffTokens = handoffTokens;
-  handoff.config.research.systemControl.handoffTokens = handoffTokens;
-  conditions.push(handoff);
-  const compared = conditions.slice(1).map(({ id }) => id);
-  return { conditions, studies: [
-    { id: "versus-native-pi", question: "How does each Chungus configuration compare with standalone Pi on the same tasks?",
-      conditions: [native.id, ...compared], comparisons: compared.map(condition => ({ baseline: native.id, condition })) },
-    { id: "map", question: "How does System Control change results within the same Chungus mode?",
-      conditions: compared.slice(0, -1), comparisons: modes.map(baseline => ({ baseline, condition: `${baseline}-map` })) },
-    { id: "map-handoff", question: "How does a budgeted handoff that includes prior findings compare with map localization alone?",
-      conditions: [localization.id, handoff.id], comparisons: [{ baseline: localization.id, condition: handoff.id }] },
-  ] };
 }
 
 export async function prepareStudy(input, output, settings = {}) {

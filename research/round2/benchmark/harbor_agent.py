@@ -1,9 +1,16 @@
-"""Harbor's native lifecycle, with Chungus as the reviewed diagnostic agent."""
+"""Harbor agents for the benchmark: standalone Pi, and Chungus run through the command line a user runs.
+
+Both agents receive the same provider, model and thinking level, and refuse a task statement or checkout that
+differs from the frozen plan before running. Neither has a model, task, version or provider built in: Harbor
+passes the plan's values as agent options, and the Pi and Bun versions come from Chungus's package.json.
+Provider keys reach only the agent's run step, as environment variables, never a command line or file: Harbor
+resolves the selected model's key (`model_api_key_name`), and Chungus also gets the decision model's key by name.
+"""
 import hashlib
 import json
 import os
-import re
 from pathlib import Path
+import re
 import shlex
 import shutil
 import tempfile
@@ -11,18 +18,15 @@ import tempfile
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.pi import Pi
 
-TASK_ID = "ludo-technologies__pyscn-500"
-BASE = "da2236d79042a50fae7f8549791f871fe22af140"
-MODEL = "openai/gpt-6-luna"
-PI_VERSION = "1.7.0"
-BUN_VERSION = "1.3.14"
-REMOTE = "/tmp/chungus-diagnostic"
+from benchmark_usage import chungus_calls, trial_usage
 
-
-def pinned_lock(root):
-    # Include the exact frozen Bun lock with the built diagnostic package.
-    return root / "dist/src/harbor-bun.lock"
-
+# Where the built Chungus package is installed inside the trial container.
+REMOTE = "/tmp/chungus"
+PI_PACKAGE = "@earendil-works/pi-coding-agent"
+# What Chungus records in its run folder, and the name each gets in the trial's agent logs.
+EVIDENCE = (("events.jsonl", "chungus-events.jsonl"), ("usage.json", "chungus-usage.json"),
+            ("attempts/initial/candidate/change.patch", "chungus-candidate.patch"), ("status.json", "chungus-status.json"))
+SHIPPED = ("package.json", "bun.lock")
 
 # SWE-rebench images set XDG_CONFIG_HOME, so nvm's installer puts nvm in
 # $XDG_CONFIG_HOME/nvm while Harbor's Pi install then loads $HOME/.nvm/nvm.sh.
@@ -34,139 +38,166 @@ NVM_HOME_LINK = (
 )
 
 
-class NativePi(Pi):
+def package_versions(root):
+    """The Pi version Chungus is built against and the Bun version that installs it, from package.json."""
+    package = json.loads((Path(root) / "package.json").read_text())
+    pi = (package.get("devDependencies") or {}).get(PI_PACKAGE)
+    manager = package.get("packageManager")
+    bun = manager[len("bun@"):] if isinstance(manager, str) and manager.startswith("bun@") else None
+    exact = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?")
+    if not isinstance(pi, str) or not exact.fullmatch(pi) or not bun or not exact.fullmatch(bun):
+        raise ValueError(f"package.json must pin an exact {PI_PACKAGE} version and packageManager bun@VERSION")
+    return {"pi": pi, "bun": bun}
+
+
+def chungus_argv(model_name, thinking, mode, *, cli, task_file, repo, settings, output):
+    """The `chungus run` command line, exactly as a user types it."""
+    if not isinstance(model_name, str) or "/" not in model_name:
+        raise ValueError("Select the model as provider/id")
+    if not thinking:
+        raise ValueError("Select a thinking level")
+    provider, model_id = model_name.split("/", 1)
+    return ["node", cli, "run", "--provider", provider, "--model", model_id, "--thinking", thinking, "--mode", mode,
+            "--task-file", task_file, "--repo", repo, *([] if settings is None else ["--config", settings]), "--output", output]
+
+
+class TaskChecks:
+    """Refuse a task statement or checkout that differs from the frozen plan, the same way for both agents."""
+
+    def _take_checks(self, kwargs):
+        self.instruction_sha256 = kwargs.pop("instruction_sha256")
+        self.base_commit = kwargs.pop("base_commit")
+        return kwargs
+
+    async def _checked_repository(self, instruction, environment):
+        if hashlib.sha256(instruction.encode()).hexdigest() != self.instruction_sha256:
+            raise ValueError("Instruction differs from the frozen task statement")
+        repo = (await self.exec_as_agent(environment, command="git rev-parse --show-toplevel")).stdout.strip()
+        if not repo.startswith("/") or "\n" in repo:
+            raise ValueError("Expected the task's Git checkout")
+        head = (await self.exec_as_agent(environment, command="git rev-parse --verify HEAD", cwd=repo)).stdout.strip()
+        if head != self.base_commit:
+            raise ValueError("The checkout is not at the task's base commit")
+        return repo
+
+
+class NativePi(TaskChecks, Pi):
     """Harbor's standard Pi agent; only its installation is made image-compatible."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **self._take_checks(kwargs))
 
     async def install(self, environment):
         await self.exec_as_agent(environment, command=NVM_HOME_LINK)
         await super().install(environment)
 
+    async def run(self, instruction, environment, context):
+        await self._checked_repository(instruction, environment)
+        await super().run(instruction, environment, context)
 
-class ChungusPi(Pi):
+
+class ChungusPi(TaskChecks, Pi):
+    """Chungus's own command line, run in the task's checkout, which Chungus edits directly as standalone Pi does."""
+
     # Native Pi's session resume and trajectory converter do not describe
     # Chungus's separate role sessions. Only claim supported capabilities.
-    # base_url must stay enabled: without it Harbor does not resolve the provider
-    # endpoint, so the agent phase's network allowlist omits api.openai.com.
     capabilities = AgentCapabilities(reasoning_effort=True, base_url=True)
 
-    def __init__(self, *args, package_root, version_label, calls, task_id=TASK_ID, base_commit=BASE,
-                 mode="pi-task-driven", condition=None, config_file=None, decision_key_env=None,
-                 map_builder=None, repository=None, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, *args, package_root, mode, settings_file=None, decision_key_env=None, **kwargs):
+        super().__init__(*args, **self._take_checks(kwargs))
         self.package_root = Path(package_root).resolve()
-        self.version_label = version_label
-        self.calls = calls
-        # The benchmark names the task, mode and configuration; the paired diagnostic uses these defaults.
-        self.base_commit = base_commit
-        self.mode = mode
-        self.condition = condition or mode
-        self.config_text = None if config_file is None else Path(config_file).read_text()
-        self.map_builder = map_builder
-        self.repository = repository
-        if (map_builder is None) != (repository is None) or (map_builder is not None and config_file is None):
-            raise ValueError("An in-trial map requires the reviewed repository and mapped configuration")
-        if map_builder is not None and not re.fullmatch(r"none|openai/[A-Za-z0-9_.-]+", map_builder):
-            raise ValueError("Select an OpenAI builder or none for the Harbor trial")
-        # Only this one extra credential (the decision model's) is forwarded into the trial.
         self.decision_key_env = decision_key_env
-        if not mode.startswith("pi-") or (decision_key_env is not None and not decision_key_env.endswith("_API_KEY")):
-            raise ValueError("Expected a repository mode and a provider API-key variable")
-        if self.model_name != MODEL or self.options.reasoning_effort != "medium":
-            raise ValueError("The reviewed diagnostic uses Luna medium")
-        # None means no model-turn limit for either arm.
-        if calls is not None and (type(calls) is not int or calls < 1):
-            raise ValueError("A model-call budget, if given, must be a positive integer")
-        scope_bytes = (self.package_root / "research/round2/benchmark/swe-rebench-control-cohort.json").read_bytes()
-        if hashlib.sha256(scope_bytes).hexdigest() != "bde5dbaa38d029b52547a3a52e5b67e4254094c0728b3a98eb136a89c6b2c995":
-            raise ValueError("Reviewed task scope changed")
-        scope = json.loads(scope_bytes)
-        self.task = next((row for row in scope["tasks"] if row["id"] == task_id), None)
-        if self.task is None:
-            raise ValueError("Task is outside the reviewed cohort")
+        self.versions = package_versions(self.package_root)
+        self.mode = mode
+        self.settings_text = None if settings_file is None else Path(settings_file).read_text()
+        self.settings_sha256 = None if self.settings_text is None else hashlib.sha256(self.settings_text.encode()).hexdigest()
+        self.command = self._command("dist/src/cli.js", "TASK_FILE", "REPOSITORY",
+                                     None if settings_file is None else "SETTINGS_FILE", "OUTPUT")
 
     @staticmethod
     def name():
-        return "chungus-pi-diagnostic"
+        return "chungus"
+
+    def get_version_command(self):
+        return f". ~/.nvm/nvm.sh; node -p \"require('{REMOTE}/package.json').version\""
+
+    def _command(self, cli, task_file, repo, settings, output):
+        return chungus_argv(self.model_name, self.options.reasoning_effort, self.mode,
+                            cli=cli, task_file=task_file, repo=repo, settings=settings, output=output)
 
     async def install(self, environment):
-        # Reuse Harbor's normal pinned Pi installation; do not copy the
-        # operator's auth files or local platform-specific node_modules.
+        # Harbor's Pi installation provides Node; Chungus then installs its own locked dependencies.
+        # No auth file or local node_modules is copied.
         await self.exec_as_agent(environment, command=NVM_HOME_LINK)
         await super().install(environment)
         with tempfile.TemporaryDirectory(prefix="chungus-harbor-") as temp:
             stage = Path(temp)
-            for relative in ("package.json", "configs/research.json",
-                             "research/round2/benchmark/swe-rebench-control-cohort.json"):
-                target = stage / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(self.package_root / relative, target)
-            shutil.copyfile(pinned_lock(self.package_root), stage / "bun.lock")
+            for relative in SHIPPED:
+                shutil.copyfile(self.package_root / relative, stage / relative)
             shutil.copytree(self.package_root / "dist/src", stage / "dist/src")
             await environment.upload_dir(stage, REMOTE)
         if environment.default_user is not None:
             await self.exec_as_root(environment, command=f"chown -R {shlex.quote(str(environment.default_user))} {shlex.quote(REMOTE)}")
+        bun = self.versions["bun"]
         await self.exec_as_agent(environment,
-            command=f". ~/.nvm/nvm.sh; npm install -g --no-audit --no-fund --ignore-scripts=false bun@{BUN_VERSION}"
-                    f" && test \"$(bun --version)\" = {shlex.quote(BUN_VERSION)}"
+            command=f". ~/.nvm/nvm.sh; npm install -g --no-audit --no-fund --ignore-scripts=false bun@{bun}"
+                    f" && test \"$(bun --version)\" = {shlex.quote(bun)}"
                     f" && cd {shlex.quote(REMOTE)} && bun install --frozen-lockfile --ignore-scripts")
 
-    async def run(self, instruction, environment, context):
-        if hashlib.sha256(instruction.encode()).hexdigest() != self.task["instructionSha256"]:
-            raise ValueError("Instruction differs from the reviewed task statement")
-        repo = (await self.exec_as_agent(environment, command="git rev-parse --show-toplevel")).stdout.strip()
-        if not repo.startswith("/") or not repo or "\n" in repo:
-            raise ValueError("Expected the official Harbor checkout")
-        if (await self.exec_as_agent(environment, command="git rev-parse --verify HEAD", cwd=repo)).stdout.strip() != self.base_commit:
-            raise ValueError("Unexpected source commit")
-        await self._upload_config_text(environment, content=instruction,
-            remote_path=f"{REMOTE}/task.md", filename="task.md")
-        if self.config_text is not None:
-            await self._upload_config_text(environment, content=self.config_text,
-                remote_path=f"{REMOTE}/condition.json", filename="condition.json")
-        log_dir = str(self.environment_logs_dir)
-        args = ["node", f"{REMOTE}/dist/src/harbor-diagnostic.js", "--repo", repo, "--task", f"{REMOTE}/task.md",
-                "--output", f"{REMOTE}/runs", "--logs", log_dir, "--version", self.version_label,
-                "--task-id", self.task["id"], "--base", self.base_commit, "--mode", self.mode, "--condition", self.condition,
-                *([] if self.config_text is None else ["--config", f"{REMOTE}/condition.json"]),
-                *([] if self.map_builder is None else ["--map-builder", self.map_builder, "--repository", self.repository]),
-                *([] if self.calls is None else ["--calls", str(self.calls)]), "--live"]
-        # Harbor resolves the main provider credential through its agent auth flow; the decision
-        # model's key comes from the runner's environment. No credential is written to a file.
+    def _evidence_command(self, output):
+        logs = str(self.environment_logs_dir)
+        copies = "".join(f"if [ -f \"$run/{source}\" ]; then cp \"$run/{source}\" {shlex.quote(f'{logs}/{target}')}; fi; "
+                         for source, target in EVIDENCE)
+        # The output folder is new for this trial, so Chungus's run folder is its only subfolder.
+        return (f"runs=$(find {shlex.quote(output)} -mindepth 1 -maxdepth 1 -type d 2>/dev/null); "
+                f"[ -n \"$runs\" ] && [ \"$(printf '%s\\n' \"$runs\" | wc -l)\" -eq 1 ] || exit 0; run=$runs; {copies}")
+
+    def _run_env(self):
+        # The same key resolution Harbor's Pi uses, plus the decision model's key under its own name.
         env = dict(self.model_connection.env)
         if self.decision_key_env is not None:
             key = os.environ.get(self.decision_key_env, "").strip()
             if not key:
-                raise ValueError(f"{self.decision_key_env} is required for this configuration")
+                raise ValueError(f"{self.decision_key_env} is required for this setup's decision model")
             env[self.decision_key_env] = key
-        await self.exec_as_agent(environment, command=". ~/.nvm/nvm.sh; " + shlex.join(args), cwd=repo, env=env)
-        patch = shlex.quote(f"{log_dir}/chungus-candidate.patch")
-        # Working tree only, as standalone Pi's edits are: the verifier's `git ls-files --error-unmatch`
-        # reads the index to decide whether a file at a new test path is deleted before the test patch.
-        await self.exec_as_agent(environment, cwd=repo, command=(
-            f"test \"$(git rev-parse --verify HEAD)\" = {self.base_commit} && "
-            f"if test -s {patch}; then git apply --check -- {patch} && git apply -- {patch}; fi"
-        ))
-        # Harbor now runs the unchanged official verifier.
+        return env
+
+    async def run(self, instruction, environment, context):
+        env = self._run_env()
+        repo = await self._checked_repository(instruction, environment)
+        task_file, settings, output = f"{REMOTE}/task.md", f"{REMOTE}/settings.json", f"{REMOTE}/output"
+        await self._upload_config_text(environment, content=instruction, remote_path=task_file, filename="task.md")
+        if self.settings_text is not None:
+            await self._upload_config_text(environment, content=self.settings_text, remote_path=settings, filename="settings.json")
+        argv = self._command(f"{REMOTE}/dist/src/cli.js", task_file, repo,
+                             None if self.settings_text is None else settings, output)
+        log = shlex.quote(f"{self.environment_logs_dir}/chungus.txt")
+        try:
+            await self.exec_as_agent(environment, cwd=repo, env=env,
+                                     command=f". ~/.nvm/nvm.sh; {shlex.join(argv)} 2>&1 | tee {log}")
+        finally:
+            # Harbor grades the checkout as Chungus left it. Its recorded patch, events and usage are kept for the report.
+            try:
+                await self.exec_as_agent(environment, command=self._evidence_command(output))
+            except Exception:
+                self.logger.warning("Could not copy Chungus's run records into the trial logs")
+
+    def _json_log(self, name):
+        try:
+            return json.loads((self.logs_dir / name).read_text())
+        except (OSError, json.JSONDecodeError):
+            return None
 
     def populate_context_post_run(self, context):
-        path = self.logs_dir / "chungus-usage.json"
-        if not path.is_file():
-            return
-        receipt = json.loads(path.read_text())
-        if (receipt.get("taskId"), receipt.get("baseCommit"), receipt.get("condition"), receipt.get("mode"), receipt.get("model"),
-                receipt.get("thinking"), receipt.get("budgetCalls"), receipt.get("version")) != (
-                self.task["id"], self.base_commit, self.condition, self.mode, MODEL, "medium", self.calls, self.version_label):
-            raise ValueError("Chungus usage receipt identity changed")
-        map_build = receipt.get("mapBuild")
-        if map_build is not None and (map_build.get("builder"), map_build.get("repository")) != (self.map_builder, self.repository):
-            raise ValueError("Chungus usage receipt map builder or repository changed")
-        if self.map_builder is not None and receipt.get("state") == "completed" and map_build is None:
-            raise ValueError("Mapped trial finished without its map build receipt")
-        context.metadata = {**(context.metadata or {}), "chungus": receipt}
-        usage = receipt.get("usage")
-        if not isinstance(usage, dict):
-            return
-        context.n_input_tokens = usage.get("inputTokens")
-        context.n_cache_tokens = usage.get("cachedInputTokens")
-        context.n_output_tokens = usage.get("outputTokens")
-        context.cost_usd = usage.get("costUsd")
+        events = self.logs_dir / "chungus-events.jsonl"
+        record = chungus_calls(events.read_text()) if events.is_file() else None
+        usage = trial_usage(record, {})
+        reported, status = (self._json_log(name) for name in ("chungus-usage.json", "chungus-status.json"))
+        context.metadata = {**(context.metadata or {}), "chungus": {
+            "command": self.command, "mode": self.mode, "model": self.model_name, "thinking": self.options.reasoning_effort,
+            "settingsSha256": self.settings_sha256, "models": sorted(usage["byModel"]), "usage": reported,
+            "state": status.get("state") if isinstance(status, dict) else None}}
+        context.n_input_tokens = usage["inputTokens"]
+        context.n_cache_tokens = usage["cacheReadTokens"]
+        context.n_output_tokens = usage["outputTokens"]
+        context.cost_usd = usage["costUsd"] if usage["costComplete"] else None

@@ -9,77 +9,70 @@
 <body><main><h1>Chungus benchmark history</h1><p class="stamp" id="stamp"></p>
 <div class="controls"><label>Benchmark version<select id="version"></select></label><button id="export" type="button">Export trial measurements (CSV)</button></div>
 <p id="status"></p>
-<details><summary>What do the six Pi setups test?</summary>
-<p>Pi gives a coding AI tools to fix a bug. In the six-setup study, Luna writes the code and Harbor runs the official check. Each setup starts with the same bug report and buggy code.</p>
-<ul>
-<li><strong>Standalone Pi</strong> lets Luna fix the bug in one conversation with Pi’s usual tools. This gives us a baseline.</li>
-<li><strong>Standard</strong> gives Luna one conversation using Chungus’s instructions and tools. Compare it with standalone Pi to see what the extension changes.</li>
-<li><strong>Standard + map</strong> adds a file guide. Luna describes project files and a second AI, Jev, picks likely places to look. Compare it with Standard to see whether the guide helps.</li>
-<li><strong>Task-driven</strong> has one session plan the fix and fresh sessions work through the steps. Compare it with Standard to see whether splitting up the work helps.</li>
-<li><strong>Task-driven + map</strong> gives those sessions file suggestions too. Compare it with Task-driven to see whether the guide helps the workers.</li>
-<li><strong>Task-driven + map + handoff</strong> also lets Jev choose useful findings from earlier steps for the next session. Compare it with Task-driven + map to test whether passing on those findings helps.</li>
-</ul></details>
-<p class="note">“Solved / graded” counts bugs that passed the official check out of all bugs that received a grade. When we rerun a Chungus error on fixed code, a completed retry supplies the grade for that bug and setup. A pending retry stays out of both numbers.</p>
-<h2>Cost and solve rate</h2><p>One point per configuration with an official grade and a measured cost. Horizontal positions use a logarithmic USD scale. Numbered points match the table.</p>
+<details><summary>What do the setups test?</summary>
+<p>Each run prepared by <code>harbor_benchmark.py</code> gives every setup the same tasks, model and thinking level, and Harbor grades each attempt with the task's official check. Standalone Pi is Harbor's Pi agent. Every other setup runs Chungus's own command line in one of its modes, with or without a settings file; the table below names each setup's mode, and the run's <code>plan.json</code> holds each settings file.</p>
+<p id="setupList"></p></details>
+<p class="note">“Solved / settled” counts tasks that passed the official check out of all attempts Harbor finished. An unsolved attempt is a model failure (graded 0 with no error) or a harness error (Harbor recorded an error, or gave no grade); an errored attempt counts as Harbor graded it and is never re-run. Attempts not finished yet are left out of both numbers.</p>
+<h2>Cost and solve rate</h2><p>One point per setup with settled attempts and a measured cost. Horizontal positions use a logarithmic USD scale. Numbered points match the table.</p>
 <div id="figure"></div><div class="scroll"><table id="summary"></table></div>
-<p class="note">Graded spend counts the effective attempt for each graded task, including unsolved tasks. Recorded spend also counts original errors, superseded attempts and available interrupted traces. ≥ marks a priced subtotal with missing measurements. Pending runs can accrue additional spend.</p>
-<details><summary>Tokens, calls and price coverage by configuration</summary><div class="scroll"><table id="telemetry"></table></div><p class="note">Means use the graded attempts that reported each metric. Coverage counts attempts with complete price receipts or a fully reconstructible estimate.</p></details>
+<p class="note">Settled spend counts each finished attempt, solved or not. Recorded spend also counts attempts interrupted before Harbor finished them (each was run again). ≥ marks a priced subtotal with unpriced calls. Runs in progress can accrue additional spend.</p>
+<details><summary>Tokens, calls and price coverage by setup</summary><div class="scroll"><table id="telemetry"></table></div><p class="note">Means use the settled attempts that reported each metric. Coverage counts attempts whose every model call is priced.</p></details>
 <h2>Measurements by version</h2>
-<div class="controls"><label>Configuration<select id="arm"></select></label><label>Metric<select id="metric"></select></label><label>Task<select id="task"></select></label><label>Match versions<select id="matching"><option value="pairwise">Each against selected version</option><option value="all">Same pairs across all versions</option></select></label></div>
+<div class="controls"><label>Setup<select id="arm"></select></label><label>Metric<select id="metric"></select></label><label>Task<select id="task"></select></label><label>Match versions<select id="matching"><option value="pairwise">Each against selected version</option><option value="all">Same pairs across all versions</option></select></label></div>
 <p id="historyNote"></p><div id="history"></div>
 <h2>Task outcomes</h2>
-<p>✓ solved · × unsolved · ! error · … pending. Repeated attempts show solves / grades. Select a cell for the attempt costs.</p>
+<p>✓ solved · × model failure · ! harness error · … not finished. Repeated attempts show solves / settled. Select a cell for the attempt costs.</p>
 <div class="scroll"><table id="matrix"></table></div><p id="detail" aria-live="polite"></p>
 <label>Solved and missed bugs for<select id="outcomeSetup"></select></label>
 <div id="outcomeLists" aria-live="polite"></div>
 <details><summary>Measurement definitions and provenance</summary><p id="provenance"></p>
-<p>Luna uses the billed or estimated price in each inference receipt, in that order. When Jev has no price field, the fixed reference tariff is $0.042 per million input tokens, including cache tokens, with free output. Recorded map and Jev costs are components of graded spend. These are inference estimates in USD. Infrastructure, energy, missing traces and in-flight calls are outside the recorded amounts. <a href="https://docs.typesafe.ai/models">TypeSafe pricing</a>.</p>
-<p>History uses identical task checksums and attempt numbers under the same dataset revision, main model, effort, Pi version and configured call/time budgets. Versions with no grades for the selected condition are excluded. The common sample can be small for interrupted runs. A missing metric never counts as zero. Agent time excludes Harbor setup and grading. Input includes cache reads and writes. Cache reads are also displayed separately. The CSV includes per-attempt provenance and coverage.</p></details>
+<p>Costs are the runner's: each model call is priced from the provider's bill, then a price in the benchmark settings, then Pi's catalog price; a call with none of these is unpriced and its tokens are still counted. Decision-model spend is the part of each Chungus attempt spent on calls in a decision role. These are inference costs in USD; infrastructure, energy and in-flight calls are outside them.</p>
+<p id="prices"></p>
+<p>History uses identical task checksums and attempt numbers under the same dataset revision, model, thinking level, Pi version and time-limit setting. Versions with no finished attempts for the selected setup are excluded. The common sample can be small for interrupted runs. A missing metric never counts as zero. Agent time excludes Harbor setup and grading; attempts over the task's declared agent limit are counted per setup. Input includes cache reads and writes. Cache reads are also displayed separately. The CSV includes per-attempt provenance and coverage.</p></details>
 </main><script type="application/json" id="data"><!-- HISTORY_DATA --></script>
 <script>
 "use strict";
 const data=JSON.parse(document.getElementById("data").textContent),runs=data.runs;
 const by=id=>document.getElementById(id);
 const esc=v=>String(v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const names={"native-pi":"Standalone Pi","pi-standard":"Standard","pi-standard-map":"Standard + map","pi-task-driven":"Task-driven","pi-task-driven-map":"Task-driven + map","pi-task-driven-map-handoff":"Task-driven + map + handoff"};
-const label=k=>names[k]||k;
+const label=k=>k;
 const number=(n,d=2)=>Number.isFinite(n)?n.toLocaleString("en-US",{maximumFractionDigits:d}):"—";
 const money=(n,partial=false)=>Number.isFinite(n)?(partial?"≥":"")+"$"+n.toFixed(n<0.1?4:2):"—";
 const opts=(el,options)=>el.replaceChildren(...options.map(([id,text])=>new Option(text,id)));
 const table=(heads,rows)=>"<thead><tr>"+heads.map(h=>"<th>"+esc(h)+"</th>").join("")+"</tr></thead><tbody>"+rows.map(r=>"<tr>"+r.map(x=>"<td>"+x+"</td>").join("")+"</tr>").join("")+"</tbody>";
-const metricNames={grade:"Solve rate",usd:"Mean cost per graded attempt (USD)",minutes:"Mean agent time (minutes)",input:"Mean input tokens",output:"Mean output tokens",cacheRead:"Mean cache-read tokens",calls:"Mean model calls",mapUsd:"Mean map-building spend (USD)",jevUsd:"Mean Jev spend (USD)"};
+const metricNames={grade:"Solve rate",usd:"Mean cost per settled attempt (USD)",minutes:"Mean agent time (minutes)",input:"Mean input tokens",output:"Mean output tokens",cacheRead:"Mean cache-read tokens",calls:"Mean model calls",decisionUsd:"Mean decision-model spend (USD)"};
 const tag=r=>runs.some(other=>other!==r&&other.version===r.version)?r.directory:r.version;
 const svg=(width,height,body,title)=>'<svg class="chart" role="img" aria-label="'+esc(title)+'" viewBox="0 0 '+width+' '+height+'"><title>'+esc(title)+'</title>'+body+'</svg>';
 let idx=runs.length-1;
 function scatter(run){
-  const points=run.conditions.filter(c=>c.graded>0&&c.gradedUsd>0);
-  if(!points.length){by("figure").textContent="No graded measurements available.";return;}
-  const costs=points.map(c=>c.gradedUsd/c.graded);
+  const points=run.setups.filter(c=>c.settled>0&&c.settledUsd>0);
+  if(!points.length){by("figure").textContent="No settled measurements available.";return;}
+  const costs=points.map(c=>c.settledUsd/c.settled);
   const low=Math.floor(Math.log10(Math.min(...costs))), high=Math.max(low+1,Math.ceil(Math.log10(Math.max(...costs))));
   const x=v=>66+(Math.log10(v)-low)/(high-low)*662,y=v=>210-v*174;
   let picture="";
   for(const q of [0,.25,.5,.75,1])picture+='<line class="grid" x1="66" x2="728" y1="'+y(q)+'" y2="'+y(q)+'"/><text text-anchor="end" x="58" y="'+(y(q)+4)+'">'+(100*q)+'%</text>';
   for(let i=low;i<=high;i++){const at=x(10**i);picture+='<line class="grid" y1="36" y2="210" x1="'+at+'" x2="'+at+'"/><text x="'+at+'" y="232" text-anchor="middle">'+number(10**i,6)+'</text>';}
-  picture+='<text x="66" y="18">Official solve rate on graded attempts</text><text x="395" y="258" text-anchor="middle">Mean recorded inference USD per graded attempt · log scale</text>';
-  for(const c of points){const cx=x(c.gradedUsd/c.graded),cy=y(c.solved/c.graded);const title=label(c.id)+" · "+c.solved+"/"+c.graded+" · "+money(c.gradedUsd/c.graded,c.partial);
-    picture+='<circle class="point '+(c.id==="native-pi"?"baseline":"")+'" cx="'+cx+'" cy="'+cy+'" r="7"><title>'+esc(title)+'</title></circle><text x="'+(cx+6)+'" y="'+(cy-9)+'">'+(run.conditions.indexOf(c)+1)+'</text>';}
+  picture+='<text x="66" y="18">Official solve rate on settled attempts</text><text x="395" y="258" text-anchor="middle">Mean inference USD per settled attempt · log scale</text>';
+  for(const c of points){const cx=x(c.settledUsd/c.settled),cy=y(c.solved/c.settled);const title=label(c.id)+" · "+c.solved+"/"+c.settled+" · "+money(c.settledUsd/c.settled,c.partial);
+    picture+='<circle class="point '+(c.agent==="pi"?"baseline":"")+'" cx="'+cx+'" cy="'+cy+'" r="7"><title>'+esc(title)+'</title></circle><text x="'+(cx+6)+'" y="'+(cy-9)+'">'+(run.setups.indexOf(c)+1)+'</text>';}
   by("figure").innerHTML=svg(770,270,picture,"Inference cost and solve rate");
 }
 function matchedHistory(){
   const current=runs[idx],arm=by("arm").value,metric=by("metric").value,task=by("task").value;
-  const versions=runs.filter(r=>r.comparison===current.comparison&&r.slots.some(s=>s.condition===arm&&s.effective?.grade!=null&&(task==="*"||s.task===task)));
-  const lists=versions.map(r=>new Map(r.slots.filter(s=>s.condition===arm&&s.effective?.grade!=null&&(task==="*"||s.task===task)).map(s=>[JSON.stringify([s.task,r.taskIdentities[s.task],s.attempt]),s.effective])));
+  const versions=runs.filter(r=>r.comparison===current.comparison&&r.slots.some(s=>s.setup===arm&&s.effective?.grade!=null&&(task==="*"||s.task===task)));
+  const lists=versions.map(r=>new Map(r.slots.filter(s=>s.setup===arm&&s.effective?.grade!=null&&(task==="*"||s.task===task)).map(s=>[JSON.stringify([s.task,r.taskIdentities[s.task],s.attempt]),s.effective])));
   const target=lists[versions.indexOf(current)], strict=by("matching").value==="all";
-  if(!target){by("historyNote").textContent="The selected version has no grade for this choice.";by("history").textContent="";return;}
+  if(!target){by("historyNote").textContent="The selected version has no finished attempt for this choice.";by("history").textContent="";return;}
   const measured=(m,k)=>Number.isFinite(m.get(k)?.[metric]);
   const keys=[...target.keys()].filter(k=>measured(target,k)&&(!strict||lists.every(m=>measured(m,k))));
   const pairs=lists.map(m=>keys.filter(k=>measured(m,k)));
-  by("historyNote").textContent=strict?"All versions use the same graded pairs.":"Each row compares a version with the selected version on their common graded pairs. Rows can cover different tasks.";
-  if(!pairs.some(p=>p.length)){by("history").textContent="No shared graded pairs with this measurement.";return;}
+  by("historyNote").textContent=strict?"All versions use the same settled pairs.":"Each row compares a version with the selected version on their common settled pairs. Rows can cover different tasks.";
+  if(!pairs.some(p=>p.length)){by("history").textContent="No shared settled pairs with this measurement.";return;}
   const average=(map,group)=>group.length?group.reduce((v,k)=>v+map.get(k)[metric],0)/group.length:null;
   const vals=lists.map((m,i)=>average(m,pairs[i])), refs=pairs.map(group=>average(target,group));
   const max=Math.max(...vals,...refs,1e-12);let b="";
-  versions.forEach((v,i)=>{const y=18+i*32,n=vals[i],isCost=["usd","mapUsd","jevUsd"].includes(metric);
+  versions.forEach((v,i)=>{const y=18+i*32,n=vals[i],isCost=["usd","decisionUsd"].includes(metric);
     const fmt=(value,map)=>isCost?money(value,pairs[i].some(k=>!map.get(k).complete)):metric==="grade"&&value!==null?number(value*100,1)+"%":number(value);
     const txt=fmt(n,lists[i])+" / "+fmt(refs[i],target)+"  (n="+pairs[i].length+")";
     const name=tag(v).replace(/^chungus-/,"");
@@ -91,11 +84,11 @@ function showOutcomeLists(){
  const run=runs[idx], setup=by("outcomeSetup").value;
  const content=document.createDocumentFragment();
  for(let attempt=1;attempt<=run.attempts;attempt++){
-   const lists={Solved:[],Missed:[],"Run error":[],"No grade yet":[]};
+   const lists={Solved:[],"Model failure":[],"Harness error":[],"Not finished":[]};
    for(const slot of run.slots){
-     if(slot.condition!==setup || slot.attempt!==attempt)continue;
-     const grade=slot.effective?.grade;
-     const outcome=grade===1?"Solved":grade===0?"Missed":slot.effective?"Run error":"No grade yet";
+     if(slot.setup!==setup || slot.attempt!==attempt)continue;
+     const o=slot.effective?.outcome;
+     const outcome=o==="solved"?"Solved":o==="model failure"?"Model failure":o==="harness error"?"Harness error":"Not finished";
      lists[outcome].push(slot.task);
    }
    if(run.attempts>1){
@@ -104,7 +97,7 @@ function showOutcomeLists(){
      content.append(heading);
    }
    for(const [outcome,bugs] of Object.entries(lists)){
-     if(!bugs.length && (outcome==="Run error" || outcome==="No grade yet"))continue;
+     if(!bugs.length && (outcome==="Harness error" || outcome==="Not finished"))continue;
      const line=document.createElement("p"), title=document.createElement("strong");
      title.textContent=outcome+" ("+bugs.length+")";
      line.append(title," · "+(bugs.sort().join(", ")||"None"));
@@ -114,47 +107,50 @@ function showOutcomeLists(){
  by("outcomeLists").replaceChildren(content);
 }
 function show(){
- const r=runs[idx];const cs=r.conditions,base=r.slots.filter(s=>s.condition==="native-pi");
+ const r=runs[idx];const cs=r.setups,pi=cs.find(c=>c.agent==="pi"),base=pi?r.slots.filter(s=>s.setup===pi.id):[];
  const setup=by("outcomeSetup"), previous=setup.value;
  opts(setup,cs.map(c=>[c.id,label(c.id)]));
  if(cs.some(c=>c.id===previous))setup.value=previous;
  showOutcomeLists();
  const pairs=new Map(base.map(s=>[JSON.stringify([s.task,s.attempt]),s.effective]));
- by("status").textContent=r.model+" · "+r.thinking+" · "+r.controls+" control-qualified tasks · "+r.attempts+" attempt(s) per task · "+cs.reduce((n,c)=>n+c.graded,0)+" of "+r.slots.length+" graded";
- by("provenance").textContent=r.dataset+" · "+r.revision+" · implementation "+r.sha+(r.retrySha?" · retry implementation "+r.retrySha:"");
- by("summary").innerHTML=table(["Configuration","Solved / graded","Graded spend","USD / grade","vs Pi¹","USD / solve","Map USD","Jev USD","Recorded spend","Min / grade"],cs.map((c,i)=>{
-   const matched=r.slots.filter(s=>s.condition===c.id&&s.effective?.grade!=null&&Number.isFinite(s.effective.usd)&&pairs.get(JSON.stringify([s.task,s.attempt]))?.grade!=null&&Number.isFinite(pairs.get(JSON.stringify([s.task,s.attempt])).usd));
-   const nativeSum=matched.reduce((n,s)=>n+pairs.get(JSON.stringify([s.task,s.attempt])).usd,0), ratio=nativeSum?matched.reduce((n,s)=>n+s.effective.usd,0)/nativeSum:null;
+ by("status").textContent=r.model+" · thinking "+r.thinking+" · "+r.controls+" control-qualified tasks · "+r.attempts+" attempt(s) per task · "+cs.reduce((n,c)=>n+c.settled,0)+" of "+r.slots.length+" settled · "+(r.taskTimeLimits?"task time limits on":"no time limit");
+ by("setupList").textContent=cs.map(c=>c.id+": "+(c.agent==="pi"?"standalone Pi":"Chungus "+c.mode+(c.settings?" with settings "+c.settings.slice(0,12):" without settings"))).join(" · ");
+ by("prices").textContent="Price settings for this run: "+(Object.entries(r.prices||{}).map(([m,p])=>m+" "+Object.entries(p).map(([k,v])=>k+" $"+v+"/M").join(", ")).join("; ")||"none")+". Decision models: "+((r.decisionModels||[]).join(", ")||"none")+".";
+ by("provenance").textContent=r.dataset+" · "+r.revision+" · implementation "+r.sha+(data.skipped?.length?" · not shown (not prepared by harbor_benchmark.py): "+data.skipped.map(x=>x.directory).join(", "):"");
+ by("summary").innerHTML=table(["Setup","Solved / settled","Model failures","Harness errors","Settled spend","USD / attempt","vs Pi¹","USD / solve","Decision-model USD","Recorded spend","Min / attempt","Over time limit"],cs.map((c,i)=>{
+   const matched=r.slots.filter(s=>s.setup===c.id&&s.effective&&Number.isFinite(s.effective.usd)&&pairs.get(JSON.stringify([s.task,s.attempt]))&&Number.isFinite(pairs.get(JSON.stringify([s.task,s.attempt])).usd));
+   const piSum=matched.reduce((n,s)=>n+pairs.get(JSON.stringify([s.task,s.attempt])).usd,0), ratio=piSum&&c.agent!=="pi"?matched.reduce((n,s)=>n+s.effective.usd,0)/piSum:null;
    const lower=matched.some(s=>!s.effective.complete),unknownBase=matched.some(s=>!pairs.get(JSON.stringify([s.task,s.attempt])).complete);
    const ratioText=ratio==null||unknownBase?"—":(lower?"≥":"")+number(ratio,1)+"×";
-   return [esc((i+1)+". "+label(c.id)),c.solved+" / "+c.graded,money(c.priced?c.gradedUsd:null,c.partial),money(c.priced?c.gradedUsd/c.graded:null,c.partial),'<span title="'+matched.length+' matched pairs">'+ratioText+'</span>',money(c.solved&&c.priced?c.gradedUsd/c.solved:null,c.partial),money(c.priced?c.mapUsd:null,c.partial),money(c.priced?c.jevUsd:null,c.partial),money(c.pricedAll?c.allUsd:null,c.partialAll),number(c.minutes,1)];}));
- const summary=by("summary");summary.createCaption().textContent="¹ Spend ratio on the same graded task/attempt pairs as standalone Pi.";
- const telemetry=r.slots.filter(s=>s.effective?.grade!=null);
- by("telemetry").innerHTML=table(["Configuration","Mean input","Mean output","Mean cache read","Mean calls","Price coverage","Recorded USD / solve"],cs.map(c=>{
-   const rows=telemetry.filter(s=>s.condition===c.id);
-   const covered=k=>number(c[k],1)+" ("+rows.filter(s=>Number.isFinite(s.effective[k])).length+"/"+c.graded+")";
-   return [esc(label(c.id)),covered("input"),covered("output"),covered("cacheRead"),covered("calls"),(c.graded-c.partial)+"/"+c.graded,money(c.solved&&c.pricedAll?c.allUsd/c.solved:null,c.partialAll)];
+   return [esc((i+1)+". "+label(c.id)),c.solved+" / "+c.settled,c.modelFailures,c.harnessErrors,money(c.priced?c.settledUsd:null,c.partial),money(c.priced?c.settledUsd/c.settled:null,c.partial),'<span title="'+matched.length+' matched pairs">'+ratioText+'</span>',money(c.solved&&c.priced?c.settledUsd/c.solved:null,c.partial),money(c.priced?c.decisionUsd:null,c.partial),money(c.pricedAll?c.allUsd:null,c.partialAll),number(c.minutes,1),c.overLimit];}));
+ const summary=by("summary");summary.createCaption().textContent="¹ Spend ratio on the same settled task/attempt pairs as standalone Pi.";
+ const telemetry=r.slots.filter(s=>s.effective);
+ by("telemetry").innerHTML=table(["Setup","Mean input","Mean output","Mean cache read","Mean calls","Price coverage","Recorded USD / solve"],cs.map(c=>{
+   const rows=telemetry.filter(s=>s.setup===c.id);
+   const covered=k=>number(c[k],1)+" ("+rows.filter(s=>Number.isFinite(s.effective[k])).length+"/"+c.settled+")";
+   return [esc(label(c.id)),covered("input"),covered("output"),covered("cacheRead"),covered("calls"),(c.settled-c.partial)+"/"+c.settled,money(c.solved&&c.pricedAll?c.allUsd/c.solved:null,c.partialAll)];
  }));
  scatter(r);
  const prevArm=by("arm").value,prevTask=by("task").value;opts(by("arm"),cs.map(c=>[c.id,label(c.id)]));
  by("arm").value=cs.some(c=>c.id===prevArm)?prevArm:cs[0]?.id;
  opts(by("task"),[["*","All matched tasks"],...Object.keys(r.taskIdentities).map(t=>[t,t])]);if(prevTask in r.taskIdentities)by("task").value=prevTask;
- const groups=new Map();for(const s of r.slots){const k=JSON.stringify([s.task,s.condition]);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(s);}
+ const groups=new Map();for(const s of r.slots){const k=JSON.stringify([s.task,s.setup]);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(s);}
  by("matrix").innerHTML=table(["Task",...cs.map(c=>label(c.id))],Object.keys(r.taskIdentities).map((t,ti)=>[esc(t.split("__").at(-1)),...cs.map((c,ci)=>{
-   const matches=groups.get(JSON.stringify([t,c.id]))||[],graded=matches.filter(s=>s.effective?.grade!=null),wins=graded.filter(s=>s.effective.grade===1).length;
-   const mark=matches.length===1?(graded.length?(wins?"✓":"×"):matches[0].effective?"!":"…"):wins+"/"+graded.length;
+   const matches=groups.get(JSON.stringify([t,c.id]))||[],settled=matches.filter(s=>s.effective),wins=settled.filter(s=>s.effective.outcome==="solved").length;
+   const o=matches.length===1?matches[0].effective?.outcome:null;
+   const mark=matches.length===1?(o==="solved"?"✓":o==="model failure"?"×":o==="harness error"?"!":"…"):wins+"/"+settled.length;
    return '<button type="button" class="'+(wins?"yes":"")+'" data-t="'+ti+'" data-c="'+ci+'" aria-label="'+esc(t+" "+label(c.id)+" "+mark)+'">'+mark+'</button>';})]));
  by("matrix").onclick=e=>{const el=e.target.closest("[data-t]");if(!el)return;const t=Object.keys(r.taskIdentities)[+el.dataset.t],c=cs[+el.dataset.c].id;
-   const a=groups.get(JSON.stringify([t,c]));by("detail").textContent=t+" · "+label(c)+" · "+a.map(s=>"Attempt "+s.attempt+" — "+(s.records.map(v=>v.source+" "+(v.grade==null?"ungraded":v.grade?"solved":"unsolved")+" "+money(v.usd,!v.complete)).join(", ")||"no receipt")+(s.retry&&!s.effective?", retry pending":"")).join(" / ");};
+   const a=groups.get(JSON.stringify([t,c]));by("detail").textContent=t+" · "+label(c)+" · "+a.map(s=>"Attempt "+s.attempt+" — "+(s.records.map(v=>v.source+" "+(v.outcome??"not finished")+(v.error?" ("+v.error+")":"")+" "+money(v.usd,!v.complete)).join(", ")||"not finished")).join(" / ");};
  by("detail").textContent="";matchedHistory();
 }
 function exportCsv(){
- const head=["version","implementation","task","config","attempt","source","effective","grade","error","known_usd","cost_complete","map_known_usd","jev_known_usd","unpriced_calls","calls","input_tokens","output_tokens","cache_read_tokens","agent_minutes","receipt_sha256"];
- const rows=[head];for(const r of runs)for(const s of r.slots){for(const v of s.records){rows.push([r.version,v.source.includes("retry")?r.retrySha:r.sha,s.task,s.condition,s.attempt,v.source,Boolean(s.effective?.receipt&&v.source===s.effective.source&&v.receipt===s.effective.receipt),v.grade,v.error,v.usd,v.complete,v.mapUsd,v.jevUsd,v.unpriced,v.calls,v.input,v.output,v.cacheRead,v.minutes,v.receipt]);}
- if(!s.effective)rows.push([r.version,s.retry?r.retrySha:r.sha,s.task,s.condition,s.attempt,s.retry?"pending retry":"no final receipt",false,...Array(head.length-7).fill(null)]);}
+ const head=["version","implementation","task","setup","attempt","source","outcome","error","known_usd","cost_complete","cost_sources","decision_known_usd","unpriced_calls","calls","input_tokens","output_tokens","cache_read_tokens","agent_minutes","over_declared_limit"];
+ const rows=[head];for(const r of runs)for(const s of r.slots){for(const v of s.records)rows.push([r.version,r.sha,s.task,s.setup,s.attempt,v.source,v.outcome,v.error,v.usd,v.complete,v.sources.join(" "),v.decisionUsd,v.unpriced,v.calls,v.input,v.output,v.cacheRead,v.minutes,v.overLimit]);
+ if(!s.effective)rows.push([r.version,r.sha,s.task,s.setup,s.attempt,"not finished",...Array(head.length-6).fill(null)]);}
  const cell=v=>'"'+String(v??"").replaceAll('"','""')+'"';const blob=new Blob([rows.map(r=>r.map(cell).join(",")).join("\r\n")],{type:"text/csv;charset=utf-8"});const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="benchmark-history.csv";a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
 }
-by("stamp").textContent="Receipts through "+new Date(data.generatedAt).toLocaleString();
+by("stamp").textContent="Runs read "+new Date(data.generatedAt).toLocaleString();
 opts(by("version"),runs.map((r,i)=>[i,tag(r)]));by("version").value=String(idx);
 opts(by("metric"),Object.entries(metricNames));by("version").onchange=()=>{idx=Number(by("version").value);show();};
 for(const id of ["arm","metric","task","matching"])by(id).onchange=matchedHistory;

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { benchmarkConditions, buildStudies, prepareStudy } from "./study.mjs";
+import { buildStudies, prepareStudy, requirePrimaryLcbCohort } from "./study.mjs";
 
 const base = { maxCalls: 20, maxTokens: 200000, maxCostUsd: 1.5, maxRounds: 8, timeoutMs: 600000,
   sandbox: { image: `local-grader@sha256:${"a".repeat(64)}` }, repo: { allowedPaths: ["src"], checks: [{ id: "public", argv: ["test-runner"], timeoutMs: 60000 }] } };
@@ -173,73 +173,18 @@ test("confirmatory LCB preparation blocks historical, unknown-date and partial-j
   assert.equal(find(plan.studies, "capability-cost-1").comparisons.length, 10);
 });
 
-test("benchmark conditions: every research configuration once, plus standalone Pi, with Jev and Luna's own effort levels", () => {
-  const settings = { decisionModel: { provider: "typesafe", id: "jev-latest" }, decisionMode: "native-classifier",
-    effortLevels: ["off", "low", "medium", "high", "xhigh", "max"] };
-  const { conditions, studies } = benchmarkConditions(settings);
-  const ids = conditions.map(c => c.id);
-  assert.equal(new Set(ids).size, ids.length);
-  assert.equal(ids[0], "native-pi");
-  for (const id of ["pi-standard", "pi-single-budgeted", "pi-gvs5h", "pi-task-driven", "selected", "selected-retrieval", "selected-mask",
-    "selected-mask-retrieval", "concise", "unblock", "no-manager", "decision-selection", "decision-retention",
-    "decision-both", "entry", "heuristic-order", "model-order", "adaptive-effort"]) assert.ok(ids.includes(id), id);
-  for (const id of ["no-finalizer", "early-stop"]) assert.ok(!ids.includes(id), `${id} requires public checks`);
-  assert.ok(!ids.includes("full"), "the plain task-driven control appears once, as pi-task-driven");
-  assert.ok(!ids.includes("manager-cheap"), "no second chat model was chosen");
-  for (const c of conditions.filter(c => c.mode !== "native-pi")) {
-    for (const key of ["maxCalls", "maxRounds", "maxCostUsd", "maxTokens", "timeoutMs", "sandbox"]) assert.equal(c.config[key], undefined, `${c.id} ${key}`);
-    if (c.config.research?.decision?.mode === "native-classifier") assert.deepEqual(c.config.research.decision.model, settings.decisionModel);
-    assert.equal(c.config.research?.decision?.maxCalls, undefined, `${c.id} has no decision-model request cap`);
-  }
-  assert.deepEqual(conditions.find(c => c.id === "adaptive-effort").config.research.scheduler.effortLevels, settings.effortLevels);
-  const known = new Set(ids);
-  for (const s of studies) for (const { baseline, condition } of s.comparisons) assert.ok(known.has(baseline) && known.has(condition), s.id);
-  assert.ok(studies.find(s => s.id === "versus-native-pi").comparisons.every(c => c.baseline === "native-pi"));
+test("a primary LCB cohort names its model; no provider or model is built in", () => {
+  const tasks = [0, 1].map(i => ({ vendorId: `fixture-${i}`, releaseDate: "2026-06-21", difficulty: "medium",
+    officialPrivateCases: 5, gradedPrivateCases: 5 }));
+  const cohort = { purpose: "primary", modelProvider: "acme", modelId: "big-1", modelCutoff: "2026-05-18", datasetAsOf: "2026-11-27",
+    minimumTasks: 2, minimumMediumOrHardFraction: 0.5, selectionRule: "Synthetic unit fixture", sourceUrl: "https://example.invalid/x",
+    judgeAuditSha256: "d".repeat(64), tasks };
+  assert.equal(requirePrimaryLcbCohort(cohort, 2), cohort);
+  for (const missing of ["modelProvider", "modelId"])
+    assert.throws(() => requirePrimaryLcbCohort({ ...cohort, [missing]: "" }, 2), /provenance/);
 });
 
-test("the System Control study compares matched mapped and unmapped conditions against standalone Pi", () => {
-  const decisionModel = { provider: "typesafe", id: "jev-latest" };
-  const map = { builder: "openai/gpt-6.2-sol", variant: "criticality", maintain: { provider: "openai", id: "gpt-6-luna" } };
-  const { conditions, studies } = benchmarkConditions({ decisionModel, decisionMode: "native-classifier", systemControl: map });
-  assert.deepEqual(conditions.map(c => c.id),
-    ["native-pi", "pi-standard", "pi-standard-map", "pi-task-driven", "pi-task-driven-map", "pi-task-driven-map-handoff"]);
-  for (const mode of ["pi-standard", "pi-task-driven"]) {
-    const plain = conditions.find(c => c.id === mode), mapped = conditions.find(c => c.id === mode + "-map");
-    assert.equal(mapped.mode, plain.mode);
-    assert.deepEqual(mapped.systemControl, map);
-    const { decision, systemControl, ...matched } = mapped.config.research;
-    const { decision: _decision, ...baseline } = plain.config.research;
-    assert.deepEqual(matched, baseline);
-    assert.deepEqual(decision.model, decisionModel);
-    assert.deepEqual(systemControl, { localize: true, variant: map.variant, maintain: map.maintain });
-  }
-  assert.deepEqual(studies.find(s => s.id === "versus-native-pi").comparisons,
-    conditions.slice(1).map(c => ({ baseline: "native-pi", condition: c.id })));
-  assert.deepEqual(studies.find(s => s.id === "map").comparisons, ["pi-standard", "pi-task-driven"].map(mode =>
-    ({ baseline: mode, condition: mode + "-map" })));
-  const mapOnly = conditions.find(c => c.id === "pi-task-driven-map");
-  const joint = conditions.find(c => c.id === "pi-task-driven-map-handoff");
-  assert.deepEqual(joint.systemControl, { ...map, handoffTokens: 4096 });
-  assert.deepEqual(joint.config, { ...mapOnly.config, research: { ...mapOnly.config.research,
-    systemControl: { ...mapOnly.config.research.systemControl, handoffTokens: 4096 } } });
-  assert.deepEqual(studies.find(s => s.id === "map-handoff").comparisons, [{ baseline: mapOnly.id, condition: joint.id }]);
-});
-
-test("the broad mapped matrix keeps all runnable Jev arms and shares its controls", () => {
-  const settings = { decisionModel: { provider: "typesafe", id: "jev-latest" }, decisionMode: "native-classifier",
-    effortLevels: ["low", "medium"] };
-  const plain = benchmarkConditions(settings);
-  const mapped = benchmarkConditions({ ...settings, systemControl: { builder: "none", variant: "plain",
-    handoffTokens: 768, allConditions: true } });
-  assert.deepEqual(mapped.conditions.slice(0, plain.conditions.length), plain.conditions);
-  assert.deepEqual(mapped.conditions.slice(plain.conditions.length).map(c => c.id),
-    ["pi-standard-map", "pi-task-driven-map", "pi-task-driven-map-handoff"]);
-  assert.equal(mapped.conditions.at(-1).config.research.systemControl.handoffTokens, 768);
-  const known = new Set(mapped.conditions.map(c => c.id));
-  assert.equal(known.size, mapped.conditions.length);
-  for (const study of mapped.studies) {
-    for (const { baseline, condition } of study.comparisons) {
-      assert.ok(known.has(baseline) && known.has(condition), study.id);
-    }
-  }
+test("the study builder has no Harbor benchmark configurations", async () => {
+  const study = await import("./study.mjs");
+  assert.equal(study.benchmarkConditions, undefined);
 });

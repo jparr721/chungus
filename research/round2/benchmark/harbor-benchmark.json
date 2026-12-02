@@ -1,0 +1,19 @@
+{
+  "release": "~/.cache/chungus/benchmarks/swe-rebench-07-2026",
+  "releaseInventory": "swe-rebench-2026-07-r4-provenance.json",
+  "cohort": "swe-rebench-control-cohort.json",
+  "tasks": null,
+  "attempts": 3,
+  "parallel": 12,
+  "taskTimeLimits": false,
+  "setupHosts": ["registry.npmjs.org", "nodejs.org", "raw.githubusercontent.com", "github.com"],
+  "prices": {},
+  "setups": [
+    {"id": "pi", "agent": "pi"},
+    {"mode": "pi-standard"},
+    {"mode": "pi-gvs5h"},
+    {"mode": "pi-task-driven"},
+    {"mode": "pi-single-budgeted"},
+    {"settingsFolder": "settings"}
+  ]
+}
