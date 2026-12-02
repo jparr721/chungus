@@ -18,7 +18,6 @@ import { createPublicSampleVerifier } from "./verification/public-samples.ts";
 
 export interface ReferenceOptions {
   readonly taskFile?: string;
-  readonly live?: boolean;
   readonly pi?: PiSession;
 }
 
@@ -110,7 +109,7 @@ export async function generateReferenceReply(pi: PiSession, config: Config, cont
 
 export async function startReference(mode: ReferenceMode, config: Config, options: ReferenceOptions) {
   const pi = options.pi;
-  if (!options.live || !pi) throw new Error("Reference work requires --live and an active Pi model");
+  if (!pi) throw new Error("Select a model in Pi before starting Chungus");
   if (!options.taskFile) throw new Error("Provide --task-file for reference work");
   const task = await readFile(options.taskFile, "utf8");
   const input = { ...parseTask(mode, options.taskFile, task), model: pi.model.id, maxRounds: config.maxRounds };

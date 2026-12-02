@@ -44,9 +44,9 @@ export async function chooseBestOfN(problem: string, publicSamples: readonly Pub
 /** Fixed research control for stdin-only algorithmic problems, not repository agents. */
 export async function startBestOfN(config: Config, options: ReferenceOptions) {
   const pi = options.pi;
-  if (!options.live || !pi || !options.taskFile || !config.bestOfN || !config.sandbox ||
+  if (!pi || !options.taskFile || !config.bestOfN || !config.sandbox ||
       config.publicSamplePolicy !== "strict" || config.maxCostUsd === undefined)
-    throw new Error("Best-of-N requires live consent, explicit N and cost ceiling, a strict sandbox, and a public task file");
+    throw new Error("Best-of-N requires a Pi model, explicit N and cost ceiling, a strict sandbox, and a public task file");
   const task = await readFile(options.taskFile, "utf8");
   const input = parseTask("single", options.taskFile, task);
   const samples = input.publicSamples ?? [];

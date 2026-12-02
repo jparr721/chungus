@@ -283,7 +283,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     fauxAssistantMessage("### STATUS\ncontinue\n### NEXT\nWrite solution\n### TASKS\n- [todo] Write solution"),
     fauxAssistantMessage("### STATUS\ndone\n### CODE\n\x60\x60\x60python\nprint(1)\n\x60\x60\x60\n### NOTES\nDone"),
   ]);
-  const cappedReference = await startReference("gvs5h-v2", parseConfig({ output, maxCalls: 4 }), { taskFile, live: true, pi: host });
+  const cappedReference = await startReference("gvs5h-v2", parseConfig({ output, maxCalls: 4 }), { taskFile, pi: host });
   const referenceResult = await cappedReference.result;
   assert.equal(referenceResult.state, "budget_exhausted", JSON.stringify(referenceResult.summary));
   const code = await readFile(join(referenceResult.directory, "attempts", "initial", "candidate", "solution.py"), "utf8");

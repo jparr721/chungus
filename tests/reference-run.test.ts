@@ -28,7 +28,7 @@ async function run(t: TestContext, mode: "single" | "gvs5h-v2", replies: Assista
       return next;
     } }),
   } as unknown as PiSession;
-  const handle = await startReference(mode, parseConfig({ output }), { taskFile, live: true, pi });
+  const handle = await startReference(mode, parseConfig({ output }), { taskFile, pi });
   const result = await handle.result;
   assert.equal(replies.length, 0, "unused scripted replies");
   return result.summary as Record<string, unknown>;

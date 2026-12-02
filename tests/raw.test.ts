@@ -274,7 +274,7 @@ test("raw Pi integration freezes protocol failure evidence and grades the prior 
   const config = parseConfig({ output, maxCalls: 6 });
   const malformed = "invalid metadata";
   faux.setResponses([fauxAssistantMessage(malformed)]);
-  const first = await (await startRawResearch("task-driven-raw", config, { pi, taskFile, live: true })).result;
+  const first = await (await startRawResearch("task-driven-raw", config, { pi, taskFile })).result;
   const firstSummary = first.summary as { termination: string; candidateSha256: string | null; protocolError: { role: string; replySha256: string } };
   assert.equal(first.state, "completed");
   assert.equal(firstSummary.termination, "protocol_error");
@@ -287,7 +287,7 @@ test("raw Pi integration freezes protocol failure evidence and grades the prior 
   assert.equal(events.find(({ type }) => type === "model_protocol_error").replySha256, sha256(malformed));
   assert.equal(events.filter(({ type }) => type === "inference_start").length, 1);
   faux.setResponses([fauxAssistantMessage(planner), fauxAssistantMessage(worker(good)), fauxAssistantMessage(malformed)]);
-  const second = await (await startRawResearch("task-driven-raw", config, { pi, taskFile, live: true })).result;
+  const second = await (await startRawResearch("task-driven-raw", config, { pi, taskFile })).result;
   assert.equal(second.state, "completed");
   const secondSummary = second.summary as typeof firstSummary;
   assert.equal(secondSummary.protocolError.role, "worker:2");

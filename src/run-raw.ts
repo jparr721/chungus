@@ -287,7 +287,7 @@ export async function runRawResearch(input: RawResearchInput, ports: RawResearch
 
 export async function startRawResearch(mode: RawResearchMode, config: Config, options: ReferenceOptions) {
   const pi = options.pi;
-  if (!options.live || !pi) throw new Error("Raw research requires --live and an active Pi model");
+  if (!pi) throw new Error("Select a model in Pi before starting Chungus");
   if (!options.taskFile) throw new Error("Provide --task-file for raw research");
   const { parseTask, generateReferenceReply } = await import("./run-reference.ts");
   const { createDecisionRanker } = await import("./decision.ts");
