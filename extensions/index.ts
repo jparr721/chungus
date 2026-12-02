@@ -7,7 +7,7 @@ import { launch, locateRun } from "../src/application.ts";
 import type { RunHandle } from "../src/run.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import { cancelRun, inspectRun, readStatus } from "../src/storage/runs.ts";
-import { inspectSweRebenchInventory, startNativeSmokeBenchmark, startSweRebenchControls, startNativeHarborBenchmark, resumeNativeHarborBenchmark, HARBOR_DIAGNOSTIC, isVersionLabel, LCB_SMOKE } from "./native-benchmark.ts";
+import { inspectSweRebenchInventory, startNativeSmokeBenchmark, startSweRebenchControls, startNativeHarborBenchmark, resumeNativeHarborBenchmark, isVersionLabel, LCB_SMOKE, resolveHarborSelection } from "./native-benchmark.ts";
 import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborBenchmarkHandle } from "./native-benchmark.ts";
 import { candidateFilename } from "../src/benchmark.ts";
 import type { BenchmarkProgress } from "../src/benchmark.ts";
@@ -16,7 +16,7 @@ import type { LiveRunUsage } from "../src/benchmark-telemetry.ts";
 import { clearBenchmarkView, renderBenchmarkFinal, renderBenchmarkView, showBenchmarkView } from "./benchmark-view.ts";
 import { startMapCommand } from "./system-control.ts";
 import { reviewSweRebenchDirectory } from "../research/round2/benchmark/swe-rebench-review.ts";
-import { BENCHMARK_DEFAULTS, loadBenchmarkSettings, withOverrides } from "./benchmark-settings.ts";
+import { BENCHMARK_DEFAULTS, decisionModels, loadBenchmarkSettings, withOverrides } from "./benchmark-settings.ts";
 
 function wordsOf(input: string): string[] {
   const pattern = /(?:[^\s"'\\]+|\\.|"[^"]*"|'[^']*')+/g;
@@ -93,15 +93,10 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
     catch (error) { ctx.ui.notify(error instanceof Error ? error.message : "Chungus failed", "error"); }
   }
 
-  /** Every SWE-rebench comparison is pinned to GPT-6 Luna at medium thinking. */
-  function lunaSelected(ctx: ExtensionCommandContext, run: string, subject: string): boolean {
-    if (!ctx.hasUI || !ctx.model) { ctx.ui.notify(`Start ${run} from interactive Pi with a selected model.`, "warning"); return false; }
-    const thinking = ctx.thinkingLevel ?? pi.getThinkingLevel();
-    if (ctx.model.provider !== HARBOR_DIAGNOSTIC.provider || ctx.model.id !== HARBOR_DIAGNOSTIC.model || thinking !== HARBOR_DIAGNOSTIC.thinking) {
-      ctx.ui.notify(`${subject} uses openai/gpt-6-luna at medium thinking. Select that model and effort first.`, "warning");
-      return false;
-    }
-    return true;
+  /** The benchmark runs the model and thinking level selected in Pi, for standalone Pi and every Chungus setup. */
+  function selectedModel(ctx: ExtensionCommandContext) {
+    if (!ctx.hasUI || !ctx.model) { ctx.ui.notify("Start the benchmark from interactive Pi with a selected model.", "warning"); return; }
+    return { model: ctx.model, thinking: ctx.thinkingLevel ?? pi.getThinkingLevel() };
   }
 
   /** Blocks other starts while `work` launches a run; a launch failure is reported once, not as a run. */
@@ -152,7 +147,8 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
 
   /** Every reviewed task × standalone Pi and every Chungus configuration × attempts. */
   async function startFullBenchmark(args: string, ctx: ExtensionCommandContext) {
-    if (!lunaSelected(ctx, "the full benchmark", "The benchmark")) return;
+    const chosen = selectedModel(ctx);
+    if (!chosen) return;
     const usage = "Use /chungus benchmark swe-rebench full [--settings FILE] [--setup ID]... [--attempts N] [--parallel N] " +
       `[--release DIR] [--task ID]... [--version LABEL]. Options come from the benchmark settings file (default ${BENCHMARK_DEFAULTS.file}); ` +
       `flags override them. Defaults: ${BENCHMARK_DEFAULTS.attempts} attempts, ${BENCHMARK_DEFAULTS.parallel} at a time.`;
@@ -174,18 +170,17 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
         ...(values.setup ? { setups: values.setup } : {}), ...(attempts === undefined ? {} : { attempts }),
         ...(parallel === undefined ? {} : { parallel }), ...(values.release === undefined ? {} : { release: resolve(ctx.cwd, values.release) }),
         ...(values.task ? { tasks: values.task } : {}) });
-      // Both keys come from Pi's own logins (/login and /login typesafe); they reach only the paid phase.
-      const apiKey = await ctx.modelRegistry.getApiKeyForProvider(HARBOR_DIAGNOSTIC.provider);
-      const decisionKey = await ctx.modelRegistry.getApiKeyForProvider("typesafe");
-      if (!apiKey?.trim() || !decisionKey?.trim()) {
-        ctx.ui.notify("Log in to OpenAI (/login) and TypeSafe (/login typesafe) in Pi first. Nothing started.", "warning"); return;
-      }
+      // Keys come from Pi's own logins for the selected provider, plus a decision model's provider only when a chosen
+      // setup uses one. They reach only the paid phase.
+      const selection = await resolveHarborSelection(ctx.modelRegistry, chosen.model, chosen.thinking, await decisionModels(settings));
+      const decisions = selection.decisionModels.length
+        ? ` · decision model ${selection.decisionModels.map(model => `${model.provider}/${model.id}`).join(", ")}` : "";
       await trackHarborRun(ctx, { stage: "Preparing the full benchmark (no model calls)", status: `Chungus · SWE-rebench benchmark ${version}`,
         hint: "Every configuration vs standalone Pi · use /chungus-cancel to stop.", kind: "swe-rebench-benchmark",
         finished: report => `Benchmark finished. Report: ${report}`, failed: "Harbor benchmark failed" },
-      async onStage => (dependencies.startBenchmarkFull ?? startNativeHarborBenchmark)({ settings, version, apiKey, decisionKey, onStage,
+      async onStage => (dependencies.startBenchmarkFull ?? startNativeHarborBenchmark)({ settings, version, selection, onStage,
         confirm: async plan => !shutdown && await ctx.ui.confirm("Run the full SWE-rebench benchmark?",
-          `Model: openai/gpt-6-luna · medium · decision model typesafe/jev-latest\nVersion: ${version}\n` +
+          `Model: ${selection.model} · ${selection.thinking}${decisions}\nVersion: ${version}\n` +
           `Settings: ${settings.file}\nRelease: ${settings.release}\nSetups: ${settings.setups.map(setup => setup.id).join(", ")}\n` +
           (settings.tasks ? `Task filter: ${settings.tasks.join(", ")}\n` : "") +
           `${plan.tasks} tasks × ${plan.conditions} configurations × ` +
@@ -196,7 +191,8 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
   }
 
   async function resumeFullBenchmark(args: string, ctx: ExtensionCommandContext, retryErrors = false) {
-    if (!lunaSelected(ctx, "the benchmark", "The benchmark")) return;
+    const chosen = selectedModel(ctx);
+    if (!chosen) return;
     await launching(ctx, "Harbor benchmark failed to resume", async () => {
       const { values, positionals } = parseArgs({ args: wordsOf(args), options: { parallel: { type: "string" }, settings: { type: "string" } },
         strict: true, allowPositionals: true });
@@ -207,16 +203,17 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       // Without a run folder, look for the latest run in the benchmark settings' output folder.
       const runs = directory === undefined
         ? (await loadBenchmarkSettings(resolve(ctx.cwd, values.settings ?? BENCHMARK_DEFAULTS.file))).output : undefined;
-      const apiKey = await ctx.modelRegistry.getApiKeyForProvider(HARBOR_DIAGNOSTIC.provider);
-      const decisionKey = await ctx.modelRegistry.getApiKeyForProvider("typesafe");
       await trackHarborRun(ctx, { stage: "Checking the benchmark for resumption (no model calls)",
         status: "Chungus · SWE-rebench benchmark", hint: "Use /chungus-cancel to stop.", kind: "swe-rebench-benchmark",
         finished: report => `Benchmark finished. Report: ${report}`, failed: "Harbor benchmark failed" },
-      onStage => (dependencies.startBenchmarkResume ?? resumeNativeHarborBenchmark)({ directory, ...(runs === undefined ? {} : { runs }), parallel, apiKey, decisionKey, onStage, retryErrors,
+      onStage => (dependencies.startBenchmarkResume ?? resumeNativeHarborBenchmark)({ directory, ...(runs === undefined ? {} : { runs }),
+        parallel, onStage, retryErrors, selected: { model: `${chosen.model.provider}/${chosen.model.id}`, thinking: chosen.thinking },
+        select: decisions => resolveHarborSelection(ctx.modelRegistry, chosen.model, chosen.thinking, decisions),
         confirm: async plan => !shutdown && (retryErrors || plan.selectionSha256
-          ? await ctx.ui.confirm("Retry confirmed Chungus errors?", `${plan.remaining} confirmed failed attempts will run with the repaired implementation, up to ${plan.parallel} at a time. Original grades are preserved.`)
+          ? await ctx.ui.confirm("Retry confirmed Chungus errors?", `Model: ${plan.model} · ${plan.thinking}\n` +
+            `${plan.remaining} confirmed failed attempts will run with the repaired implementation, up to ${plan.parallel} at a time. Original grades are preserved.`)
           : await ctx.ui.confirm("Resume the SWE-rebench benchmark?",
-            `Version: ${plan.version}\n${plan.controlsPending ? "Finish the no-model controls, then run up to " : ""}${plan.remaining} remaining trials, ${plan.parallel} at a time. Proceed only with provider spending approval.`)) }));
+            `Model: ${plan.model} · ${plan.thinking}\nVersion: ${plan.version}\n${plan.controlsPending ? "Finish the no-model controls, then run up to " : ""}${plan.remaining} remaining trials, ${plan.parallel} at a time. Proceed only with provider spending approval.`)) }));
     });
   }
 

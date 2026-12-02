@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { BENCHMARK_DEFAULTS, loadBenchmarkSettings, parseBenchmarkSettings, withOverrides } from "../extensions/benchmark-settings.ts";
+import { BENCHMARK_DEFAULTS, decisionModels, loadBenchmarkSettings, parseBenchmarkSettings, withOverrides } from "../extensions/benchmark-settings.ts";
 
 const setups = [{ id: "standard", mode: "pi-standard", config: "standard.json" }, { id: "task-driven", mode: "pi-task-driven" }];
 
@@ -52,4 +52,23 @@ test("benchmark settings load from a file", async t => {
   await writeFile(file, JSON.stringify({ release: "release", setups }));
   assert.equal((await loadBenchmarkSettings(file)).release, join(root, "release"));
   await assert.rejects(loadBenchmarkSettings(join(root, "missing.json")), /No benchmark settings file at .*missing\.json/);
+});
+
+test("only setups whose Chungus settings use a model-backed decision policy report a decision model", async t => {
+  const root = await mkdtemp(join(tmpdir(), "chungus-benchmark-decisions-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, "plain.json"), JSON.stringify({ research: { decision: { mode: "disabled" } } }));
+  await writeFile(join(root, "ranked.json"), JSON.stringify({ research: { decision: { mode: "native-classifier",
+    model: { provider: "fixture-decisions", id: "ranker" } } } }));
+  await writeFile(join(root, "chat.json"), JSON.stringify({ research: { decision: { mode: "chat-json",
+    model: { provider: "fixture-decisions", id: "ranker" } } } }));
+  const settings = parseBenchmarkSettings({ release: "release", setups: [{ id: "none", mode: "pi-standard" },
+    { id: "plain", mode: "pi-standard", config: "plain.json" }, { id: "ranked", mode: "pi-task-driven", config: "ranked.json" },
+    { id: "ranked-again", mode: "pi-gvs5h", config: "ranked.json" }, { id: "chat", mode: "pi-gvs5h", config: "chat.json" }] },
+    join(root, "settings.json"));
+  assert.deepEqual(await decisionModels(settings), [{ mode: "native-classifier", provider: "fixture-decisions", id: "ranker" },
+    { mode: "chat-json", provider: "fixture-decisions", id: "ranker" }]);
+  assert.deepEqual(await decisionModels(withOverrides(settings, { setups: ["none", "plain"] })), []);
+  await writeFile(join(root, "plain.json"), JSON.stringify({ research: { unknown: true } }));
+  await assert.rejects(decisionModels(settings), /plain/);
 });

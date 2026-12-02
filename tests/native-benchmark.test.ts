@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import chungus from "../extensions/index.ts";
-import { benchmarkAssets, latestHarborRun, LCB_SMOKE, preparationEnvironment, validatePreparedSmoke, runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
+import { benchmarkAssets, latestHarborRun, LCB_SMOKE, preparationEnvironment, resolveHarborSelection, selectionArgs, validatePreparedSmoke, runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
 import type { NativeBenchmarkHandle, SweRebenchControlHandle } from "../extensions/native-benchmark.ts";
 import { prepare } from "../research/round2/benchmark/prepare.ts";
 import { sha256 } from "../src/storage/runs.ts";
@@ -70,16 +70,47 @@ test("a successful pinned preflight is required and altered inputs are rejected 
   await assert.rejects(validatePreparedSmoke(root), /artifact changed/);
 });
 
-function fakePi(approve: boolean, model = "fixture-luna", cwd = "/fixture") {
+// A fixture Pi catalog: each provider's API key environment variable is known only to its own auth resolver.
+const fixtureProviders: Record<string, { baseUrl: string; env: string; key?: string }> = {
+  openai: { baseUrl: "https://api.fixture-openai.test/v1", env: "FIXTURE_OPENAI_KEY", key: "saved-login-key" },
+  "fixture-lab": { baseUrl: "https://inference.fixture-lab.test", env: "FIXTURE_LAB_KEY", key: "saved-lab-key" },
+  "fixture-decisions": { baseUrl: "https://decisions.fixture.test/v2", env: "FIXTURE_DECISION_KEY", key: "saved-decision-key" },
+  "fixture-other": { baseUrl: "https://other.fixture.test", env: "FIXTURE_OTHER_KEY", key: "saved-other-key" },
+  "fixture-nokey": { baseUrl: "https://nokey.fixture.test", env: "FIXTURE_NOKEY_KEY" },
+};
+function fixtureRegistry(keyRequests: string[] = []) {
+  const model = (provider: string, id: string) => id === "missing" ? undefined
+    : fixtureProviders[provider] && { provider, id, baseUrl: fixtureProviders[provider]!.baseUrl };
+  return {
+    streamSimple() { throw new Error("offline fixture must not make model requests"); },
+    getProvider(provider: string) {
+      const entry = fixtureProviders[provider];
+      return entry && { id: provider, auth: { apiKey: { name: `${provider} key`, async resolve({ ctx }: { ctx: { env(name: string): Promise<string | undefined> } }) {
+        const value = await ctx.env(entry.env);
+        return value ? { auth: { apiKey: value }, source: entry.env } : undefined;
+      } } } };
+    },
+    find: model,
+    findOfType: (_type: string, provider: string, id: string) => model(provider, id),
+    async getApiKeyForProvider(provider: string) { keyRequests.push(provider); return fixtureProviders[provider]?.key; },
+  };
+}
+const fixtureSelection = { model: "fixture-lab/coder", thinking: "high", hosts: ["inference.fixture-lab.test", "decisions.fixture.test"],
+  keyEnv: "FIXTURE_LAB_KEY", decisionKeyEnv: "FIXTURE_DECISION_KEY",
+  decisionModels: [{ mode: "native-classifier" as const, provider: "fixture-decisions", id: "ranker" }],
+  keys: { FIXTURE_LAB_KEY: "lab-key", FIXTURE_DECISION_KEY: "decision-key" } };
+const selectionFlags = ["--model", "fixture-lab/coder", "--thinking", "high", "--allowed-host", "inference.fixture-lab.test",
+  "--allowed-host", "decisions.fixture.test", "--key-env", "FIXTURE_LAB_KEY", "--decision-key-env", "FIXTURE_DECISION_KEY"];
+
+function fakePi(approve: boolean, model = "fixture-luna", cwd = "/fixture", provider = "openai", keyRequests: string[] = []) {
   const handlers = new Map<string, (raw: string, ctx: ExtensionCommandContext) => Promise<void>>();
   const confirmations: string[] = [], notifications: string[] = [], widgets: string[][] = [], entries: unknown[] = [];
   const pi = {
     registerCommand(name: string, options: { handler: (raw: string, ctx: ExtensionCommandContext) => Promise<void> }) { handlers.set(name, options.handler); },
     on() {}, getThinkingLevel() { return "medium"; }, appendEntry(_name: string, entry: unknown) { entries.push(entry); },
   } as unknown as ExtensionAPI;
-  const ctx = { hasUI: true, cwd, thinkingLevel: "medium", model: { provider: "openai", id: model },
-    modelRegistry: { streamSimple() { throw new Error("offline fixture must not make model requests"); },
-      async getApiKeyForProvider(provider: string) { return provider === "openai" ? "saved-login-key" : provider === "typesafe" ? "saved-typesafe-key" : undefined; } },
+  const ctx = { hasUI: true, cwd, thinkingLevel: "medium", model: { provider, id: model, baseUrl: fixtureProviders[provider]?.baseUrl },
+    modelRegistry: fixtureRegistry(keyRequests),
     ui: { confirm: async (_title: string, value: string) => { confirmations.push(value); return approve; },
       notify(value: string) { notifications.push(value); }, setStatus() {}, setWidget(_key: string, lines?: string[]) { if (lines) widgets.push(lines); } },
   } as unknown as ExtensionCommandContext;
@@ -208,11 +239,62 @@ test("readiness reports incompatible tasks without preventing assessment of a pr
   assert.equal(fake.confirmations.length, 0);
 });
 
+test("the benchmark runs the model and thinking level selected in Pi and fetches only the keys it needs", async () => {
+  const requests: string[] = [];
+  const registry = fixtureRegistry(requests);
+  const model = registry.find("fixture-lab", "coder")!;
+  const plain = await resolveHarborSelection(registry, model, "high", []);
+  assert.deepEqual(plain, { model: "fixture-lab/coder", thinking: "high", hosts: ["inference.fixture-lab.test"], keyEnv: "FIXTURE_LAB_KEY",
+    decisionModels: [], keys: { FIXTURE_LAB_KEY: "saved-lab-key" } });
+  assert.deepEqual(requests, ["fixture-lab"]);
+  assert.deepEqual(selectionArgs(plain), ["--model", "fixture-lab/coder", "--thinking", "high",
+    "--allowed-host", "inference.fixture-lab.test", "--key-env", "FIXTURE_LAB_KEY"]);
+
+  requests.length = 0;
+  const ranked = await resolveHarborSelection(registry, model, "high", fixtureSelection.decisionModels);
+  assert.deepEqual([ranked.hosts, ranked.decisionKeyEnv, ranked.keys], [["inference.fixture-lab.test", "decisions.fixture.test"],
+    "FIXTURE_DECISION_KEY", { FIXTURE_LAB_KEY: "saved-lab-key", FIXTURE_DECISION_KEY: "saved-decision-key" }]);
+  assert.deepEqual(requests, ["fixture-lab", "fixture-decisions"]);
+  assert.deepEqual(selectionArgs(ranked), selectionFlags);
+
+  requests.length = 0;
+  const same = await resolveHarborSelection(registry, model, "high", [{ mode: "chat-json", provider: "fixture-lab", id: "small" }]);
+  assert.deepEqual([same.hosts, same.decisionKeyEnv, same.keys],
+    [["inference.fixture-lab.test"], "FIXTURE_LAB_KEY", { FIXTURE_LAB_KEY: "saved-lab-key" }]);
+  assert.deepEqual(requests, ["fixture-lab"]);
+
+  await assert.rejects(resolveHarborSelection(registry, registry.find("fixture-nokey", "m")!, "high", []),
+    /No API key for fixture-nokey.*\/login.*Nothing started/);
+  await assert.rejects(resolveHarborSelection(registry, model, "high", [{ mode: "native-classifier", provider: "fixture-decisions", id: "missing" }]),
+    /fixture-decisions\/missing is not in Pi's catalog/);
+  await assert.rejects(resolveHarborSelection(registry, model, "high", [...fixtureSelection.decisionModels,
+    { mode: "chat-json", provider: "fixture-other", id: "judge" }]), /more than one provider/);
+});
+
+test("the key environment variable is the one Pi's own resolver reads the API key from", async () => {
+  const registry = { ...fixtureRegistry(),
+    getProvider(provider: string) {
+      if (provider === "fixture-bearer") return { id: provider, auth: { apiKey: { name: "bearer", async resolve({ ctx }: { ctx: { env(name: string): Promise<string | undefined> } }) {
+        const token = await ctx.env("FIXTURE_AUTH_TOKEN");
+        if (token) return { auth: { headers: { Authorization: `Bearer ${token}` } } };
+        const key = await ctx.env("FIXTURE_BEARER_API_KEY");
+        return key ? { auth: { apiKey: key } } : undefined;
+      } } } };
+      if (provider === "fixture-ambient") return { id: provider, auth: { apiKey: { name: "ambient", async resolve() { return { auth: {} }; } } } };
+      return undefined;
+    },
+    async getApiKeyForProvider() { return "saved"; } };
+  const model = (provider: string) => ({ provider, id: "m", baseUrl: "https://fixture.test" });
+  assert.equal((await resolveHarborSelection(registry, model("fixture-bearer"), "low", [])).keyEnv, "FIXTURE_BEARER_API_KEY");
+  await assert.rejects(resolveHarborSelection(registry, model("fixture-ambient"), "low", []), /environment variable/);
+  await assert.rejects(resolveHarborSelection(registry, { ...model("fixture-bearer"), baseUrl: "" }, "low", []), /base URL/);
+});
+
 test("the full benchmark prepares, asks with the exact trial count, runs controls, and only then spends", async () => {
   const phases: { phase: string; args: readonly string[]; env: NodeJS.ProcessEnv }[] = [];
   const asked: unknown[] = [];
   const options = { directory: "/fixture/run", settings: benchmarkSettings, version: "baseline",
-    environment: { PATH: "/fixture", OTHER_SECRET: "must-not-forward" }, openaiKey: "openai-key", decisionKey: "typesafe-key",
+    environment: { PATH: "/fixture", OTHER_SECRET: "must-not-forward", FIXTURE_LAB_KEY: "ambient" }, selection: fixtureSelection,
     signal: new AbortController().signal, onStage() {},
     confirm: async (plan: unknown) => { asked.push(plan); return true; },
     run: async (phase: string, args: readonly string[], env: NodeJS.ProcessEnv) => {
@@ -223,17 +305,18 @@ test("the full benchmark prepares, asks with the exact trial count, runs control
   assert.deepEqual(phases.map(({ phase }) => phase), ["prepare", "controls", "live"]);
   assert.deepEqual(asked, [{ tasks: 24, conditions: 21, attempts: 2, trials: 1008 }]);
   assert.deepEqual(phases[0]!.args, ["--output", "/fixture/run", "--settings", "/fixture/settings.json", "--release", "/fixture/release",
-    "--version", "baseline", "--attempts", "2", "--parallel", "4", "--setup", "standard", "--setup", "task-driven", "--task", "t1"]);
-  assert.ok(phases[1]!.args.includes("--parallel") && phases[2]!.args.includes("--confirm-live"));
+    "--version", "baseline", "--attempts", "2", "--parallel", "4", "--setup", "standard", "--setup", "task-driven", "--task", "t1",
+    ...selectionFlags]);
+  assert.deepEqual(phases[1]!.args, ["--output", "/fixture/run", "--parallel", "4"]);
+  assert.deepEqual(phases[2]!.args, ["--output", "/fixture/run", "--parallel", "4", "--confirm-live", ...selectionFlags]);
   for (const { phase, env } of phases) {
-    assert.equal(env.OPENAI_API_KEY, phase === "live" ? "openai-key" : undefined);
-    assert.equal(env.TYPESAFE_API_KEY, phase === "live" ? "typesafe-key" : undefined);
+    assert.equal(env.FIXTURE_LAB_KEY, phase === "live" ? "lab-key" : undefined);
+    assert.equal(env.FIXTURE_DECISION_KEY, phase === "live" ? "decision-key" : undefined);
     assert.equal(env.OTHER_SECRET, undefined);
   }
   phases.length = 0;
   assert.equal(await runHarborBenchmarkPhases({ ...options, confirm: async () => false }), "declined");
   assert.deepEqual(phases.map(({ phase }) => phase), ["prepare"]);
-  await assert.rejects(runHarborBenchmarkPhases({ ...options, decisionKey: undefined }), /TypeSafe/);
 });
 
 test("the full benchmark command reads its options from the benchmark settings file and flags override them", async t => {
@@ -243,7 +326,7 @@ test("the full benchmark command reads its options from the benchmark settings f
   await writeFile(join(root, ".chungus-benchmark.json"), json({ release: "release", setups }));
   await writeFile(join(root, "other.json"), json({ release: "/elsewhere", output: "/runs", setups, attempts: 5, parallel: 6, tasks: ["x"] }));
   const launch = async (command: string, cwd = root) => {
-    const fake = fakePi(true, "gpt-6-luna", cwd);
+    const fake = fakePi(true, "coder", cwd, "fixture-lab");
     const started: Record<string, any>[] = [];
     chungus(fake.pi, { startBenchmarkFull: options => {
       started.push(options);
@@ -258,7 +341,8 @@ test("the full benchmark command reads its options from the benchmark settings f
   assert.deepEqual([settings.file, settings.release, settings.output, settings.attempts, settings.parallel, settings.tasks],
     [join(root, ".chungus-benchmark.json"), join(root, "release"), join(root, "runs"), 3, 12, undefined]);
   assert.deepEqual(settings.setups.map((setup: { id: string }) => setup.id), ["standard", "task-driven"]);
-  assert.deepEqual([plain.started[0]!.apiKey, plain.started[0]!.decisionKey], ["saved-login-key", "saved-typesafe-key"]);
+  assert.deepEqual(plain.started[0]!.selection, { model: "fixture-lab/coder", thinking: "medium", hosts: ["inference.fixture-lab.test"],
+    keyEnv: "FIXTURE_LAB_KEY", decisionModels: [], keys: { FIXTURE_LAB_KEY: "saved-lab-key" } });
   assert.match(String(plain.started[0]!.version), /^chungus-/);
   const custom = await launch("benchmark swe-rebench full --settings other.json --attempts 1 --parallel 8 --version baseline " +
     "--setup task-driven --task one --task two --release rel");
@@ -272,6 +356,45 @@ test("the full benchmark command reads its options from the benchmark settings f
   const missing = await launch("benchmark swe-rebench full", join(root, "elsewhere"));
   assert.equal(missing.started.length, 0);
   assert.match(missing.notifications.at(-1)!, /No benchmark settings file/);
+});
+
+test("the full benchmark confirms the selected model and fetches a decision key only when a chosen setup uses one", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chungus-full-decision-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, "ranked.json"), json({ research: { decision: { mode: "native-classifier",
+    model: { provider: "fixture-decisions", id: "ranker" } } } }));
+  await writeFile(join(root, ".chungus-benchmark.json"), json({ release: "release",
+    setups: [{ id: "standard", mode: "pi-standard" }, { id: "ranked", mode: "pi-task-driven", config: "ranked.json" }] }));
+  const run = async (command: string) => {
+    const requests: string[] = [];
+    const fake = fakePi(true, "coder", root, "fixture-lab", requests);
+    const started: Record<string, any>[] = [];
+    chungus(fake.pi, { startBenchmarkFull: options => {
+      started.push(options);
+      void options.confirm({ tasks: 2, conditions: 3, attempts: 1, trials: 6 });
+      return { directory: "/fixture/full", result: new Promise(() => {}), cancel() {} };
+    } });
+    await fake.handlers.get("chungus")!(command, fake.ctx);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    return { requests, started, confirmations: fake.confirmations };
+  };
+  const both = await run("benchmark swe-rebench full");
+  assert.deepEqual(both.requests, ["fixture-lab", "fixture-decisions"]);
+  assert.deepEqual(both.started[0]!.selection.keys, { FIXTURE_LAB_KEY: "saved-lab-key", FIXTURE_DECISION_KEY: "saved-decision-key" });
+  assert.match(both.confirmations[0]!, /Model: fixture-lab\/coder · medium · decision model fixture-decisions\/ranker/);
+  assert.doesNotMatch(both.confirmations[0]!, /luna|jev|openai|typesafe/i);
+  const standard = await run("benchmark swe-rebench full --setup standard");
+  assert.deepEqual(standard.requests, ["fixture-lab"]);
+  assert.match(standard.confirmations[0]!, /Model: fixture-lab\/coder · medium\n/);
+  const nokey = fakePi(true, "m", root, "fixture-nokey");
+  chungus(nokey.pi, { startBenchmarkFull: () => { throw new Error("must not start without a key"); } });
+  await nokey.handlers.get("chungus")!("benchmark swe-rebench full", nokey.ctx);
+  assert.match(nokey.notifications.at(-1)!, /No API key for fixture-nokey/);
+  const unselected = fakePi(true, "m", root);
+  (unselected.ctx as { model?: unknown }).model = undefined;
+  chungus(unselected.pi, { startBenchmarkFull: () => { throw new Error("must not start without a model"); } });
+  await unselected.handlers.get("chungus")!("benchmark swe-rebench full", unselected.ctx);
+  assert.match(unselected.notifications.at(-1)!, /selected model/);
 });
 
 test("resume without a directory looks for the latest prepared run in the settings' output folder", async t => {
@@ -330,7 +453,7 @@ test("a malformed preparation plan stops before confirmation or any spend", asyn
     const phases: string[] = [];
     let asked = false;
     await assert.rejects(runHarborBenchmarkPhases({ directory: "/fixture/run", settings: benchmarkSettings, version: "v",
-      environment: {}, openaiKey: "k", decisionKey: "k", signal: new AbortController().signal, onStage() {},
+      environment: {}, selection: fixtureSelection, signal: new AbortController().signal, onStage() {},
       confirm: async () => { asked = true; return true; },
       run: async phase => { phases.push(phase); return reply; } }), /did not report a valid plan/);
     assert.deepEqual([phases, asked], [["prepare"], false]);
@@ -340,22 +463,35 @@ test("a malformed preparation plan stops before confirmation or any spend", asyn
 test("resume checks the frozen implementation and paid count before running only live", async () => {
   const phases: { phase: string; args: readonly string[]; env: NodeJS.ProcessEnv }[] = [];
   const asked: unknown[] = [];
-  const options = { directory: "/fixture/run", resume: true as const, environment: { OPENAI_API_KEY: "ambient" },
-    openaiKey: "openai-key", decisionKey: "typesafe-key", signal: new AbortController().signal, onStage() {},
+  const frozen = { version: "baseline", parallel: 9, remaining: 14, model: "fixture-lab/coder", thinking: "high",
+    decisionModels: fixtureSelection.decisionModels };
+  const selecting: unknown[] = [];
+  const options = { directory: "/fixture/run", resume: true as const, environment: { FIXTURE_LAB_KEY: "ambient" },
+    selected: { model: "fixture-lab/coder", thinking: "high" },
+    select: async (decisionModels: unknown) => { selecting.push(decisionModels); return fixtureSelection; },
+    signal: new AbortController().signal, onStage() {},
     confirm: async (plan: unknown) => { asked.push(plan); return true; },
     run: async (phase: string, args: readonly string[], env: NodeJS.ProcessEnv) => {
       phases.push({ phase, args, env });
-      return JSON.stringify({ version: "baseline", parallel: 9, remaining: 14 });
+      return JSON.stringify(frozen);
     } };
   assert.equal(await runHarborBenchmarkPhases(options), "finished");
   assert.deepEqual(phases.map(({ phase }) => phase), ["resume", "live"]);
-  assert.deepEqual(asked, [{ version: "baseline", parallel: 9, remaining: 14 }]);
-  assert.equal(phases[0]!.env.OPENAI_API_KEY, undefined);
-  assert.equal(phases[1]!.env.OPENAI_API_KEY, "openai-key");
-  assert.deepEqual(phases[1]!.args, ["--output", "/fixture/run", "--parallel", "9", "--confirm-live"]);
+  assert.deepEqual(asked, [frozen]);
+  assert.deepEqual(selecting, [fixtureSelection.decisionModels], "the frozen setups' decision models choose the keys");
+  assert.equal(phases[0]!.env.FIXTURE_LAB_KEY, undefined);
+  assert.equal(phases[1]!.env.FIXTURE_LAB_KEY, "lab-key");
+  assert.deepEqual(phases[1]!.args, ["--output", "/fixture/run", "--parallel", "9", "--confirm-live", ...selectionFlags]);
   phases.length = 0;
   await runHarborBenchmarkPhases({ ...options, parallel: 2 });
   assert.equal(phases[1]!.args[3], "2");
+
+  // A benchmark prepared with another model or thinking level is not resumed with the current selection.
+  for (const selected of [{ model: "fixture-other/coder", thinking: "high" }, { model: "fixture-lab/coder", thinking: "low" }]) {
+    const before: number = asked.length;
+    await assert.rejects(runHarborBenchmarkPhases({ ...options, selected }), /prepared with fixture-lab\/coder · high/);
+    assert.equal(asked.length, before);
+  }
 
   const count = asked.length;
   await assert.rejects(runHarborBenchmarkPhases({ ...options, run: async phase => {
@@ -369,42 +505,50 @@ test("resume checks the frozen implementation and paid count before running only
 });
 
 test("the Pi resume command accepts a quoted directory and confirms the pending trials", async () => {
-  const fake = fakePi(true, "gpt-6-luna");
-  let started: { directory?: string; parallel?: number } | undefined;
+  const requests: string[] = [];
+  const fake = fakePi(true, "coder", "/fixture", "fixture-lab", requests);
+  let started: { directory?: string; parallel?: number; selected?: unknown } | undefined;
+  let selection: unknown;
   chungus(fake.pi, { startBenchmarkResume: async options => {
     started = options;
-    const ok = await options.confirm({ version: "frozen", parallel: 6, remaining: 7 });
+    selection = await options.select(fixtureSelection.decisionModels);
+    const ok = await options.confirm({ version: "frozen", parallel: 6, remaining: 7, model: "fixture-lab/coder", thinking: "medium" });
     assert.equal(ok, true);
     return { directory: "/fixture/full run", result: new Promise(() => {}), cancel() {} };
   } });
   await fake.handlers.get("chungus")!('benchmark swe-rebench resume "/fixture/full run" --parallel 6', fake.ctx);
   assert.equal(started?.directory, "/fixture/full run");
   assert.equal(started?.parallel, 6);
+  assert.deepEqual(started?.selected, { model: "fixture-lab/coder", thinking: "medium" });
+  assert.deepEqual(requests, ["fixture-lab", "fixture-decisions"]);
+  assert.deepEqual((selection as { keys: unknown }).keys, { FIXTURE_LAB_KEY: "saved-lab-key", FIXTURE_DECISION_KEY: "saved-decision-key" });
+  assert.match(fake.confirmations[0]!, /Model: fixture-lab\/coder · medium/);
   assert.match(fake.confirmations[0]!, /7 remaining trials, 6 at a time/);
 });
 
 test("retry-errors prepares a separate selection and spends only against its confirmed digest", async () => {
   const digest = "a".repeat(64), phases: string[] = [];
   await runHarborBenchmarkPhases({ resume: true, retrySource: "/original", directory: "/retry",
-    environment: {}, openaiKey: "offline-openai", decisionKey: "offline-jev", signal: new AbortController().signal,
-    onStage() {}, confirm: async plan => plan.remaining === 10,
+    environment: {}, selected: { model: "fixture-lab/coder", thinking: "high" }, select: async () => fixtureSelection,
+    signal: new AbortController().signal, onStage() {}, confirm: async plan => plan.remaining === 10,
     async run(phase, args, env) {
       phases.push(phase);
       if (phase === "prepare-retry") {
         assert.deepEqual(args, ["--output", "/retry", "--source", "/original"]);
-        assert.equal(env.OPENAI_API_KEY, undefined);
-        return JSON.stringify({ version: "frozen", parallel: 12, selected: 10, remaining: 10, selectionSha256: digest });
+        assert.equal(env.FIXTURE_LAB_KEY, undefined);
+        return JSON.stringify({ version: "frozen", parallel: 12, selected: 10, remaining: 10, selectionSha256: digest,
+          model: "fixture-lab/coder", thinking: "high" });
       }
       assert.equal(phase, "live");
       assert.ok(args.includes(digest)); assert.ok(args.includes("--selection-sha256"));
       return "";
     } });
   assert.deepEqual(phases, ["prepare-retry", "live"]);
-  const fake = fakePi(true, "gpt-6-luna");
+  const fake = fakePi(true, "coder", "/fixture", "fixture-lab");
   let selected = false;
   chungus(fake.pi, { startBenchmarkResume: async options => {
     selected = options.retryErrors === true && options.directory === "/original";
-    await options.confirm({ version: "frozen", parallel: 6, remaining: 10 });
+    await options.confirm({ version: "frozen", parallel: 6, remaining: 10, model: "fixture-lab/coder", thinking: "medium" });
     return { directory: "/retry", result: new Promise(() => {}), cancel() {} };
   } });
   await fake.handlers.get("chungus")!("benchmark swe-rebench retry-errors /original --parallel 6", fake.ctx);
@@ -430,17 +574,17 @@ test("the Docker watchdog interrupts a running helper only after consecutive fai
 test("resuming interrupted controls confirms the live upper bound and runs controls without provider keys", async () => {
   const phases: string[] = [];
   const options = {
-    directory: "/fixture/run", resume: true as const, openaiKey: "openai-key", decisionKey: "jev-key",
-    environment: {}, signal: new AbortController().signal, onStage() {},
+    directory: "/fixture/run", resume: true as const, selected: { model: "fixture-lab/coder", thinking: "high" },
+    select: async () => fixtureSelection, environment: {}, signal: new AbortController().signal, onStage() {},
     confirm: async (plan: unknown) => {
-      assert.deepEqual(plan, { version: "frozen", parallel: 4, remaining: 12, controlsPending: true });
+      assert.deepEqual(plan, { version: "frozen", parallel: 4, remaining: 12, controlsPending: true, model: "fixture-lab/coder", thinking: "high" });
       return true;
     },
     run: async (phase: string, _args: readonly string[], env: NodeJS.ProcessEnv) => {
       phases.push(phase);
-      assert.equal(env.OPENAI_API_KEY, phase === "live" ? "openai-key" : undefined);
-      assert.equal(env.TYPESAFE_API_KEY, phase === "live" ? "jev-key" : undefined);
-      return JSON.stringify({ version: "frozen", parallel: 4, remaining: 12, controlsPending: true });
+      assert.equal(env.FIXTURE_LAB_KEY, phase === "live" ? "lab-key" : undefined);
+      assert.equal(env.FIXTURE_DECISION_KEY, phase === "live" ? "decision-key" : undefined);
+      return JSON.stringify({ version: "frozen", parallel: 4, remaining: 12, controlsPending: true, model: "fixture-lab/coder", thinking: "high" });
     },
   };
   assert.equal(await runHarborBenchmarkPhases(options), "finished");
@@ -454,12 +598,12 @@ test("failed controls stop the paid phase and run cleanup without model credenti
   const phases: string[] = [];
   await assert.rejects(runHarborBenchmarkPhases({
     directory: "/fixture/run", settings: benchmarkSettings, version: "v",
-    environment: {}, openaiKey: "openai-key", decisionKey: "jev-key", signal: new AbortController().signal,
+    environment: {}, selection: fixtureSelection, signal: new AbortController().signal,
     onStage() {}, confirm: async () => true,
     run: async (phase, _args, env, signal) => {
       phases.push(phase);
-      assert.equal(env.OPENAI_API_KEY, undefined);
-      assert.equal(env.TYPESAFE_API_KEY, undefined);
+      assert.equal(env.FIXTURE_LAB_KEY, undefined);
+      assert.equal(env.FIXTURE_DECISION_KEY, undefined);
       assert.equal(signal.aborted, false);
       if (phase === "controls") throw new Error("Docker subnet pool exhausted");
       return '{"tasks":24,"conditions":6,"attempts":1,"trials":144}';

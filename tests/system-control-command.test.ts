@@ -69,8 +69,13 @@ test("Pi refuses a map command while another Chungus run is active", async t => 
     handlers.set(name, command.handler);
   }, on() {}, appendEntry() {}, getThinkingLevel() { return "medium"; } } as unknown as ExtensionAPI;
   chungus(pi, { startBenchmarkFull() { return { directory: "/fixture/run", result: new Promise(() => {}), cancel() {} }; } });
-  const ctx = { cwd: root, hasUI: true, model: { provider: "openai", id: "gpt-6-luna" }, thinkingLevel: "medium",
-    modelRegistry: { async getApiKeyForProvider() { return "fixture"; } }, ui: {
+  const ctx = { cwd: root, hasUI: true, model: { provider: "fixture", id: "model", baseUrl: "https://fixture.test" }, thinkingLevel: "medium",
+    modelRegistry: { async getApiKeyForProvider() { return "fixture"; }, getProvider() {
+      return { auth: { apiKey: { async resolve({ ctx: auth }: { ctx: { env(name: string): Promise<string | undefined> } }) {
+        const key = await auth.env("FIXTURE_KEY");
+        return key ? { auth: { apiKey: key } } : undefined;
+      } } } };
+    } }, ui: {
       notify(message: string) { notifications.push(message); }, setStatus() {}, setWidget() {}, setWorkingMessage() {},
     } } as unknown as ExtensionCommandContext;
   await handlers.get("chungus")!("benchmark swe-rebench full", ctx);

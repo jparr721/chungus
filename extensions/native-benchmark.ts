@@ -17,7 +17,8 @@ import { waitForRun } from "../src/run.ts";
 import { preflight } from "../research/round2/benchmark/run.ts";
 import type { IndependentGrader } from "../research/round2/benchmark/run.ts";
 import { auditSweRebenchControls, bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit, SWEREBENCH_CONTROL_COHORT_SHA256 } from "../research/round2/benchmark/swe-rebench-review.ts";
-import type { BenchmarkSettings } from "./benchmark-settings.ts";
+import type { AuthContext } from "@earendil-works/pi-ai";
+import type { BenchmarkSettings, DecisionModel } from "./benchmark-settings.ts";
 
 export const LCB_SMOKE = Object.freeze({ tasks: 5, repetitions: 1, conditions: 4, attempts: 20, maxCostUsd: 0.5, nominalUsd: 10 });
 const expectedModes = ["single", "single-budgeted", "gvs5h-v2", "task-driven-raw"];
@@ -334,7 +335,6 @@ export interface SweRebenchControlHandle {
   cancel(): void;
 }
 
-export const HARBOR_DIAGNOSTIC = Object.freeze({ provider: "openai", model: "gpt-6-luna", thinking: "medium" });
 /** A run label safe in file names, Docker names and reports. */
 export function isVersionLabel(version: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(version);
@@ -346,12 +346,113 @@ export interface HarborBenchmarkHandle {
   cancel(): void;
 }
 
+/** What the benchmark runs: the model and thinking level selected in Pi, the hosts its trials may reach, and the
+ * environment variables Pi reads the provider keys from. `keys` reaches only the paid phase's environment. */
+export interface HarborSelection {
+  readonly model: string;
+  readonly thinking: string;
+  readonly hosts: readonly string[];
+  readonly keyEnv: string;
+  readonly decisionKeyEnv?: string;
+  readonly decisionModels: readonly DecisionModel[];
+  readonly keys: Readonly<Record<string, string>>;
+}
+
+/** The parts of Pi's model registry the benchmark selection reads. */
+export interface SelectionRegistry {
+  find(provider: string, id: string): { readonly baseUrl?: string } | undefined;
+  findOfType(type: "classifier", provider: string, id: string): { readonly baseUrl?: string } | undefined;
+  getProvider(provider: string): { readonly auth: { readonly apiKey?: {
+    resolve(input: { ctx: AuthContext; signal: AbortSignal }): Promise<unknown>;
+  } } } | undefined;
+  getApiKeyForProvider(provider: string): Promise<string | undefined>;
+}
+
+/** The runner flags for a selection. Keys are never flags. */
+export function selectionArgs(selection: HarborSelection): string[] {
+  return ["--model", selection.model, "--thinking", selection.thinking,
+    ...selection.hosts.flatMap(host => ["--allowed-host", host]), "--key-env", selection.keyEnv,
+    ...(selection.decisionKeyEnv === undefined ? [] : ["--decision-key-env", selection.decisionKeyEnv])];
+}
+
+function modelHost(baseUrl: string | undefined, name: string): string {
+  try {
+    const host = new URL(baseUrl ?? "").host;
+    if (host) return host;
+  } catch { /* Reported below. */ }
+  throw new Error(`${name} has no base URL in Pi's catalog. Nothing started.`);
+}
+
+/** Ask Pi's own auth resolver which environment variable it reads the provider's API key from. The resolver sees a
+ * stand-in environment that answers one variable at a time with a marker, never a real value. */
+async function providerKeyEnv(registry: SelectionRegistry, provider: string): Promise<string> {
+  const auth = registry.getProvider(provider)?.auth.apiKey;
+  const asked: string[] = [];
+  const marker = (name: string) => `chungus-key-probe:${name}`;
+  const probe = async (answer?: string) => {
+    const ctx: AuthContext = { fileExists: async () => false, env: async name => {
+      if (!asked.includes(name)) asked.push(name);
+      return name === answer ? marker(name) : undefined;
+    } };
+    try {
+      const result = await auth!.resolve({ ctx, signal: AbortSignal.timeout(5000) });
+      const key = result && typeof result === "object" ? (result as { auth?: { apiKey?: unknown } }).auth?.apiKey : undefined;
+      return answer !== undefined && key === marker(answer);
+    } catch { return false; }
+  };
+  if (auth) {
+    await probe();
+    for (let index = 0; index < asked.length; index++) if (await probe(asked[index])) return asked[index]!;
+  }
+  throw new Error(`Pi does not name an API key environment variable for ${provider}. Nothing started.`);
+}
+
+async function providerKey(registry: SelectionRegistry, provider: string, keyEnv: string): Promise<string> {
+  const key = await registry.getApiKeyForProvider(provider);
+  if (!key?.trim()) throw new Error(`No API key for ${provider}: log in with /login in Pi or set ${keyEnv}. Nothing started.`);
+  return key;
+}
+
+/** Resolve the selected model for both arms, plus the decision-model provider only when a chosen setup uses one. */
+export async function resolveHarborSelection(registry: SelectionRegistry, model: { readonly provider: string; readonly id: string; readonly baseUrl?: string },
+  thinking: string, decisionModels: readonly DecisionModel[]): Promise<HarborSelection> {
+  const name = `${model.provider}/${model.id}`;
+  const hosts = new Set([modelHost(model.baseUrl, name)]);
+  for (const decision of decisionModels) {
+    const label = `${decision.provider}/${decision.id}`;
+    const entry = decision.mode === "native-classifier" ? registry.findOfType("classifier", decision.provider, decision.id)
+      : registry.find(decision.provider, decision.id);
+    if (!entry) throw new Error(`Decision model ${label} is not in Pi's catalog. Nothing started.`);
+    hosts.add(modelHost(entry.baseUrl, `Decision model ${label}`));
+  }
+  const providers = [...new Set(decisionModels.map(decision => decision.provider))];
+  if (providers.length > 1)
+    throw new Error(`The chosen setups use decision models from more than one provider (${providers.join(", ")}). Nothing started.`);
+  const keyEnv = await providerKeyEnv(registry, model.provider);
+  const keys: Record<string, string> = { [keyEnv]: await providerKey(registry, model.provider, keyEnv) };
+  const decisionProvider = providers[0];
+  let decisionKeyEnv: string | undefined;
+  if (decisionProvider !== undefined) {
+    decisionKeyEnv = decisionProvider === model.provider ? keyEnv : await providerKeyEnv(registry, decisionProvider);
+    if (decisionProvider !== model.provider) {
+      const key = await providerKey(registry, decisionProvider, decisionKeyEnv);
+      if (keys[decisionKeyEnv] !== undefined && keys[decisionKeyEnv] !== key)
+        throw new Error(`${model.provider} and ${decisionProvider} read different keys from ${decisionKeyEnv}. Nothing started.`);
+      keys[decisionKeyEnv] = key;
+    }
+  }
+  return { model: name, thinking, hosts: [...hosts], keyEnv, ...(decisionKeyEnv === undefined ? {} : { decisionKeyEnv }),
+    decisionModels: [...decisionModels], keys };
+}
+
 export interface HarborBenchmarkPlan {
   readonly tasks: number; readonly conditions: number; readonly attempts: number; readonly trials: number;
 }
 export interface HarborBenchmarkResume {
   readonly version: string; readonly parallel: number; readonly remaining: number; readonly controlsPending?: true;
   readonly selected?: number; readonly selectionSha256?: string;
+  /** The model, thinking level and setups' decision models the run was prepared with. */
+  readonly model: string; readonly thinking: string; readonly decisionModels?: readonly DecisionModel[];
 }
 type BenchmarkPhaseRunner = (phase: "prepare" | "controls" | "live" | "prepare-retry" | "resume" | "report" | "cleanup", args: readonly string[], env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<string>;
 
@@ -369,22 +470,34 @@ function benchmarkPlan(reply: string): HarborBenchmarkPlan {
 }
 
 type BenchmarkStart =
-  | { resume?: false; settings: BenchmarkSettings; version: string;
+  | { resume?: false; settings: BenchmarkSettings; version: string; selection: HarborSelection;
       confirm: (plan: HarborBenchmarkPlan) => Promise<boolean> }
-  | { resume: true; retrySource?: string; parallel?: number; confirm: (plan: HarborBenchmarkResume) => Promise<boolean> };
+  | { resume: true; retrySource?: string; parallel?: number;
+      /** The model and thinking level selected in Pi now; a run prepared with others is not resumed. */
+      selected: { readonly model: string; readonly thinking: string };
+      /** Resolve the selection and keys for the run's frozen decision models. */
+      select: (decisionModels: readonly DecisionModel[]) => Promise<HarborSelection>;
+      confirm: (plan: HarborBenchmarkResume) => Promise<boolean> };
+
+function frozenDecisionModels(value: unknown): DecisionModel[] | undefined {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return undefined;
+  const models = value.map(row => row && typeof row === "object" ? row as Record<string, unknown> : {});
+  return models.every(row => (row.mode === "native-classifier" || row.mode === "chat-json") &&
+    typeof row.provider === "string" && row.provider !== "" && typeof row.id === "string" && row.id !== "")
+    ? models.map(row => ({ mode: row.mode as DecisionModel["mode"], provider: row.provider as string, id: row.id as string })) : undefined;
+}
 
 /** Both fresh and resumed runs forward provider keys only to the live phase. */
 export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
   directory: string; environment: NodeJS.ProcessEnv;
-  openaiKey?: string; decisionKey?: string; signal: AbortSignal; onStage: (line: string) => void;
+  signal: AbortSignal; onStage: (line: string) => void;
   run: BenchmarkPhaseRunner;
 }): Promise<"declined" | "finished"> {
   const { directory, signal, onStage, run } = options;
   const output = ["--output", directory];
   const env = preparationEnvironment(options.environment);
   signal.throwIfAborted();
-  if (!options.openaiKey?.trim()) throw new Error("No OpenAI API key: log in to OpenAI in Pi (/login). No paid attempts started.");
-  if (!options.decisionKey?.trim()) throw new Error("No TypeSafe API key: log in to TypeSafe in Pi (/login typesafe). No paid attempts started.");
 
   async function runTrials(phase: "controls" | "live", args: readonly string[], phaseEnv: NodeJS.ProcessEnv) {
     try {
@@ -403,6 +516,7 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
 
   let parallel = options.resume ? options.parallel : options.settings.parallel;
   let selectionSha256: string | undefined;
+  let selection: HarborSelection;
   if (options.resume) {
     onStage(options.retrySource ? "Checking original trial receipts for confirmed Chungus failures" :
       "Checking the frozen benchmark and counting its remaining trials (no model calls)");
@@ -413,8 +527,13 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
     signal.throwIfAborted();
     if (!plan || typeof plan.version !== "string" || !isVersionLabel(plan.version) || !Number.isSafeInteger(plan.parallel) || plan.parallel < 1 ||
         !Number.isSafeInteger(plan.remaining) || plan.remaining < 0 ||
-        (plan.controlsPending !== undefined && plan.controlsPending !== true))
+        (plan.controlsPending !== undefined && plan.controlsPending !== true) ||
+        typeof plan.model !== "string" || typeof plan.thinking !== "string" || !frozenDecisionModels(plan.decisionModels))
       throw new Error("Benchmark resumption did not report a valid plan. No paid attempts started.");
+    // One benchmark runs one model: resume only with the model and thinking level it was prepared with.
+    if (plan.model !== options.selected.model || plan.thinking !== options.selected.thinking)
+      throw new Error(`This benchmark was prepared with ${plan.model} · ${plan.thinking}. Select that model and thinking level in Pi ` +
+        "to resume it. No paid attempts started.");
     if (options.retrySource || plan.selectionSha256 !== undefined || plan.selected !== undefined) {
       if (typeof plan.selectionSha256 !== "string" || !/^[0-9a-f]{64}$/.test(plan.selectionSha256) ||
           !Number.isSafeInteger(plan.selected) || plan.remaining > plan.selected! || plan.controlsPending)
@@ -426,6 +545,8 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
       await run("report", output, env, signal);
       return "finished";
     }
+    selection = await options.select(frozenDecisionModels(plan.decisionModels)!);
+    signal.throwIfAborted();
     if (!await options.confirm({ ...plan, parallel })) return "declined";
     signal.throwIfAborted();
     if (plan.controlsPending) {
@@ -435,11 +556,13 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
     onStage(plan.controlsPending ? "Controls finished. Starting the paid benchmark trials."
       : `Resuming ${plan.remaining} pending benchmark trials.`);
   } else {
-    onStage("Preparing every reviewed task and configuration (no model calls)");
+    onStage("Preparing every task and setup (no model calls)");
     const { settings } = options;
+    selection = options.selection;
     const plan = benchmarkPlan(await run("prepare", [...output, "--settings", settings.file, "--release", settings.release,
       "--version", options.version, "--attempts", String(settings.attempts), "--parallel", String(settings.parallel),
-      ...settings.setups.flatMap(setup => ["--setup", setup.id]), ...(settings.tasks ?? []).flatMap(task => ["--task", task])], env, signal));
+      ...settings.setups.flatMap(setup => ["--setup", setup.id]), ...(settings.tasks ?? []).flatMap(task => ["--task", task]),
+      ...selectionArgs(selection)], env, signal));
     signal.throwIfAborted();
     if (!await options.confirm(plan)) return "declined";
     signal.throwIfAborted();
@@ -449,12 +572,12 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
   }
   signal.throwIfAborted();
   await runTrials("live", [...output, "--parallel", String(parallel), "--confirm-live",
-    ...(selectionSha256 ? ["--selection-sha256", selectionSha256] : [])],
-    { ...env, OPENAI_API_KEY: options.openaiKey, TYPESAFE_API_KEY: options.decisionKey });
+    ...(selectionSha256 ? ["--selection-sha256", selectionSha256] : []), ...selectionArgs(selection)],
+    { ...env, ...selection.keys });
   return "finished";
 }
 
-type BenchmarkCredentials = { apiKey?: string; decisionKey?: string; onStage: (line: string) => void };
+type BenchmarkCredentials = { onStage: (line: string) => void };
 
 function launchHarborBenchmark(directory: string, options: BenchmarkStart & BenchmarkCredentials): HarborBenchmarkHandle {
   const helper = "research/round2/benchmark/harbor_benchmark.py";
@@ -463,7 +586,7 @@ function launchHarborBenchmark(directory: string, options: BenchmarkStart & Benc
   const controller = new AbortController();
   const result = (async () => {
     const python = await harborPython();
-    const outcome = await runHarborBenchmarkPhases({ ...options, directory, environment: process.env, openaiKey: options.apiKey,
+    const outcome = await runHarborBenchmarkPhases({ ...options, directory, environment: process.env,
       signal: controller.signal,
       async run(phase, args, env, signal) {
         const run = (phaseSignal: AbortSignal) => runHelper(python, ["-B", join(root, helper), phase, ...args], {
@@ -491,7 +614,7 @@ function launchHarborBenchmark(directory: string, options: BenchmarkStart & Benc
 
 /** Every task × standalone Pi and every chosen setup × attempts, through Harbor with the official grader. */
 export function startNativeHarborBenchmark(options: BenchmarkCredentials & {
-  settings: BenchmarkSettings; version: string; confirm: (plan: HarborBenchmarkPlan) => Promise<boolean>;
+  settings: BenchmarkSettings; version: string; selection: HarborSelection; confirm: (plan: HarborBenchmarkPlan) => Promise<boolean>;
 }): HarborBenchmarkHandle {
   if (!isVersionLabel(options.version)) throw new Error("Invalid version label");
   return launchHarborBenchmark(join(options.settings.output, options.version + "-" + randomUUID().slice(0, 8)), options);
@@ -513,7 +636,10 @@ export async function latestHarborRun(runs: string): Promise<string | undefined>
 
 export async function resumeNativeHarborBenchmark(options: BenchmarkCredentials & {
   /** The run to resume, or else the latest prepared run in `runs`. */
-  directory?: string; runs?: string; retryErrors?: boolean; parallel?: number; confirm: (plan: HarborBenchmarkResume) => Promise<boolean>;
+  directory?: string; runs?: string; retryErrors?: boolean; parallel?: number;
+  selected: { readonly model: string; readonly thinking: string };
+  select: (decisionModels: readonly DecisionModel[]) => Promise<HarborSelection>;
+  confirm: (plan: HarborBenchmarkResume) => Promise<boolean>;
 }): Promise<HarborBenchmarkHandle> {
   if (options.parallel !== undefined && (!Number.isSafeInteger(options.parallel) || options.parallel < 1))
     throw new Error("Invalid parallelism");

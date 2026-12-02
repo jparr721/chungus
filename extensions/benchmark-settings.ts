@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { keys, record, requiredText } from "../src/config.ts";
+import { keys, loadConfig, record, requiredText } from "../src/config.ts";
 
 /**
  * The benchmark settings file. Relative paths are resolved from the file's own folder; `~/` is the home folder.
@@ -120,4 +120,26 @@ export function withOverrides(settings: BenchmarkSettings, overrides: BenchmarkO
     ...(overrides.parallel === undefined ? {} : { parallel: count(overrides.parallel, "parallel") }),
     ...(overrides.release === undefined ? {} : { release: overrides.release }),
     ...(overrides.tasks === undefined ? {} : { tasks: taskFilter(overrides.tasks) }) };
+}
+
+/** A decision model a setup's Chungus settings use. Its provider's key reaches the paid phase only when a chosen setup uses it. */
+export interface DecisionModel {
+  readonly mode: "native-classifier" | "chat-json";
+  readonly provider: string;
+  readonly id: string;
+}
+
+/** The decision models the chosen setups use, each listed once. */
+export async function decisionModels(settings: BenchmarkSettings): Promise<DecisionModel[]> {
+  const found = new Map<string, DecisionModel>();
+  for (const setup of settings.setups) {
+    if (setup.config === undefined) continue;
+    let decision;
+    try { decision = (await loadConfig(setup.config)).research?.decision; }
+    catch (error) { throw new Error(`Setup ${setup.id} settings ${setup.config}: ${error instanceof Error ? error.message : String(error)}`); }
+    if (!decision?.model || (decision.mode !== "native-classifier" && decision.mode !== "chat-json")) continue;
+    const model = { mode: decision.mode, provider: decision.model.provider, id: decision.model.id };
+    found.set(JSON.stringify(model), model);
+  }
+  return [...found.values()];
 }
