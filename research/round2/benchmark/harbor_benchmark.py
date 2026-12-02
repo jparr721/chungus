@@ -71,16 +71,22 @@ def file_sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def hidden(path, root):
+    """A file a tool such as Finder may leave behind: some part of its path below `root` starts with a dot."""
+    return any(part.startswith(".") for part in path.relative_to(root).parts)
+
+
 def runner_sources():
     """The runner's own source files; with the built Chungus package they are the implementation a run is tied to."""
-    return sorted(path for path in BENCHMARK.glob("*.py") if not path.name.startswith("test_"))
+    return sorted(path for path in BENCHMARK.glob("*.py")
+                  if not path.name.startswith("test_") and not hidden(path, BENCHMARK))
 
 
 def implementation_identity(root):
     """Every built Chungus file, its lockfile, the runner's sources and the installed Harbor. Resume needs the same."""
     if not (root / "dist/src/cli.js").is_file():
         raise ValueError("Build Chungus first (npm run build)")
-    files = sorted(path for path in (root / "dist/src").rglob("*") if path.is_file())
+    files = sorted(path for path in (root / "dist/src").rglob("*") if path.is_file() and not hidden(path, root / "dist/src"))
     entries = [[p.relative_to(root).as_posix(), file_sha256(p)] for p in files]
     entries += [[name, file_sha256(root / name)] for name in ("package.json", "bun.lock")]
     entries += [[p.relative_to(BENCHMARK).as_posix(), file_sha256(p)] for p in runner_sources()]

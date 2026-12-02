@@ -144,7 +144,6 @@ def inspect(root, inventory_path=None):
     }
 
 
-
 def load_scope(path):
     """The reviewed cohort: which release tasks run, with the hashes each must have."""
     scope = json.loads(read_regular(Path(path)))

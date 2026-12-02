@@ -384,9 +384,10 @@ async function providerKeys(registry: SelectionRegistry, wanted: readonly { prov
 }
 
 /** Resolve the selected model, plus the decision models the setups use: their hosts in Pi's catalog, the variables
- * Pi reads their keys from, and the keys. The runner allows one decision-model provider. */
+ * Pi reads their keys from, and the keys. With `keys: false` no key is fetched (`keys` is empty): only the live phase
+ * reads keys, so a run that stops before it needs none. The runner allows one decision-model provider. */
 export async function resolveHarborSelection(registry: SelectionRegistry, model: { readonly provider: string; readonly id: string; readonly baseUrl?: string },
-  thinking: string, decisionModels: readonly DecisionModel[]): Promise<HarborSelection> {
+  thinking: string, decisionModels: readonly DecisionModel[], { keys: fetchKeys = true }: { keys?: boolean } = {}): Promise<HarborSelection> {
   const name = `${model.provider}/${model.id}`;
   const hosts = new Set([modelHost(model.baseUrl, name)]);
   for (const decision of decisionModels) {
@@ -400,7 +401,7 @@ export async function resolveHarborSelection(registry: SelectionRegistry, model:
   const keyEnv = await providerKeyEnv(registry, model.provider);
   const decisionKeyEnv = decisionProvider === undefined ? undefined
     : decisionProvider === model.provider ? keyEnv : await providerKeyEnv(registry, decisionProvider);
-  const keys = await providerKeys(registry, [{ provider: model.provider, keyEnv },
+  const keys = !fetchKeys ? {} : await providerKeys(registry, [{ provider: model.provider, keyEnv },
     ...(decisionProvider === undefined ? [] : [{ provider: decisionProvider, keyEnv: decisionKeyEnv! }])]);
   return { model: name, thinking, hosts: [...hosts], keyEnv, ...(decisionKeyEnv === undefined ? {} : { decisionKeyEnv }),
     decisionModels: [...decisionModels], keys };

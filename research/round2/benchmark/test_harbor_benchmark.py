@@ -195,11 +195,19 @@ class FingerprintTest(unittest.TestCase):
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text(name)
             before = harbor_benchmark.implementation_identity(root)
+            for hidden in ("dist/src/.DS_Store", "dist/src/.cache/cli.js"):
+                (root / hidden).parent.mkdir(parents=True, exist_ok=True)
+                (root / hidden).write_text("hidden")
+            self.assertEqual(harbor_benchmark.implementation_identity(root), before, "hidden files do not count")
             (root / "dist/src/gvs5h/protocol.json").write_text("changed")
             self.assertNotEqual(harbor_benchmark.implementation_identity(root), before, "built data files count")
-        self.assertEqual(harbor_benchmark.runner_sources(), sorted(
-            p for p in harbor_benchmark.BENCHMARK.glob("*.py") if not p.name.startswith("test_")))
-        self.assertFalse((harbor_benchmark.BENCHMARK / "run_swe_rebench_controls.py").exists(), "one controls runner")
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Path(directory)
+            for name in ("harbor_benchmark.py", "swe_rebench.py", "test_harbor_benchmark.py", "._swe_rebench.py", "notes.md"):
+                (runner / name).write_text(name)
+            with mock.patch.object(harbor_benchmark, "BENCHMARK", runner):
+                self.assertEqual(harbor_benchmark.runner_sources(), [runner / "harbor_benchmark.py", runner / "swe_rebench.py"])
+        self.assertEqual([p.name for p in harbor_benchmark.runner_sources() if "controls" in p.name], [], "one controls runner")
 
     def test_tree_digest_has_no_size_limit(self):
         with tempfile.TemporaryDirectory() as directory:

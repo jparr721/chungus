@@ -310,9 +310,11 @@ test("controls prepare a run and run only the no-model controls, so resume can c
     assert.ok(!args.some(arg => Object.values(fixtureSelection.keys).includes(arg)), "keys are never arguments");
   }
 
-  // The Pi command runs the same path, asking about the controls only.
+  // The Pi command runs the same path, asking about the controls only. Controls need no key, so a provider
+  // without a Pi login can run them; the full benchmark still fetches its keys.
   const root = await settingsFolder(t);
-  const fake = fakePi(true, "coder", root, "fixture-lab");
+  const keyRequests: string[] = [];
+  const fake = fakePi(true, "m", root, "fixture-nokey", keyRequests);
   const started: Record<string, any>[] = [];
   chungus(fake.pi, { describeBenchmark: async () => described(), startBenchmarkFull: options => {
     started.push(options);
@@ -321,8 +323,34 @@ test("controls prepare a run and run only the no-model controls, so resume can c
   } });
   await fake.handlers.get("chungus")!("benchmark controls", fake.ctx);
   await new Promise<void>(resolve => setImmediate(resolve));
-  assert.deepEqual([started.length, started[0]!.controlsOnly], [1, true]);
+  assert.deepEqual([started.length, started[0]!.controlsOnly, started[0]!.selection.keyEnv, started[0]!.selection.keys],
+    [1, true, "FIXTURE_NOKEY_KEY", {}]);
+  assert.deepEqual(keyRequests, [], "controls fetch no key");
   assert.match(fake.confirmations[0]!, /2 tasks × 2 controls[\s\S]*Resume continues this run with paid trials/);
+  const full = fakePi(true, "m", root, "fixture-nokey", keyRequests);
+  chungus(full.pi, { describeBenchmark: async () => described(), startBenchmarkFull: () => { throw new Error("must not start without a key"); } });
+  await full.handlers.get("chungus")!("benchmark full", full.ctx);
+  assert.deepEqual(keyRequests, ["fixture-nokey"]);
+  assert.match(full.notifications.at(-1)!, /No API key for fixture-nokey/);
+});
+
+test("a finished run is recorded as a benchmark, or as benchmark controls when only the controls ran", async t => {
+  const root = await settingsFolder(t);
+  const fake = fakePi(true, "coder", root, "fixture-lab");
+  const finished = (directory: string, report: string) => ({ directory, result: Promise.resolve({ report }), cancel() {} });
+  chungus(fake.pi, { describeBenchmark: async () => described(),
+    startBenchmarkFull: options => finished(options.controlsOnly ? "/fixture/controls" : "/fixture/full",
+      options.controlsOnly ? "/fixture/controls/controls.json" : "/fixture/full/report.html"),
+    startBenchmarkResume: async () => finished("/fixture/resumed", "/fixture/resumed/report.html") });
+  for (const command of ["benchmark full", "benchmark controls", "benchmark resume /fixture/resumed"]) {
+    await fake.handlers.get("chungus")!(command, fake.ctx);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+  assert.deepEqual(fake.entries, [
+    { output: "/fixture/full", report: "/fixture/full/report.html", kind: "benchmark" },
+    { output: "/fixture/controls", report: "/fixture/controls/controls.json", kind: "benchmark-controls" },
+    { output: "/fixture/resumed", report: "/fixture/resumed/report.html", kind: "benchmark" },
+  ]);
 });
 
 test("the full benchmark passes the settings file it finds to the runner and creates the run in the runner's runs folder", async t => {

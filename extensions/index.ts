@@ -161,8 +161,9 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
       const settings = benchmarkSettingsFile(ctx.cwd, values.settings);
       const described = await describeBenchmark(settings);
       // Keys come from Pi's own logins for the selected provider, plus a decision model's provider only when a setup
-      // uses one. They reach only the paid phase.
-      const selection = await resolveHarborSelection(ctx.modelRegistry, chosen.model, chosen.thinking, decisionModelsOf(described));
+      // uses one. They reach only the paid phase, so the controls alone fetch none.
+      const selection = await resolveHarborSelection(ctx.modelRegistry, chosen.model, chosen.thinking, decisionModelsOf(described),
+        { keys: !controlsOnly });
       const decisions = selection.decisionModels.length
         ? ` · decision model ${selection.decisionModels.map(model => `${model.provider}/${model.id}`).join(", ")}` : "";
       const header = `Model: ${selection.model} · ${selection.thinking}${decisions}\nVersion: ${version}\n` +
@@ -170,7 +171,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
       await trackHarborRun(ctx, { stage: controlsOnly ? "Preparing the benchmark controls (no model calls)" : "Preparing the full benchmark (no model calls)",
         status: `Chungus · benchmark ${controlsOnly ? "controls " : ""}${version}`,
         hint: controlsOnly ? "No model calls · use /chungus-cancel to stop." : "Every setup on the same tasks · use /chungus-cancel to stop.",
-        kind: "swe-rebench-benchmark",
+        kind: controlsOnly ? "benchmark-controls" : "benchmark",
         finished: report => controlsOnly ? `Controls finished. Results: ${report}. Resume continues this run with paid trials.`
           : `Benchmark finished. Report: ${report}`,
         failed: "Harbor benchmark failed" },
@@ -203,7 +204,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
       // Without a run folder, look for the latest run in the folder the benchmark settings create runs in.
       const runs = directory === undefined ? (await describeBenchmark(benchmarkSettingsFile(ctx.cwd, values.settings))).runs : undefined;
       await trackHarborRun(ctx, { stage: "Checking the benchmark for resumption (no model calls)",
-        status: "Chungus · benchmark", hint: "Use /chungus-cancel to stop.", kind: "swe-rebench-benchmark",
+        status: "Chungus · benchmark", hint: "Use /chungus-cancel to stop.", kind: "benchmark",
         finished: report => `Benchmark finished. Report: ${report}`, failed: "Harbor benchmark failed" },
       onStage => (dependencies.startBenchmarkResume ?? resumeNativeHarborBenchmark)({ directory, ...(runs === undefined ? {} : { runs }),
         parallel, onStage, selected: { model: `${chosen.model.provider}/${chosen.model.id}`, thinking: chosen.thinking },
