@@ -1748,6 +1748,18 @@ The owner decided that checks run "in the project folder: run directly in your f
   - A role-edited file that a check rewrites is part of the next version.
   - Starting from uncommitted work still works. The start version is the folder as it was found.
 
+## Unvalidated model-facing wording (owner, 2026-12-02)
+
+The owner: "This is something that needs to be written down because we cannot trust that one of these is better than the other, especially not when it's completely ambiguous from what it actually does." Wording a model reads, but that the paper does not have, stays recorded here as unvalidated until a test shows what it does. No claim may say one version is better.
+
+1. **The failed plain-check line** (pi-gvs5h's manager, when a repository check that compares no output fails). The paper only has a line for failed stdin samples.
+   - **In the code now (Task 7, placeholder):** `[CHECKS: FAILED -- passed {passed}/{total}. The current solution is WRONG. First failing check: {check}. Its output ends: {got}. Fix the bug or, if this approach keeps failing, switch to a DIFFERENT approach.] `. The output tail is inserted as is, so a trailing newline lands before the final sentence.
+   - **Alternative (draft `docs/drafts/2026-12-02-gvs5h-repository-wording.md`, branch `TJ/one-chungus-wording` at `f5f16f5`):** `First failing check: check={check} exit={exit} output={got}.`, with the values quoted the way the paper quotes them, and the last 1,400 characters of output rather than about 400.
+   - **The only evidence so far** is small and Rust-only: in 6 saved SWE-rebench `cargo test` logs, a 400-character tail showed the failure marker for 1 bug, and a 1,400-character tail for all 6. It says nothing about how a manager acts on either line.
+   - **To settle it:** a paired test on repositories that have checks, judged on manager and worker behaviour as the draft's section 3.4 describes. It needs the owner's approval, because it costs money.
+2. **The draft's other open questions** (domain words, the `### CODE` slot, "Write a FRESH solution" without rollback, the cut-off line). They are unanswered; pi-gvs5h stays verbatim until they are.
+3. **Not open:** the role runner's tool line ("Use the supplied repository tools…") is left out of pi-gvs5h (owner, 2026-12-02, "Drop it for pi-gvs5h"). A check that cannot start ends the run as `unsupported` in every mode, so no verdict line is needed for it.
+
 ## Open questions for the owner
 
 1. **Paper prompts on repositories.** The paper's prompts talk about "a self-contained Python program" and a CODE section, which is wrong on a repository.
