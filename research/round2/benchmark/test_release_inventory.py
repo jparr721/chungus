@@ -5,9 +5,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-import inspect_swe_rebench
-from inspect_swe_rebench import inspect, tree_digest
-from run_swe_rebench_controls import load_scope, validate_source
+import swe_rebench
+from release_files import tree_digest
+from swe_rebench import inspect, load_scope, validate_source
 
 TASK_TOML = """schema_version = "1.3"
 
@@ -55,7 +55,7 @@ def release_fixture(root, tasks=(("acme/widget", 7, "python", 1779000000000), ("
 
 class InventoryTest(unittest.TestCase):
     def inspect(self, release, inventory, harbor="9.9.9"):
-        with mock.patch.object(inspect_swe_rebench, "version", return_value=harbor):
+        with mock.patch.object(swe_rebench, "version", return_value=harbor):
             return inspect(release, inventory)
 
     def test_the_inventory_supplies_dataset_identity_and_network_requirements(self):
@@ -106,14 +106,14 @@ class CohortTest(unittest.TestCase):
                "image": "fixture@sha256:" + "f" * 64}
         scope = {"dataset": "d", "revision": "r", "sourceTreeSha256": "0" * 64, "tasks": [row]}
         snapshot = {"dataset": "d", "revision": "r", "sourceTreeSha256": "0" * 64, "tasks": [{**row, "offlineDeclared": True}]}
-        with mock.patch("run_swe_rebench_controls.inspect", return_value=snapshot) as inspected:
+        with mock.patch("swe_rebench.inspect", return_value=snapshot) as inspected:
             self.assertIn("fixture-1", validate_source(Path("release"), scope, Path("inventory.json")))
             self.assertEqual(inspected.call_args.args, (Path("release"), Path("inventory.json")))
             with self.assertRaisesRegex(ValueError, "^Control task differs from reviewed package$"):
                 validate_source(Path("release"), {**scope, "tasks": [{**row, "instructionSha256": "1" * 64}]}, Path("i"))
             with self.assertRaisesRegex(ValueError, "release"):
                 validate_source(Path("release"), {**scope, "revision": "other"}, Path("i"))
-        with mock.patch("run_swe_rebench_controls.inspect", return_value={**snapshot, "tasks": [{**row, "offlineDeclared": False}]}):
+        with mock.patch("swe_rebench.inspect", return_value={**snapshot, "tasks": [{**row, "offlineDeclared": False}]}):
             with self.assertRaisesRegex(ValueError, "offline"):
                 validate_source(Path("release"), scope, Path("i"))
 

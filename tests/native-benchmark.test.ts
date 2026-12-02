@@ -7,10 +7,10 @@ import test from "node:test";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import chungus from "../extensions/index.ts";
-import { benchmarkDescription, benchmarkSettingsFile, checkReleaseIdentity, controlProgress, decisionModelsOf, describeHarborBenchmark,
+import { benchmarkDescription, benchmarkSettingsFile, checkReleaseIdentity, decisionModelsOf, describeHarborBenchmark,
   frozenKeys, harborPython, harborRunner, latestHarborRun, preparationEnvironment, resolveHarborSelection, selectionArgs,
   runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
-import type { BenchmarkDescription, HarborBenchmarkResume, SweRebenchControlHandle } from "../extensions/native-benchmark.ts";
+import type { BenchmarkDescription, HarborBenchmarkResume } from "../extensions/native-benchmark.ts";
 import type { reviewSweRebenchDirectory } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
@@ -100,10 +100,10 @@ test("there is no one-task paired diagnostic command; one task runs through the 
   const fake = fakePi(true, "gpt-6-luna");
   chungus(fake.pi, { startBenchmarkFull: () => { throw new Error("must not start"); },
     startBenchmarkResume: () => { throw new Error("must not start"); } });
-  await fake.handlers.get("chungus")!("benchmark swe-rebench run", fake.ctx);
+  await fake.handlers.get("chungus")!("benchmark run", fake.ctx);
   assert.equal(fake.confirmations.length, 0);
-  assert.match(fake.notifications.at(-1)!, /swe-rebench full/);
-  assert.doesNotMatch(fake.notifications.at(-1)!, /swe-rebench run|paired diagnostic/);
+  assert.equal(fake.notifications.at(-1)!,
+    "Use /chungus benchmark full|controls|resume|review [--settings FILE]. The settings file says which benchmark runs.");
 });
 
 test("SWE-rebench readiness reads the release, review folder and cutoffs from the runner and cannot dispatch inference", async t => {
@@ -150,54 +150,6 @@ test("the inspected release must match its own provenance data, not a fixed Harb
   assert.doesNotThrow(() => checkReleaseIdentity(snapshot, provenance));
   for (const changed of [{ dataset: "other" }, { revision: "fixture-r2" }, { tasks: [{ id: "a" }] }, { sourceTreeSha256: "short" }])
     assert.throws(() => checkReleaseIdentity({ ...snapshot, ...changed }, provenance), /release identity/);
-});
-
-test("Harbor controls read the release and runs folders from the runner, confirm once, and make no model calls", async t => {
-  const root = await settingsFolder(t);
-  const describe = async () => described({ release: join(root, "release"), runs: join(root, "results") });
-  const declined = fakePi(false, "fixture-luna", root);
-  chungus(declined.pi, { describeBenchmark: describe, startControls: () => { throw new Error("must not start without consent"); } });
-  await declined.handlers.get("chungus")!("benchmark swe-rebench controls", declined.ctx);
-  assert.equal(declined.confirmations.length, 1);
-  assert.match(declined.confirmations[0]!, /No paid model calls/);
-  assert.doesNotMatch(declined.confirmations[0]!, /\b24\b/);
-
-  const fake = fakePi(true, "fixture-luna", root);
-  let starts = 0, cancelled = 0;
-  let finish!: (value: Awaited<SweRebenchControlHandle["result"]>) => void;
-  const result = new Promise<Awaited<SweRebenchControlHandle["result"]>>(resolve => { finish = resolve; });
-  chungus(fake.pi, { describeBenchmark: describe,
-    startControls: options => {
-      starts++;
-      assert.deepEqual([options.release, options.runs], [join(root, "release"), join(root, "results")]);
-      options.onStage("1/6 · fixture · baseline · settled");
-      return { directory: "/fixture/controls", result, cancel: () => { cancelled++; } };
-    } });
-  await fake.handlers.get("chungus")!("benchmark swe-rebench controls", fake.ctx);
-  await fake.handlers.get("chungus-benchmark")!("swe-rebench controls", fake.ctx);
-  assert.equal(starts, 1);
-  assert.ok(fake.widgets.some(lines => lines.some(line => line.includes("1/6"))));
-  await fake.handlers.get("chungus-cancel")!("", fake.ctx);
-  assert.equal(cancelled, 1);
-  const checks = [{ kind: "baseline", agent: "nop", expected: "fail", grade: "ungraded" }, { kind: "reference", agent: "oracle", expected: "pass", grade: "ungraded" }];
-  finish({ cancelled: true, interrupted: true, audit: {
-    dataset: "fixture/dataset", revision: "fixture-r1", sourceTreeSha256: "a".repeat(64),
-    scopeSha256: "b".repeat(64), complete: false, controlTasks: 3, receipts: 1, validTasks: 0, liveReady: false,
-    tasks: ["a", "b", "c"].map(id => ({ id, valid: false, checks })),
-  } } as unknown as Awaited<SweRebenchControlHandle["result"]>);
-  await result;
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.match(fake.notifications.at(-1)!, /0\/3 tasks passed both controls; 1\/6 native receipts\. Partial control run; No inference started/);
-  assert.equal(fake.entries.length, 0);
-});
-
-test("control progress takes its total from the controls helper, not a fixed receipt count", () => {
-  const line = (row: Record<string, unknown>) => "CHUNGUS_CONTROL " + JSON.stringify(row);
-  assert.equal(controlProgress(line({ done: 1, total: 6, task: "t", kind: "baseline", state: "settled" })), "1/6 · t · baseline · settled");
-  assert.equal(controlProgress(line({ done: 3, total: 200, task: "t", kind: "reference", state: "running" })), "3/200 · t · reference · running");
-  assert.equal(controlProgress(line({ done: 1, total: 0, task: "t", kind: "baseline", state: "settled" })), undefined);
-  assert.equal(controlProgress("CHUNGUS_CONTROL not json"), undefined);
-  assert.equal(controlProgress("ordinary output"), undefined);
 });
 
 test("readiness reports an unknown training cutoff instead of refusing", async t => {
@@ -338,6 +290,41 @@ test("the full benchmark prepares, asks with the exact trial count, runs control
     ["--output", "/fixture/run", "--parallel", "7", "--confirm-live"]]);
 });
 
+test("controls prepare a run and run only the no-model controls, so resume can continue it", async t => {
+  const phases: { phase: string; args: readonly string[]; env: NodeJS.ProcessEnv }[] = [];
+  const asked: unknown[] = [];
+  const options = { directory: "/fixture/run", settings: "/fixture/settings.json", version: "baseline", controlsOnly: true as const,
+    environment: { PATH: "/fixture", FIXTURE_LAB_KEY: "ambient" }, selection: fixtureSelection,
+    signal: new AbortController().signal, onStage() {},
+    confirm: async (plan: unknown) => { asked.push(plan); return true; },
+    run: async (phase: string, args: readonly string[], env: NodeJS.ProcessEnv) => {
+      phases.push({ phase, args, env });
+      return phase === "prepare" ? JSON.stringify(preparedPlan) : "";
+    } };
+  assert.equal(await runHarborBenchmarkPhases(options), "controls");
+  assert.deepEqual(phases.map(({ phase }) => phase), ["prepare", "controls"]);
+  assert.deepEqual(asked, [preparedPlan]);
+  for (const { env, args } of phases) {
+    assert.equal(env.FIXTURE_LAB_KEY, undefined);
+    assert.equal(env.FIXTURE_DECISION_KEY, undefined);
+    assert.ok(!args.some(arg => Object.values(fixtureSelection.keys).includes(arg)), "keys are never arguments");
+  }
+
+  // The Pi command runs the same path, asking about the controls only.
+  const root = await settingsFolder(t);
+  const fake = fakePi(true, "coder", root, "fixture-lab");
+  const started: Record<string, any>[] = [];
+  chungus(fake.pi, { describeBenchmark: async () => described(), startBenchmarkFull: options => {
+    started.push(options);
+    void options.confirm({ tasks: 2, setups: 3, attempts: 1, parallel: 5, trials: 6 });
+    return { directory: "/fixture/controls", result: new Promise(() => {}), cancel() {} };
+  } });
+  await fake.handlers.get("chungus")!("benchmark controls", fake.ctx);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual([started.length, started[0]!.controlsOnly], [1, true]);
+  assert.match(fake.confirmations[0]!, /2 tasks × 2 controls[\s\S]*Resume continues this run with paid trials/);
+});
+
 test("the full benchmark passes the settings file it finds to the runner and creates the run in the runner's runs folder", async t => {
   const root = await settingsFolder(t);
   await writeFile(join(root, "other.json"), json({ attempts: 5 }));
@@ -352,7 +339,7 @@ test("the full benchmark passes the settings file it finds to the runner and cre
     await fake.handlers.get("chungus")!(command, fake.ctx);
     return { started, asked, notifications: fake.notifications };
   };
-  const plain = await launch("benchmark swe-rebench full");
+  const plain = await launch("benchmark full");
   assert.deepEqual(plain.asked, [join(root, ".chungus-benchmark.json")]);
   assert.equal(plain.started.length, 1);
   assert.deepEqual([plain.started[0]!.settings, plain.started[0]!.runs, plain.started[0]!.parallel],
@@ -361,24 +348,24 @@ test("the full benchmark passes the settings file it finds to the runner and cre
     keyEnv: "FIXTURE_LAB_KEY", decisionModels: [], keys: { FIXTURE_LAB_KEY: "saved-lab-key" } });
   assert.match(String(plain.started[0]!.version), /^chungus-/);
 
-  const custom = await launch("benchmark swe-rebench full --settings other.json --parallel 8 --version baseline");
+  const custom = await launch("benchmark full --settings other.json --parallel 8 --version baseline");
   assert.deepEqual(custom.asked, [join(root, "other.json")]);
   assert.deepEqual([custom.started[0]!.settings, custom.started[0]!.parallel, custom.started[0]!.version], [join(root, "other.json"), 8, "baseline"]);
 
   // Without a settings file in Pi's folder the runner uses its own defaults.
   const elsewhere = join(root, "elsewhere");
   await mkdir(elsewhere);
-  const defaults = await launch("benchmark swe-rebench full", elsewhere);
+  const defaults = await launch("benchmark full", elsewhere);
   assert.deepEqual(defaults.asked, [undefined]);
   assert.equal(defaults.started[0]!.settings, undefined);
 
   // Every other choice belongs in the settings file, which only the runner reads.
   for (const flags of ["--attempts 1", "--setup pi", "--task one", "--release rel", "--parallel 0", "--version ../x"]) {
-    const refused = await launch(`benchmark swe-rebench full ${flags}`);
+    const refused = await launch(`benchmark full ${flags}`);
     assert.deepEqual([refused.started.length, refused.asked.length], [0, 0], flags);
-    assert.match(refused.notifications.at(-1)!, /^Use \/chungus benchmark swe-rebench full \[--settings FILE\] \[--parallel N\] \[--version LABEL\]/);
+    assert.match(refused.notifications.at(-1)!, /^Use \/chungus benchmark full \[--settings FILE\] \[--parallel N\] \[--version LABEL\]/);
   }
-  const refused = await launch("benchmark swe-rebench full", root, async () => { throw new Error("The benchmark settings were refused: Unknown benchmark setting output"); });
+  const refused = await launch("benchmark full", root, async () => { throw new Error("The benchmark settings were refused: Unknown benchmark setting output"); });
   assert.equal(refused.started.length, 0);
   assert.match(refused.notifications.at(-1)!, /Unknown benchmark setting output/);
 });
@@ -394,7 +381,7 @@ test("the full benchmark confirms what the runner reports and fetches a decision
       void options.confirm({ tasks: 2, setups: 3, attempts: 1, parallel: 5, trials: 6 });
       return { directory: "/fixture/full", result: new Promise(() => {}), cancel() {} };
     } });
-    await fake.handlers.get("chungus")!("benchmark swe-rebench full", fake.ctx);
+    await fake.handlers.get("chungus")!("benchmark full", fake.ctx);
     await new Promise<void>(resolve => setImmediate(resolve));
     return { requests, started, confirmations: fake.confirmations };
   };
@@ -411,12 +398,12 @@ test("the full benchmark confirms what the runner reports and fetches a decision
   assert.match(standard.confirmations[0]!, /Model: fixture-lab\/coder · medium\n/);
   const nokey = fakePi(true, "m", root, "fixture-nokey");
   chungus(nokey.pi, { describeBenchmark: async () => described(), startBenchmarkFull: () => { throw new Error("must not start without a key"); } });
-  await nokey.handlers.get("chungus")!("benchmark swe-rebench full", nokey.ctx);
+  await nokey.handlers.get("chungus")!("benchmark full", nokey.ctx);
   assert.match(nokey.notifications.at(-1)!, /No API key for fixture-nokey/);
   const unselected = fakePi(true, "m", root);
   (unselected.ctx as { model?: unknown }).model = undefined;
   chungus(unselected.pi, { startBenchmarkFull: () => { throw new Error("must not start without a model"); } });
-  await unselected.handlers.get("chungus")!("benchmark swe-rebench full", unselected.ctx);
+  await unselected.handlers.get("chungus")!("benchmark full", unselected.ctx);
   assert.match(unselected.notifications.at(-1)!, /selected model/);
 });
 
@@ -430,7 +417,7 @@ test("resume without a directory looks for the latest prepared run in the runner
       started = options;
       return { directory: "/fixture/run", result: new Promise(() => {}), cancel() {} };
     } });
-  await fake.handlers.get("chungus")!("benchmark swe-rebench resume", fake.ctx);
+  await fake.handlers.get("chungus")!("benchmark resume", fake.ctx);
   assert.deepEqual(asked, [join(root, ".chungus-benchmark.json")]);
   assert.deepEqual([started?.directory, started?.runs], [undefined, join(root, "results")]);
 
@@ -459,9 +446,6 @@ test("helper processes stream lines, report their exit, and stop on cancellation
   const running = runHelper(node, ["-e", "process.on('SIGTERM', () => { console.log('cleaned up'); process.exit(0); }); console.log('ready'); setInterval(() => {}, 1000)"],
     { cwd, env, signal: controller.signal, launchMessage: "fixture", onStdout: line => { if (line === "ready") controller.abort(new Error("cancelled")); } });
   await assert.rejects(running, /cancelled/);
-  const kept = await runHelper(node, ["-e", "process.on('SIGTERM', () => process.exit(0)); console.log('ready'); setInterval(() => {}, 1000)"],
-    { cwd, env, signal: AbortSignal.abort(new Error("already")), launchMessage: "fixture", rejectOnAbort: false });
-  assert.ok("code" in kept, "a caller that audits partial results gets the exit instead of a rejection");
 });
 
 test("a failing progress display cannot hang or crash a helper run", async () => {
@@ -548,7 +532,7 @@ test("the Pi resume command accepts a quoted directory and confirms the pending 
       assert.equal(await options.confirm(plan), true);
       return { directory: "/fixture/full run", result: new Promise(() => {}), cancel() {} };
     } });
-  await fake.handlers.get("chungus")!('benchmark swe-rebench resume "/fixture/full run" --parallel 6', fake.ctx);
+  await fake.handlers.get("chungus")!('benchmark resume "/fixture/full run" --parallel 6', fake.ctx);
   assert.equal(started?.directory, "/fixture/full run");
   assert.equal(started?.parallel, 6);
   assert.deepEqual(started?.selected, { model: "fixture-lab/coder", thinking: "medium" });
@@ -619,9 +603,9 @@ test("the full benchmark refuses a flag it does not have and shows its usage", a
   for (const flag of ["--all-conditions", "--attempts 3"]) {
     const fake = fakePi(true, "gpt-6-luna");
     chungus(fake.pi, { startBenchmarkFull: () => { throw new Error(`${flag} must not start a benchmark`); } });
-    await fake.handlers.get("chungus")!(`benchmark swe-rebench full ${flag}`, fake.ctx);
+    await fake.handlers.get("chungus")!(`benchmark full ${flag}`, fake.ctx);
     assert.equal(fake.confirmations.length, 0);
-    assert.match(fake.notifications.at(-1)!, /^Use \/chungus benchmark swe-rebench full/);
+    assert.match(fake.notifications.at(-1)!, /^Use \/chungus benchmark full/);
   }
 });
 

@@ -5,8 +5,7 @@ import { constants, existsSync } from "node:fs";
 import { access, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { atomicWrite, sha256 } from "../src/storage/runs.ts";
-import { auditSweRebenchControls, bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit, SWEREBENCH_CONTROL_COHORT_SHA256 } from "../research/round2/benchmark/swe-rebench-review.ts";
+import { bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit } from "../research/round2/benchmark/swe-rebench-review.ts";
 import type { AuthContext } from "@earendil-works/pi-ai";
 
 // Resolve assets relative to this installed extension, never the model's or user's current directory.
@@ -45,7 +44,7 @@ export async function harborPython() {
 
 /** Read the actual downloaded release, with no Docker, network or inference. */
 export async function inspectSweRebenchInventory(directory: string, cutoffs: Readonly<Record<string, string>> = {}) {
-  const relativeHelper = "research/round2/benchmark/inspect_swe_rebench.py";
+  const relativeHelper = "research/round2/benchmark/swe_rebench.py";
   const provenanceFile = "research/round2/benchmark/swe-rebench-2026-07-r4-provenance.json";
   const scopeFile = "research/round2/benchmark/swe-rebench-control-cohort.json";
   const workspaceFile = "research/round2/benchmark/swe-rebench-workspace-audit.json";
@@ -99,15 +98,15 @@ export interface HelperExit { readonly code: number | null; readonly lastLine: s
 
 /** Run a helper process to completion, delivering stdout and stderr line by line. Cancellation sends SIGTERM
  * so the helper can stop its own children and containers, then SIGKILL after 35 s. Rejects when the process
- * cannot start, and (unless `rejectOnAbort` is false) when `signal` aborted; otherwise resolves with its exit. */
+ * cannot start, and when `signal` aborted; otherwise resolves with its exit. */
 export function runHelper(command: string, args: readonly string[], options: {
   cwd: string; env: NodeJS.ProcessEnv; signal: AbortSignal; launchMessage: string;
-  onStdout?: (line: string) => void; onStderr?: (line: string) => void; rejectOnAbort?: boolean;
+  onStdout?: (line: string) => void; onStderr?: (line: string) => void;
   isolatedProcessGroup?: boolean;
 }): Promise<HelperExit> {
   const { signal } = options;
   return new Promise((resolvePromise, reject) => {
-    if (options.rejectOnAbort !== false && signal.aborted) { reject(signal.reason); return; }
+    if (signal.aborted) { reject(signal.reason); return; }
     const isolated = options.isolatedProcessGroup === true && process.platform !== "win32";
     const child = spawn(command, args, { cwd: options.cwd, env: options.env, detached: isolated,
       stdio: ["ignore", "pipe", "pipe"] });
@@ -146,7 +145,7 @@ export function runHelper(command: string, args: readonly string[], options: {
       if (stdout) deliver(stdout, false);
       if (stderr) deliver(stderr, true);
       if (launchError) reject(new Error(`${options.launchMessage}: ${launchError.message}`, { cause: launchError }));
-      else if (options.rejectOnAbort !== false && signal.aborted) reject(signal.reason);
+      else if (signal.aborted) reject(signal.reason);
       else resolvePromise({ code, lastLine, stderrTail });
     });
   });
@@ -170,7 +169,7 @@ export async function runWithHarborDockerWatch<T>(signal: AbortSignal, run: (sig
         } catch {
           if (watchSignal.aborted) return;
           if (++failures === 2) {
-            outage.abort(new Error("Benchmark paused because Docker stopped responding. After Docker recovers, use /chungus benchmark swe-rebench resume."));
+            outage.abort(new Error("Benchmark paused because Docker stopped responding. After Docker recovers, use /chungus benchmark resume."));
           }
         }
       }
@@ -195,12 +194,6 @@ const DOCKER_UNAVAILABLE = "Docker is not accessible to the Pi process";
 function obj(value: unknown, what: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`Invalid ${what}`);
   return value as Record<string, unknown>;
-}
-
-export interface SweRebenchControlHandle {
-  readonly directory: string;
-  readonly result: Promise<{ audit: Awaited<ReturnType<typeof auditSweRebenchControls>>; cancelled: boolean; interrupted: boolean }>;
-  cancel(): void;
 }
 
 /** A run label safe in file names, Docker names and reports. */
@@ -463,6 +456,8 @@ type BenchmarkStart =
   | { resume?: false;
       /** The user's benchmark settings file; undefined runs the runner's defaults. */
       settings?: string; version: string; parallel?: number; selection: HarborSelection;
+      /** Prepare and run only the no-model controls; resume continues the run with the paid trials. */
+      controlsOnly?: true;
       confirm: (plan: HarborBenchmarkPlan) => Promise<boolean> }
   | { resume: true; parallel?: number;
       /** The model and thinking level selected in Pi now; a run prepared with others is not resumed. */
@@ -476,7 +471,7 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
   directory: string; environment: NodeJS.ProcessEnv;
   signal: AbortSignal; onStage: (line: string) => void;
   run: BenchmarkPhaseRunner;
-}): Promise<"declined" | "finished"> {
+}): Promise<"declined" | "controls" | "finished"> {
   const { directory, signal, onStage, run } = options;
   const output = ["--output", directory];
   const env = preparationEnvironment(options.environment);
@@ -533,6 +528,7 @@ export async function runHarborBenchmarkPhases(options: BenchmarkStart & {
     keys = options.selection.keys;
     onStage(`Running the official controls: ${plan.tasks} tasks × 2 = ${plan.tasks * 2} no-model trials`);
     await runTrials("controls", [...output, "--parallel", String(parallel)], env);
+    if (options.controlsOnly) return "controls";
     onStage("Controls finished. Starting the paid benchmark trials.");
   }
   signal.throwIfAborted();
@@ -566,7 +562,7 @@ function launchHarborBenchmark(directory: string, options: BenchmarkStart & Benc
       },
     });
     if (outcome === "declined") throw new Error("Benchmark not started. No paid attempts ran.");
-    const report = join(directory, "report.html");
+    const report = join(directory, outcome === "controls" ? "controls.json" : "report.html");
     if (!existsSync(report)) throw new Error("Harbor finished without a benchmark report");
     return { report };
   })();
@@ -575,7 +571,7 @@ function launchHarborBenchmark(directory: string, options: BenchmarkStart & Benc
 
 /** Every task × every setup × attempts, through Harbor with the official grader, in a new folder in `runs`. */
 export function startNativeHarborBenchmark(options: BenchmarkCredentials & {
-  settings?: string; runs: string; version: string; parallel?: number; selection: HarborSelection;
+  settings?: string; runs: string; version: string; parallel?: number; selection: HarborSelection; controlsOnly?: true;
   confirm: (plan: HarborBenchmarkPlan) => Promise<boolean>;
 }): HarborBenchmarkHandle {
   if (!isVersionLabel(options.version)) throw new Error("Invalid version label");
@@ -606,54 +602,6 @@ export async function resumeNativeHarborBenchmark(options: BenchmarkCredentials 
 }): Promise<HarborBenchmarkHandle> {
   if (options.parallel !== undefined && !positive(options.parallel)) throw new Error("Invalid parallelism");
   const directory = options.directory ?? (options.runs === undefined ? undefined : await latestHarborRun(options.runs));
-  if (!directory) throw new Error(`No prepared SWE-rebench benchmark was found${options.runs ? ` in ${options.runs}` : ""}.`);
+  if (!directory) throw new Error(`No prepared benchmark was found${options.runs ? ` in ${options.runs}` : ""}.`);
   return launchHarborBenchmark(directory, { ...options, resume: true });
-}
-
-/** One progress line from the controls helper, with the total the helper reports. */
-export function controlProgress(line: string): string | undefined {
-  if (!line.startsWith("CHUNGUS_CONTROL ")) return undefined;
-  try {
-    const row = obj(JSON.parse(line.slice("CHUNGUS_CONTROL ".length)), "control progress");
-    if (Number.isSafeInteger(row.done) && Number.isSafeInteger(row.total) && (row.total as number) > 0 &&
-        typeof row.task === "string" && typeof row.kind === "string" && typeof row.state === "string")
-      return textLine(`${row.done}/${row.total} · ${row.task} · ${row.kind} · ${row.state}`);
-  } catch { /* Ignore malformed or private grader output. */ }
-  return undefined;
-}
-
-/** Run only the fixed, reviewed no-model Harbor controls on the `release` from the benchmark settings, writing to a
- * new folder in `runs`. No inference keys, model selection or arbitrary task/agent configuration are accepted here. */
-export function startSweRebenchControls(options: { release: string; runs: string; onStage: (line: string) => void }): SweRebenchControlHandle {
-  const helper = "research/round2/benchmark/run_swe_rebench_controls.py";
-  const scope = "research/round2/benchmark/swe-rebench-control-cohort.json";
-  const root = benchmarkRoot(import.meta.dirname, [helper, scope, "research/round2/benchmark/inspect_swe_rebench.py"]);
-  const directory = join(options.runs, "controls", randomUUID());
-  const controller = new AbortController();
-  const result = (async () => {
-    const scopeBytes = await readFile(join(root, scope));
-    if (sha256(scopeBytes) !== SWEREBENCH_CONTROL_COHORT_SHA256) throw new Error("Installed control cohort changed");
-    const python = await harborPython();
-    controller.signal.throwIfAborted();
-    const exit = await runHelper(python, ["-B", join(root, helper), options.release, directory, join(root, scope)], {
-      cwd: root, env: preparationEnvironment(), signal: controller.signal, launchMessage: "Could not start Harbor control validation",
-      // A cancelled run still audits the controls that settled.
-      rejectOnAbort: false,
-      onStdout(line) {
-        const progress = controlProgress(line);
-        if (progress) options.onStage(progress);
-      },
-    }).then(({ code, stderrTail }) => {
-      if (stderrTail.includes(DOCKER_UNAVAILABLE)) throw new Error("Docker is not accessible to Pi. No trials or paid calls started.");
-      return code;
-    });
-    if (!existsSync(join(directory, "control-index.json"))) {
-      if (controller.signal.aborted) throw controller.signal.reason;
-      throw new Error("Harbor controls stopped before a result was recorded");
-    }
-    const audit = await auditSweRebenchControls(directory, scopeBytes);
-    await atomicWrite(join(directory, "control-audit.json"), JSON.stringify(audit, null, 2) + "\n");
-    return { audit, cancelled: controller.signal.aborted, interrupted: exit !== 0 || !audit.complete };
-  })();
-  return { directory, result, cancel: () => controller.abort(new DOMException("Harbor controls cancelled", "AbortError")) };
 }

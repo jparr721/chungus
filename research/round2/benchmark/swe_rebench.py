@@ -1,13 +1,14 @@
-"""Read a downloaded Harbor release without executing it, and check it against the release's inventory file.
+"""SWE-rebench: read a downloaded Harbor release without executing it, check it against the release's inventory
+file and the cohort, and write each cohort task's offline Harbor package.
 
 The inventory file (`releaseInventory` in the benchmark settings) records the facts the release is checked
 against: dataset, revision, tree hash, the Harbor version its task checksums were taken with, its languages,
 the tasks that need network access, and each task's source publication date. The output includes identities
 and hashes only. The official task instruction, solution and private verifier contents stay in the release.
 """
-import hashlib
 import json
 import re
+import shutil
 import sys
 import tomllib
 import warnings
@@ -17,40 +18,9 @@ from pathlib import Path
 
 from harbor.models.task.task import Task
 
-MAX_FILE_BYTES = 4 * 1024 * 1024
-MAX_TREE_BYTES = 64 * 1024 * 1024
+from release_files import read_regular, sha, tree_digest
+
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}")
-
-
-def sha(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-def read_regular(path):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_FILE_BYTES:
-        raise ValueError("Invalid benchmark package file")
-    return path.read_bytes()
-
-
-def tree_digest(root):
-    # Stable path+size+content hash; unlike the Harbor checksum this pins every
-    # file in the downloaded tree, including the official verifier artifacts.
-    if root.is_symlink() or not root.is_dir():
-        raise ValueError("Invalid benchmark package directory")
-    entries = []
-    total = 0
-    for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
-        if path.is_symlink():
-            raise ValueError("Benchmark packages must not contain symlinks")
-        if path.is_dir():
-            continue
-        relative = path.relative_to(root).as_posix()
-        data = read_regular(path)
-        total += len(data)
-        if total > MAX_TREE_BYTES:
-            raise ValueError("Benchmark package exceeds the inventory size limit")
-        entries.append([relative, len(data), sha(data)])
-    return sha(json.dumps(entries, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
 
 
 def publication_date(value):
@@ -174,8 +144,98 @@ def inspect(root, inventory_path=None):
     }
 
 
+
+def load_scope(path):
+    """The reviewed cohort: which release tasks run, with the hashes each must have."""
+    scope = json.loads(read_regular(Path(path)))
+    tasks = scope.get("tasks") if isinstance(scope, dict) else None
+    if (scope.get("schemaVersion") != 1 or scope.get("networkMode") != "no-network" or not isinstance(tasks, list) or not tasks
+            or not all(isinstance(scope.get(key), str) for key in ("dataset", "revision", "sourceTreeSha256"))):
+        raise ValueError("Expected a cohort with dataset, revision, sourceTreeSha256, networkMode no-network and tasks")
+    ids = [row.get("id") if isinstance(row, dict) else None for row in tasks]
+    if not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
+        raise ValueError("The cohort lists an invalid or repeated task ID")
+    return scope
+
+
+def validate_source(root, scope, inventory_path=None):
+    inventory = inspect(root, inventory_path)
+    if any(inventory[key] != scope[key] for key in ("dataset", "revision", "sourceTreeSha256")):
+        raise ValueError("Downloaded release does not match the cohort's release")
+    by_id = {task["id"]: task for task in inventory["tasks"]}
+    for task in scope["tasks"]:
+        source = by_id.get(task["id"])
+        if source is None:
+            raise ValueError(f"Cohort task {task['id']} is not in the release")
+        for key in ("taskSha256", "statementSha256", "instructionSha256", "verifierSha256",
+                    "harborTaskChecksum", "harborTaskName", "image"):
+            if source[key] != task[key]:
+                raise ValueError("Control task differs from reviewed package")
+        if not source["offlineDeclared"]:
+            raise ValueError("Control task must be declared offline-compatible")
+    return by_id
+
+
+def materialize_control(root, destination, task):
+    """Create exactly the reviewed no-network derivation, never modify source."""
+    identifier = task["id"]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}", identifier):
+        raise ValueError("Invalid frozen control task")
+    original = root / identifier
+    if tree_digest(original) != task["taskSha256"]:
+        raise ValueError("Original task changed before control preparation")
+    shutil.copytree(original, destination)
+    config = destination / "task.toml"
+    raw = read_regular(config)
+    if raw.count(b'network_mode = "public"') != 1:
+        raise ValueError("Unexpected original network policy")
+    derived = raw.replace(b'network_mode = "public"', b'network_mode = "no-network"')
+    if sha(derived) != task["offlineConfigSha256"]:
+        raise ValueError("Offline policy derivation differs from review")
+    config.write_bytes(derived)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        package = Task(destination)
+        checksum = package.checksum
+    if (package.name != task["harborTaskName"] or checksum != task["offlineTaskChecksum"]
+            or tree_digest(destination) != task["offlineTaskSha256"]
+            or package.config.environment.network_mode.value != "no-network"
+            or package.has_steps):
+        raise ValueError("Derived task differs from reviewed offline package")
+    return destination
+
+
+def derived_package(release, destination, row, setup_hosts):
+    """The cohort task with its agent and verifier offline; the environment may reach only the setup hosts."""
+    package = materialize_control(release, destination, row)
+    config = package / "task.toml"
+    raw = read_regular(config)
+    for section in (b"[agent]\n", b"[verifier]\n"):
+        if raw.count(section) != 1:
+            raise ValueError("Unexpected task network configuration")
+        raw = raw.replace(section, section + b'network_mode = "no-network"\n')
+    hosts = json.dumps(list(setup_hosts)).encode()
+    raw = raw.replace(b'network_mode = "no-network"\nbuild_timeout_sec',
+                      b'network_mode = "allowlist"\nallowed_hosts = ' + hosts + b"\nbuild_timeout_sec")
+    config.write_bytes(raw)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        task = Task(package)
+        checksum = task.checksum
+    if (task.name != row["harborTaskName"] or tree_digest(package / "tests") != row["verifierSha256"]
+            or sha(read_regular(package / "instruction.md")) != row["statementSha256"]
+            or read_regular(package / "environment/Dockerfile") != read_regular(release / row["id"] / "environment/Dockerfile")
+            or task.config.agent.explicit_phase_policy().network_mode.value != "no-network"
+            or task.config.verifier.explicit_phase_policy().network_mode.value != "no-network"
+            or task.config.environment.network_mode.value != "allowlist"):
+        raise ValueError("The derived package changed the task's verification contract")
+    if sha(task.instruction.encode()) != row["instructionSha256"]:
+        raise ValueError("Harbor's instruction differs from the frozen task instruction")
+    return task, checksum
+
+
 if __name__ == "__main__":
     if len(sys.argv) not in (2, 3):
-        raise SystemExit("Usage: inspect_swe_rebench.py DOWNLOADED_RELEASE [RELEASE_INVENTORY]")
+        raise SystemExit("Usage: swe_rebench.py DOWNLOADED_RELEASE [RELEASE_INVENTORY]")
     print(json.dumps(inspect(Path(sys.argv[1]), sys.argv[2] if len(sys.argv) == 3 else None),
                      ensure_ascii=True, sort_keys=True, separators=(",", ":")))

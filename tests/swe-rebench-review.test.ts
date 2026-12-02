@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { sha256 } from "../src/storage/runs.ts";
-import { auditSweRebenchControls, bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit, classifyWorkspaceMetadata, readHarborBinaryReward, reviewSweRebenchDirectory, validateSweRebenchReview,
+import { bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit, classifyWorkspaceMetadata, readHarborBinaryReward, reviewSweRebenchDirectory, validateSweRebenchReview,
   SWEREBENCH_SNAPSHOT, SWEREBENCH_PUBLISHED_TASKS, SWEREBENCH_WORKSPACE_AUDIT_SHA256 } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 const json = (value: unknown) => Buffer.from(JSON.stringify(value));
@@ -157,34 +157,6 @@ test("local reviewed control artifacts are checked, but cannot make the unverifi
   await writeFile(join(directory, "review.json"), json(review));
   await writeFile(join(directory, "controls", "fixture-0", "baseline.json"), wrongTask);
   await assert.rejects(reviewSweRebenchDirectory(directory, model, json(snapshot)), /identity differs/);
-});
-
-test("offline Harbor controls bind to the frozen derived package and remain separate from live readiness", async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "chungus-control-audit-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  // Real shipped task identities, synthetic receipt fixtures only.
-  const scopeBytes = await readFile(new URL("../research/round2/benchmark/swe-rebench-control-cohort.json", import.meta.url));
-  const scope = JSON.parse(scopeBytes.toString()) as { dataset: string; revision: string; sourceTreeSha256: string;
-    tasks: { id: string; harborTaskName: string; harborTaskChecksum: string; offlineTaskChecksum: string }[] };
-  const task = scope.tasks[0]!;
-  const index = { schemaVersion: 1, dataset: scope.dataset, revision: scope.revision,
-    sourceTreeSha256: scope.sourceTreeSha256, scopeSha256: sha256(scopeBytes), complete: false, controlReceipts: 2 };
-  await mkdir(join(root, "controls", task.id), { recursive: true });
-  await writeFile(join(root, "control-index.json"), json(index));
-  const base = { task_name: task.harborTaskName, task_checksum: task.offlineTaskChecksum };
-  await writeFile(join(root, "controls", task.id, "baseline.json"), json(receipt(0, base)));
-  await writeFile(join(root, "controls", task.id, "reference.json"), json(receipt(1, base)));
-  const valid = await auditSweRebenchControls(root, scopeBytes);
-  assert.equal(valid.controlTasks, 24);
-  assert.equal(valid.validTasks, 1);
-  assert.equal(valid.receipts, 2);
-  assert.equal(valid.complete, false);
-  assert.equal(valid.liveReady, false);
-  await writeFile(join(root, "controls", task.id, "reference.json"), json(receipt(1, { ...base, task_checksum: task.harborTaskChecksum })));
-  assert.equal((await auditSweRebenchControls(root, scopeBytes)).validTasks, 0);
-  await assert.rejects(auditSweRebenchControls(root, Buffer.from("{}")), /cohort changed/);
-  await writeFile(join(root, "control-index.json"), json({ ...index, complete: true }));
-  await assert.rejects(auditSweRebenchControls(root, scopeBytes), /receipts disagree/);
 });
 
 test("Git tree metadata no longer rejects repositories for size, file count, large files or links", () => {
