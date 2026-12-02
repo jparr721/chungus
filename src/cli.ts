@@ -4,7 +4,9 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import { clampThinkingLevel } from "@earendil-works/pi-ai";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import type { ModelRegistry, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { loadBenchmarkManifest, runBenchmark } from "./benchmark.ts";
 import { parseMode, requiredText, thinkingLevels } from "./config.ts";
 import { waitForRun } from "./run.ts";
@@ -16,14 +18,29 @@ const help = `Chungus headless runner
   benchmark --provider ID --model ID [--thinking LEVEL] --manifest FILE --output DIR
 
 run works in DIR (default: the current directory). With no settings file Chungus may edit any file and runs no checks.
+Without --thinking it uses the level a new Pi session would use for the model.
 Each run writes OUTPUT/RUN_ID/ (default OUTPUT: ~/.cache/chungus/runs): events.jsonl, usage.json and
 attempts/initial/candidate/change.patch. The run's outcome, including its directory, is printed as JSON.
 
 The provider/model is the Pi host fallback; config.models overrides it per condition or role. Benchmark CLI grading uses independent exact candidate SHA-256 fixtures, not general SWE-bench grading. The programmatic benchmark runner accepts a separate grader callback.`;
 
+/** Pi's DEFAULT_THINKING_LEVEL (core/defaults), which the package does not export. */
+const PI_DEFAULT_THINKING_LEVEL: ThinkingLevel = "medium";
+
+type ThinkingSettings = Pick<SettingsManager, "getModelThinkingLevel" | "getDefaultThinkingLevel">;
+
+/** The thinking level a new Pi session starts with for a model, so `chungus run` matches /chungus in a fresh
+ * session: the per-model setting, else the default setting, else Pi's default, clamped to what the model supports. */
+export function piThinkingLevel(model: Model<Api>, settings: ThinkingSettings): ThinkingLevel {
+  return clampThinkingLevel(model, settings.getModelThinkingLevel(model.provider, model.id)
+    ?? settings.getDefaultThinkingLevel() ?? PI_DEFAULT_THINKING_LEVEL);
+}
+
 export interface CliHost {
   /** Pi's model registry. Without one the CLI opens Pi's own model runtime and stored logins. */
   readonly registry?: ModelRegistry;
+  /** Pi's settings. Without them the CLI reads Pi's global settings.json in Pi's agent directory. */
+  readonly settings?: ThinkingSettings;
 }
 
 async function implementationFingerprint(): Promise<string> {
@@ -53,8 +70,8 @@ export async function main(args: readonly string[], host: CliHost = {}): Promise
     "task-file": { type: "string" }, manifest: { type: "string" },
   }, strict: true });
   const provider = requiredText(values.provider, "--provider"), id = requiredText(values.model, "--model");
-  const thinking = values.thinking ?? "off";
-  if (!(thinkingLevels as readonly string[]).includes(thinking)) throw new Error("Invalid --thinking level");
+  const thinking = values.thinking;
+  if (thinking !== undefined && !(thinkingLevels as readonly string[]).includes(thinking)) throw new Error("Invalid --thinking level");
   const manifestPath = command === "benchmark" ? resolve(requiredText(values.manifest, "--manifest")) : undefined;
   if (manifestPath) {
     if (values.mode || values.config || values.repo || values["task-file"]) throw new Error("Benchmark inputs and conditions are specified in its manifest");
@@ -74,7 +91,7 @@ export async function main(args: readonly string[], host: CliHost = {}): Promise
   process.on("SIGINT", stop); process.on("SIGTERM", stop);
   try {
     // Use Pi's real model/auth runtime. No separate inference runtime.
-    const { ModelRuntime, ModelRegistry, VERSION } = await import("@earendil-works/pi-coding-agent");
+    const { ModelRuntime, ModelRegistry, SettingsManager, getAgentDir, VERSION } = await import("@earendil-works/pi-coding-agent");
     const { createPiSession, resolvePiSession } = await import("./pi/session.ts");
     const { launch } = await import("./application.ts");
     const runtime = host.registry ? undefined : await ModelRuntime.create({ allowModelNetwork: false, signal: controller.signal });
@@ -83,8 +100,12 @@ export async function main(args: readonly string[], host: CliHost = {}): Promise
       const model = registry.find(provider, id);
       if (!model) throw new Error(`Chat model ${provider}/${id} not found in Pi's model catalog`);
       const directory = resolve(values.repo ?? process.cwd());
-      const pi = resolvePiSession(createPiSession(registry, model, thinking as ThinkingLevel), { provider, id,
-        ...(values.thinking === undefined ? {} : { thinkingLevel: thinking as ThinkingLevel }) });
+      // Like /chungus, Chungus gets the session's thinking level. An explicit level must be one the model supports.
+      // Pi reads a project's .pi/settings.json only once the project is trusted, so only global settings apply here.
+      const pi = thinking === undefined
+        ? createPiSession(registry, model, piThinkingLevel(model,
+          host.settings ?? SettingsManager.create(directory, getAgentDir(), { projectTrusted: false })))
+        : resolvePiSession(createPiSession(registry, model, thinking as ThinkingLevel), { provider, id, thinkingLevel: thinking as ThinkingLevel });
       const signal = controller.signal;
       signal.throwIfAborted();
       if (manifestPath) {
