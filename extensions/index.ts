@@ -435,8 +435,9 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
           "To retry confirmed Chungus errors, run /chungus benchmark swe-rebench retry-errors [DIR].\n" +
           "For the one-task paired diagnostic, run /chungus benchmark swe-rebench run.\n" +
           "For the readiness review, run /chungus benchmark swe-rebench.\n" +
-          "For a repository task, run /chungus --config FILE --live --allow-private-repo -- TASK.\n" +
-          "For a reference task, run /chungus --mode gvs5h-v2 --live --task-file FILE.", "info");
+          "For a repository task, run /chungus TASK, or /chungus --mode MODE --config FILE -- TASK.\n" +
+          "Without a settings file (--config, $CHUNGUS_CONFIG or .chungus.json) Chungus may edit any file and runs no checks.\n" +
+          "For a reference task, run /chungus --mode gvs5h-v2 --task-file FILE.", "info");
         return;
       }
       const projectConfig = join(ctx.cwd, ".chungus.json");

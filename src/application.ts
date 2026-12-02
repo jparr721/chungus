@@ -18,8 +18,7 @@ export async function launch(args: readonly string[], environment: {
 }) {
   const { values } = parseArgs({ args: [...args], options: {
     mode: { type: "string" }, config: { type: "string" }, output: { type: "string" }, repo: { type: "string" },
-    "task-file": { type: "string" }, live: { type: "boolean" },
-    "allow-private-repo": { type: "boolean" },
+    "task-file": { type: "string" },
   }, strict: true });
   const mode = parseMode(values.mode ?? environment.defaultMode);
   const fromCwd = (path?: string) => path ? resolve(environment.cwd, path) : undefined;
@@ -31,20 +30,22 @@ export async function launch(args: readonly string[], environment: {
   const config = { ...loaded, output: output ?? (mode.startsWith("pi-") ? "runs" : resolve(environment.cwd, "runs")) };
   const pi = environment.pi ? resolvePiSession(environment.pi, loaded.models?.default) : undefined;
   if (pi) for (const spec of Object.values(loaded.models?.roles ?? {})) resolvePiSession(pi, spec);
+  // Starting a run is the consent to run the selected model; there is no separate consent flag.
   if (mode === "single-best-of-n") {
-    if (values.repo || values["allow-private-repo"] || environment.task) throw new Error("Best-of-N control uses a public programming benchmark task file");
+    if (values.repo || environment.task) throw new Error("Best-of-N control uses a public programming benchmark task file");
+    if (!pi) throw new Error("Select a model in Pi before starting Chungus");
     const { startBestOfN } = await import("./run-best-of-n.ts");
-    return startBestOfN(config, { taskFile: fromCwd(values["task-file"]), live: values.live, pi });
+    return startBestOfN(config, { taskFile: fromCwd(values["task-file"]), live: true, pi });
   }
   if (mode === "single" || mode === "gvs5h-v2" || mode === "single-budgeted" || mode === "task-driven-raw") {
-    if (values.repo || values["allow-private-repo"] || environment.task) throw new Error("Reference modes use --task-file");
+    if (values.repo || environment.task) throw new Error("Reference modes use --task-file");
+    if (!pi) throw new Error("Select a model in Pi before starting Chungus");
     if (mode === "single-budgeted" || mode === "task-driven-raw") {
       const { startRawResearch } = await import("./run-raw.ts");
-      return startRawResearch(mode, config, { taskFile: fromCwd(values["task-file"]), live: values.live, pi });
+      return startRawResearch(mode, config, { taskFile: fromCwd(values["task-file"]), live: true, pi });
     }
-    return startReference(mode, config, { taskFile: fromCwd(values["task-file"]), live: values.live, pi });
+    return startReference(mode, config, { taskFile: fromCwd(values["task-file"]), live: true, pi });
   }
-  if (!values.live || !values["allow-private-repo"]) throw new Error("Repository workloads require --live and --allow-private-repo");
   const taskPath = fromCwd(values["task-file"]);
   if (taskPath && environment.task) throw new Error("Choose an inline task or a task file");
   const task = taskPath ? await readFile(taskPath, "utf8") : environment.task;
