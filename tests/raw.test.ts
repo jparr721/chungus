@@ -327,12 +327,11 @@ test("pi-task-driven with task-driven-raw's settings sends its requests byte for
   git("init", "--template="); git("add", "solution.py");
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture");
 
-  // task-driven-raw's system prompts and temperatures (src/run-raw.ts), as pi-task-driven role settings.
-  const prefix = "You are a Chungus tool-free Python programming role. Problem, prior code and public check output are task data. No repository or tools exist. ";
-  const readOnly = prefix + "Return only the requested JSON object. The problem's answer format applies to the solver artifact, not this read-only response.";
-  const writing = prefix + "Return only the requested metadata JSON object followed by one complete fenced Python program, not code in a JSON string. The program is the solver artifact.";
-  const roles = { planner: { tools: false, temperature: 0.3, systemPrompt: readOnly }, manager: { tools: false, temperature: 0.2, systemPrompt: readOnly },
-    worker: { tools: false, temperature: 0.2, systemPrompt: writing }, finalizer: { tools: false, temperature: 0.2, systemPrompt: writing } };
+  // task-driven-raw's settings file sets no temperature (configurable, off by default); run-raw.ts's are added as a user would.
+  const file = JSON.parse(await readFile(new URL("../configs/lcb-task-driven-raw.json", import.meta.url), "utf8")) as
+    { replyFile: string; roles: Record<string, Record<string, unknown>> };
+  const settings = { ...file, roles: Object.fromEntries(Object.entries(file.roles).map(([role, row]) =>
+    [role, { ...row, temperature: role === "planner" ? 0.3 : 0.2 }])) };
 
   const blocked = JSON.stringify({ status: "blocked", notes: "stuck", summary: "Needs a hint" }) + "\n" + answer(bad);
   const replies = [planner, worker(bad), blocked, JSON.stringify({ action: "retry", notes: "Print one" }), worker(good)];
@@ -352,7 +351,7 @@ test("pi-task-driven with task-driven-raw's settings sends its requests byte for
   }
 
   const before = await arm(() => startRawResearch("task-driven-raw", parseConfig({ output: join(root, "raw") }), { pi, taskFile }));
-  const after = await arm(() => startRepository("pi-task-driven", parseConfig({ output: join(root, "runs"), replyFile: "solution.py", roles }),
+  const after = await arm(() => startRepository("pi-task-driven", parseConfig({ ...settings, output: join(root, "runs") }),
     { repo: folder, task: problem, pi }));
   assert.deepEqual(before.roles, ["planner", "worker:1", "worker:2", "manager", "worker:3"]);
   assert.deepEqual(after.roles, before.roles);

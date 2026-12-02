@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { featureFixture, json, say, write } from "./features-harness.ts";
 import { TOOL_LESS_WORK } from "../src/pi/task-driven.ts";
 import { protocol } from "../src/reference/protocol.ts";
+import { rawSystemPrompts } from "../src/run-raw.ts";
 
 const fixture = await featureFixture();
 const toolless = { replyFile: "src/value.txt", roles: { standard: { tools: false, temperature: 0.2, systemPrompt: "Solve." } } };
@@ -109,9 +112,35 @@ test("the tool-less work instruction is task-driven-raw's, byte for byte", async
   assert.ok(run.prompt("worker:1")!.endsWith(`\nWork only on "value": Set value=GOOD. ${TOOL_LESS_WORK} Return {"status":"done" or "blocked","notes":"replacement notes","summary":"work or blocker"}.`));
 });
 
+test("configs/lcb-task-driven-raw.json carries task-driven-raw's system prompts exactly, no tools and no temperature", () => {
+  // Task 10 deletes src/run-raw.ts; these two prompts then become literals here.
+  const file = JSON.parse(readFileSync(new URL("../configs/lcb-task-driven-raw.json", import.meta.url), "utf8"));
+  const { readOnly, writing } = rawSystemPrompts;
+  assert.deepEqual(file, { replyFile: "solution.py", roles: { planner: { tools: false, systemPrompt: readOnly },
+    manager: { tools: false, systemPrompt: readOnly }, worker: { tools: false, systemPrompt: writing }, finalizer: { tools: false, systemPrompt: writing } } });
+});
+
 test("a tool-less worker reply without a program is a protocol error", async () => {
   const run = await fixture.run("pi-task-driven", { settings: raw }, [plan, say('{"status":"done","notes":"","summary":"x"}')]);
   assert.equal(run.summary.termination, "protocol_error");
+});
+
+test("a rejected reply never changes the folder: its program is written only after its metadata is accepted", async () => {
+  const run = await fixture.run("pi-task-driven", { settings: raw }, [plan, say('{"status":"finished","notes":"","summary":"x"}\n```python\nvalue=GOOD\n```')]);
+  assert.equal(run.summary.termination, "protocol_error");
+  assert.match(String((run.summary.protocolError as { reason: string }).reason), /Invalid worker status/);
+  assert.equal(existsSync(join(fixture.source, "src", "solution.py")), false);
+  assert.equal(existsSync(join(run.result.directory, "attempts", "initial", "candidate", "partial.patch")), false);
+  assert.equal(run.patch, "");
+});
+
+test("workers are shown replyFile as it is now, including a check's rewrite of it", async () => {
+  const two = json({ plan: "Set it", tasks: [{ id: "a", description: "Set value", dependsOn: [] }, { id: "b", description: "Fix value", dependsOn: ["a"] }] });
+  const run = await fixture.run("pi-task-driven", { checks: true, checkFormats: true, settings: { ...raw, replyFile: "src/value.txt" } }, [two,
+    say('{"status":"done","notes":"","summary":"wrote it"}\n```python\nvalue=BAD\n```'),
+    say('{"status":"done","notes":"","summary":"fixed it"}\n```python\nvalue=GOOD\n```')]);
+  assert.equal(run.summary.termination, "tasks_done", JSON.stringify(run.summary));
+  assert.ok(run.prompt("worker:2")!.includes(`"solution":${JSON.stringify("value=BAD# formatted\n")}`), run.prompt("worker:2"));
 });
 
 test("a blank program changes nothing, and cannot erase a program", async () => {

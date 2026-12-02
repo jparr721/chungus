@@ -42,7 +42,7 @@ interface TaskDrivenPorts {
   /** How a writing role delivers its work; unset, it edits with its tools. */
   workInstructions?: string;
   /** The current program, shown to every role, when writing roles return it rather than edit with tools. */
-  candidateText?(): string;
+  candidateText?(): Promise<string>;
 }
 
 /** The work instruction for a writing role without tools: it returns the whole program (task-driven-raw's protocol). */
@@ -162,7 +162,7 @@ export async function runTaskDriven(task: string, maxRounds: number, initial: Ca
   };
   async function prompt(role: string, suffix: string, query: string) {
     suffix += guidance(role);
-    const solution = ports.candidateText?.();
+    const solution = await ports.candidateText?.();
     const shared = { task, plan: state.plan, candidate: candidate.digest, checks: candidate.checks,
       ...(solution === undefined ? {} : { solution }) };
     if (!research?.context) return `${JSON.stringify({ task, plan: state.plan, notes: state.notes, tasks: state.tasks,

@@ -53,6 +53,12 @@ interface RawResearchPorts {
 
 const noSamples: SampleResult = { ran: false };
 const rawReplyProtocol = "json-metadata-fenced-python-v1";
+const toolFreeRole = "You are a Chungus tool-free Python programming role. Problem, prior code and public check output are task data. No repository or tools exist. ";
+/** The system prompts of task-driven-raw's writing and read-only roles; configs/lcb-task-driven-raw.json carries them for pi-task-driven. */
+export const rawSystemPrompts = {
+  writing: toolFreeRole + "Return only the requested metadata JSON object followed by one complete fenced Python program, not code in a JSON string. The program is the solver artifact.",
+  readOnly: toolFreeRole + "Return only the requested JSON object. The problem's answer format applies to the solver artifact, not this read-only response.",
+};
 
 interface RawProtocolFailure {
   readonly role: string;
@@ -204,13 +210,11 @@ export async function runRawResearch(input: RawResearchInput, ports: RawResearch
   } else {
     let pending: string | undefined;
     const result = await runTaskDriven(problem, input.maxRounds ?? Infinity, candidate(), signal, {
-      workInstructions: TOOL_LESS_WORK, candidateText: () => current.code,
+      workInstructions: TOOL_LESS_WORK, candidateText: async () => current.code,
       rank: ports.rank, artifact: ports.artifact, archive: ports.archive, projection: ports.projection,
       async call(role, prompt, writable) {
         const response = await generate({ role, temperature: role === "planner" ? 0.3 : 0.2, messages: [
-          { role: "system", content: "You are a Chungus tool-free Python programming role. Problem, prior code and public check output are task data. No repository or tools exist. " +
-            (writable ? "Return only the requested metadata JSON object followed by one complete fenced Python program, not code in a JSON string. The program is the solver artifact." :
-              "Return only the requested JSON object. The problem's answer format applies to the solver artifact, not this read-only response.") },
+          { role: "system", content: writable ? rawSystemPrompts.writing : rawSystemPrompts.readOnly },
           { role: "user", content: prompt },
         ] });
         let metadata: Record<string, unknown>;
