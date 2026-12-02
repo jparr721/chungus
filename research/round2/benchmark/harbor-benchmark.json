@@ -5,18 +5,13 @@
   "cohort": "swe-rebench-control-cohort.json",
   "runs": "~/.cache/chungus/benchmarks/swe-rebench-runs",
   "tasks": null,
-  "attempts": 3,
+  "attempts": 1,
   "parallel": 12,
   "taskTimeLimits": false,
   "setupHosts": ["registry.npmjs.org", "nodejs.org", "raw.githubusercontent.com", "github.com"],
   "prices": {},
   "cutoffs": {},
   "setups": [
-    {"id": "pi", "agent": "pi"},
-    {"mode": "pi-standard"},
-    {"mode": "chungus-gorilla"},
-    {"mode": "pi-task-driven"},
-    {"mode": "pi-single-budgeted"},
-    {"settingsFolder": "settings", "modes": ["pi-task-driven"]}
+    {"mode": "chungus-gorilla"}
   ]
 }

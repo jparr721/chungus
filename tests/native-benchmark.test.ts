@@ -662,7 +662,7 @@ test("contract: the real runner's setups reply is what the extension reads", asy
     tasks: 2, attempts: 2, parallel: 5, trials: 8 });
   const defaults = await describeHarborBenchmark();
   assert.equal(defaults.settings, join(harborRunner().root, "research/round2/benchmark/harbor-benchmark.json"));
-  assert.ok(defaults.setups.some(setup => setup.id === "pi"));
+  assert.deepEqual(defaults.setups.map(setup => setup.id), ["chungus-gorilla"]);
   const livecodebench = await describeHarborBenchmark(join(harborRunner().root, "research/round2/benchmark/livecodebench.json"));
   assert.deepEqual([livecodebench.benchmark, livecodebench.setups.map(setup => setup.id), livecodebench.tasks],
     ["livecodebench", ["pi", "pi-standard_lcb-single", "chungus-gorilla_lcb-chungus-gorilla"], 100]);

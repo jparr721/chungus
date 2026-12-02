@@ -22,7 +22,7 @@ class DefaultsTest(unittest.TestCase):
     def test_defaults_are_the_shipped_data_file(self):
         settings = load_settings()
         self.assertEqual(settings["file"], str(DEFAULTS["swe-rebench"]))
-        self.assertEqual((settings["attempts"], settings["parallel"], settings["taskTimeLimits"]), (3, 12, False))
+        self.assertEqual((settings["attempts"], settings["parallel"], settings["taskTimeLimits"]), (1, 12, False))
         self.assertIsNone(settings["tasks"])
         self.assertEqual(settings["prices"], {})
         here = DEFAULTS["swe-rebench"].parent
@@ -32,9 +32,7 @@ class DefaultsTest(unittest.TestCase):
         self.assertEqual(settings["runs"], str(Path.home() / ".cache/chungus/benchmarks/swe-rebench-runs"))
         self.assertEqual(settings["cutoffs"], {})
         self.assertNotIn("review", settings, "the readiness review has no folder setting")
-        self.assertEqual(settings["setups"], [
-            {"id": "pi", "agent": "pi"}, {"mode": "pi-standard"}, {"mode": "chungus-gorilla"}, {"mode": "pi-task-driven"},
-            {"mode": "pi-single-budgeted"}, {"settingsFolder": str(here / "settings"), "modes": ["pi-task-driven"]}])
+        self.assertEqual(settings["setups"], [{"mode": "chungus-gorilla"}])
 
     def test_the_kind_picks_its_defaults_and_its_own_keys(self):
         settings = load_settings()
