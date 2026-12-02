@@ -26,7 +26,8 @@ const isoDate = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test
  * full private-judge provenance still require independent human audit. */
 export function requirePrimaryLcbCohort(cohort, expectedTasks) {
   if (cohort?.purpose !== "primary") throw new Error("Confirmatory LCB requires a reviewed primary cohort (not a historical or unknown-date dataset)");
-  if (cohort.modelProvider !== "openai" || !["gpt-6-luna", "gpt-5.6-luna"].includes(cohort.modelId) || !isoDate(cohort.modelCutoff) ||
+  if (typeof cohort.modelProvider !== "string" || !cohort.modelProvider || typeof cohort.modelId !== "string" || !cohort.modelId ||
+      !isoDate(cohort.modelCutoff) ||
       !isoDate(cohort.datasetAsOf) || cohort.datasetAsOf <= cohort.modelCutoff ||
       !Number.isSafeInteger(cohort.minimumTasks) || cohort.minimumTasks < 2 || !Number.isFinite(cohort.minimumMediumOrHardFraction) ||
       cohort.minimumMediumOrHardFraction <= 0 || cohort.minimumMediumOrHardFraction > 1 ||

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildStudies, prepareStudy } from "./study.mjs";
+import { buildStudies, prepareStudy, requirePrimaryLcbCohort } from "./study.mjs";
 
 const base = { maxCalls: 20, maxTokens: 200000, maxCostUsd: 1.5, maxRounds: 8, timeoutMs: 600000,
   sandbox: { image: `local-grader@sha256:${"a".repeat(64)}` }, repo: { allowedPaths: ["src"], checks: [{ id: "public", argv: ["test-runner"], timeoutMs: 60000 }] } };
@@ -171,6 +171,17 @@ test("confirmatory LCB preparation blocks historical, unknown-date and partial-j
   assert.deepEqual(plan.cohort, index.cohort);
   assert.equal(find(plan.studies, "capability-cost-1").nominalSettledCapUsd, 9);
   assert.equal(find(plan.studies, "capability-cost-1").comparisons.length, 10);
+});
+
+test("a primary LCB cohort names its model; no provider or model is built in", () => {
+  const tasks = [0, 1].map(i => ({ vendorId: `fixture-${i}`, releaseDate: "2026-06-21", difficulty: "medium",
+    officialPrivateCases: 5, gradedPrivateCases: 5 }));
+  const cohort = { purpose: "primary", modelProvider: "acme", modelId: "big-1", modelCutoff: "2026-05-18", datasetAsOf: "2026-11-27",
+    minimumTasks: 2, minimumMediumOrHardFraction: 0.5, selectionRule: "Synthetic unit fixture", sourceUrl: "https://example.invalid/x",
+    judgeAuditSha256: "d".repeat(64), tasks };
+  assert.equal(requirePrimaryLcbCohort(cohort, 2), cohort);
+  for (const missing of ["modelProvider", "modelId"])
+    assert.throws(() => requirePrimaryLcbCohort({ ...cohort, [missing]: "" }, 2), /provenance/);
 });
 
 test("the study builder has no Harbor benchmark configurations", async () => {
