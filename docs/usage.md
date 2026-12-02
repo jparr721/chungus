@@ -129,7 +129,7 @@ Chungus refuses an unknown setting or a bad value. Before any model call, it als
 | `research.roleGuidance` | pi-task-driven | Additional planner/worker/manager/finalizer prompt text, e.g. concise handoff generation |
 | `maxCalls`, `maxTokens`, `maxCostUsd` | all | Optional limits; unset means none |
 | `timeoutMs`, `repo.roleTimeoutMs`, `repo.checks[].timeoutMs` | all | Optional deadlines for a run, a role session and a check. Unset means none |
-| `repo.maxToolCallsPerRole`, `repo.maxToolCallsPerSlot` | all | Optional tool-call budgets for one role session and for all of a run's roles together. Unset means none |
+| `repo.maxToolCallsPerRole`, `repo.maxToolCalls` | all | Optional tool-call budgets for one role session and for the whole run, all roles together. Unset means none |
 | `output` | all | Where runs are written. The default, `"runs"`, means `~/.cache/chungus/runs` |
 
 The roles each mode reads, for `models.roles` and `roles`:
@@ -138,7 +138,7 @@ The roles each mode reads, for `models.roles` and `roles`:
 - `pi-gvs5h`: `primary_plan`, `ideation`, `primary_manage`, `worker` (and `worker:N`), `finalize` and `cutoff_summary`. Only `worker` and `finalize` read `tools`.
 - `pi-task-driven`: `planner`, `worker` (and `worker:N`), `manager` and `finalizer`, plus `standard` only with `research.scheduler.entryRouting: true`.
 
-`replyFile` goes with `tools: false` on the writing roles: `standard`, pi-gvs5h's `worker` and `finalize`, and pi-task-driven's `worker`, `finalizer` and routed `standard`. Before any model call, Chungus refuses either one without the other, a `replyFile` the repository paths do not let roles write, and a `worker` whose `tools` differ from its mode's `finalize` or `finalizer`.
+`replyFile` goes with `tools: false` on the writing roles: `standard`, pi-gvs5h's `worker` and `finalize`, and pi-task-driven's `worker`, `finalizer` and routed `standard`. Before any model call, Chungus refuses either one without the other, a `replyFile` the repository paths do not let roles write, and a `worker` whose `tools` differ from its mode's `finalize` or `finalizer`. In pi-task-driven, `worker` and `finalizer` without tools also need `roles.worker.systemPrompt` and `roles.finalizer.systemPrompt` (on the role, not an instance), since the mode's default prompt asks for JSON without a code fence.
 
 pi-gvs5h sends the paper's temperatures (0.3 for `primary_plan`, 0.4 for `ideation`, 0.2 for the other roles), except to a model Pi marks as a reasoning model; the run's events then record `temperatureLeftOut`. The other modes send no temperature by default. A `roles.<role>.temperature` setting is always sent, and `null` sends none. Providers enforce their own range, and Pi itself leaves temperature out in some cases, such as Anthropic with thinking on.
 

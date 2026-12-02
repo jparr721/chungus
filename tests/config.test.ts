@@ -17,7 +17,7 @@ test("no wall-clock, role, check or tool-call ceiling applies unless explicitly 
   assert.equal(config.repo?.roleTimeoutMs, undefined);
   assert.equal(config.repo?.checks[0]?.timeoutMs, undefined);
   assert.equal(config.repo?.maxToolCallsPerRole, undefined);
-  assert.equal(config.repo?.maxToolCallsPerSlot, undefined);
+  assert.equal(config.repo?.maxToolCalls, undefined);
   // A run deadline does not silently become a per-role deadline.
   assert.equal(parseConfig({ timeoutMs: 3_000_000, repo: { allowedPaths: ["src"] } }).repo?.roleTimeoutMs, undefined);
 });
@@ -33,13 +33,14 @@ test("explicit deadlines, tool budgets and handoff budgets have no arbitrary cei
   assert.equal(parseConfig({ maxCalls: 5000 }).maxCalls, 5000);
   assert.equal(parseConfig({ maxRounds: 500 }).maxRounds, 500);
   const config = parseConfig({ timeoutMs: day, research: { context: { maxChars: 5_000_000 } },
-    repo: { allowedPaths: ["src"], roleTimeoutMs: day, maxToolCallsPerRole: 5000, maxToolCallsPerSlot: 100_000,
+    repo: { allowedPaths: ["src"], roleTimeoutMs: day, maxToolCallsPerRole: 5000, maxToolCalls: 100_000,
       checks: [{ id: "unit", argv: ["make", "test"], timeoutMs: day }] } });
   assert.equal(config.timeoutMs, day);
   assert.equal(config.repo?.roleTimeoutMs, day);
   assert.equal(config.repo?.checks[0]?.timeoutMs, day);
   assert.equal(config.repo?.maxToolCallsPerRole, 5000);
-  assert.equal(config.repo?.maxToolCallsPerSlot, 100_000);
+  assert.equal(config.repo?.maxToolCalls, 100_000);
+  assert.throws(() => parseConfig({ repo: { maxToolCallsPerSlot: 100 } }), /Unknown repo field maxToolCallsPerSlot/);
   assert.equal(config.research?.context?.maxChars, 5_000_000);
   // Node timers cannot represent longer delays; reject rather than firing almost immediately.
   assert.throws(() => parseConfig({ timeoutMs: 2 ** 31 }));

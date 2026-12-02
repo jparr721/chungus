@@ -247,14 +247,25 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal((cappedResult.summary as { candidateSha256: string }).candidateSha256, sha256(patch));
   await reset();
 
-  // A per-role tool budget still applies when a larger per-slot budget is configured alongside it.
+  // A per-role tool budget still applies when a larger run budget is configured alongside it.
   const readValue = () => fauxAssistantMessage(fauxToolCall("repo_read", { path: "src/value.txt" }), { stopReason: "toolUse" });
   faux.setResponses([readValue(), readValue(), fauxAssistantMessage("finished")]);
   const roleBudget = await startRepository("pi-standard", parseConfig({ output,
-    repo: { allowedPaths: ["src"], maxToolCallsPerRole: 1, maxToolCallsPerSlot: 100 } }), { repo: source, task: "Read the value", pi: host });
+    repo: { allowedPaths: ["src"], maxToolCallsPerRole: 1, maxToolCalls: 100 } }), { repo: source, task: "Read the value", pi: host });
   const roleBudgetResult = await roleBudget.result;
   assert.equal(roleBudgetResult.state, "budget_exhausted", JSON.stringify(roleBudgetResult.summary));
   assert.match(String((roleBudgetResult.summary as { reason?: string }).reason), /Tool call ceiling reached for standard/);
+
+  // The run's tool budget counts every role session together: two sessions of two calls each end a run whose budget is three.
+  faux.setResponses([readValue(), readValue(), fauxAssistantMessage("finished"), readValue(), readValue(), fauxAssistantMessage("finished")]);
+  const runBudget = await startRepository("pi-single-budgeted", parseConfig({ output,
+    repo: { allowedPaths: ["src"], maxToolCalls: 3 } }), { repo: source, task: "Read the value", pi: host });
+  const runBudgetResult = await runBudget.result;
+  assert.equal(runBudgetResult.state, "budget_exhausted", JSON.stringify(runBudgetResult.summary));
+  assert.equal((runBudgetResult.summary as { reason?: string }).reason, "Tool call ceiling reached for the run");
+  const runBudgetRoles = (await readFile(join(runBudgetResult.directory, "events.jsonl"), "utf8")).trim().split("\n")
+    .map((line) => JSON.parse(line) as { type: string; role?: string }).filter(({ type }) => type === "role").map(({ role }) => role);
+  assert.deepEqual(runBudgetRoles, ["standard", "standard:repair-2"]);
 
   // A long role keeps working past its context window: the oldest tool outputs are masked, like Pi's compaction trigger.
   const bigTools: RoleTools = [{ name: "big_read", label: "Read a large file", description: "Return a large offline observation",

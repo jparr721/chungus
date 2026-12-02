@@ -89,6 +89,13 @@ function checkReplySettings(mode: Mode, config: Config, policy: RepoPolicy): voi
   }
   if (mixed) throw new Error(`${together.map((role) => `roles.${role}.tools`).join(" and ")} must match in mode ${mode}`);
   if (withoutTools.length && !config.replyFile) throw new Error(`roles.${withoutTools[0]}.tools false needs replyFile in mode ${mode}`);
+  // pi-task-driven's scheduled writers get the host prompt, which asks for JSON without a code fence, while their tool-less
+  // work instruction asks for the program in one. Their role entry must replace it, as instances are created at run time.
+  const unprompted = mode === "pi-task-driven"
+    ? together.find((role) => withoutTools.includes(role) && settingsForRole(config.roles, role)?.systemPrompt === undefined) : undefined;
+  if (unprompted) {
+    throw new Error(`roles.${unprompted}.tools false needs roles.${unprompted}.systemPrompt in mode ${mode}: the default prompt asks for JSON without a code fence`);
+  }
   if (config.replyFile && mode !== "pi-gvs5h" && !withoutTools.length) {
     throw new Error(`replyFile is not used by mode ${mode} while every writing role has tools`);
   }
@@ -169,7 +176,8 @@ async function runRepository(mode: Mode, context: RunContext, source: Repository
   /** The last candidate whose checks passed, exactly as they judged it: rollback returns to its version, even when a
    * check then rewrote a file the role changed. */
   let lastPublicValid: Awaited<ReturnType<typeof workspace.patch>> | undefined;
-  let slotToolCalls = 0;
+  /** Tool calls made by every role session of the run, for repo.maxToolCalls. */
+  let runToolCalls = 0;
   let lastModelReply: { role: string; replySha256: string } | undefined;
 
   async function retain(artifact: ContextArtifact, role: string, origin?: Record<string, unknown>) {
@@ -267,18 +275,18 @@ async function runRepository(mode: Mode, context: RunContext, source: Repository
     const offered = toolless(config, role) ? "none" : access;
     await context.phase(role);
     const limit = new AbortController();
-    const shared = policy.maxToolCallsPerSlot;
     const signal = AbortSignal.any([context.signal, limit.signal,
       ...(policy.roleTimeoutMs === undefined ? [] : [AbortSignal.timeout(policy.roleTimeoutMs)])]);
+    /** Tool calls made in this role session, for repo.maxToolCallsPerRole. */
     let roleToolCalls = 0;
     const useContext = role !== "standard" && contextPolicy !== undefined;
     const tools = offered === "none" ? [] : repositoryTools(workspace, offered === "write", () => {
       signal.throwIfAborted();
       // Tool calls, like model calls, are unbounded unless a budget is configured; every configured budget applies.
-      const slotExhausted = shared !== undefined && shared - slotToolCalls++ <= 0;
-      const roleExhausted = policy.maxToolCallsPerRole !== undefined && policy.maxToolCallsPerRole - roleToolCalls++ <= 0;
-      if (slotExhausted || roleExhausted) {
-        const exhausted = new BudgetExhausted(roleExhausted ? `Tool call ceiling reached for ${role}` : "Tool call ceiling reached for slot");
+      const runExhausted = policy.maxToolCalls !== undefined && runToolCalls++ >= policy.maxToolCalls;
+      const roleExhausted = policy.maxToolCallsPerRole !== undefined && roleToolCalls++ >= policy.maxToolCallsPerRole;
+      if (runExhausted || roleExhausted) {
+        const exhausted = new BudgetExhausted(roleExhausted ? `Tool call ceiling reached for ${role}` : "Tool call ceiling reached for the run");
         limit.abort(exhausted);
         throw exhausted;
       }

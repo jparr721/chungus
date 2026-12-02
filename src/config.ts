@@ -24,9 +24,9 @@ export interface RepoPolicy {
   readonly allowedPaths: readonly string[];
   readonly protectedPaths: readonly string[];
   readonly checks: readonly CheckSpec[];
-  /** Optional tool-call budgets. Without them only the model-call budget bounds a run. */
+  /** Optional tool-call budgets for one role session and for the whole run, all roles together. Unset means none. */
   readonly maxToolCallsPerRole?: number;
-  readonly maxToolCallsPerSlot?: number;
+  readonly maxToolCalls?: number;
   readonly roleTimeoutMs?: number;
   readonly instructions: readonly string[];
 }
@@ -312,7 +312,7 @@ function repositoryPaths(value: unknown, label: string): string[] {
 }
 
 function parseRepository(input: unknown): RepoPolicy {
-  const row = keys(input, "repo", ["allowedPaths", "protectedPaths", "checks", "maxToolCallsPerRole", "maxToolCallsPerSlot",
+  const row = keys(input, "repo", ["allowedPaths", "protectedPaths", "checks", "maxToolCallsPerRole", "maxToolCalls",
     "roleTimeoutMs", "instructions"]);
   const inputs = row.checks ?? [];
   if (!Array.isArray(inputs)) throw new Error("repo.checks must be an array");
@@ -331,7 +331,7 @@ function parseRepository(input: unknown): RepoPolicy {
   });
   if (new Set(checks.map(({ id }) => id)).size !== checks.length) throw new Error("Repository check IDs must be unique");
   const maxToolCallsPerRole = optionalCount(row.maxToolCallsPerRole, "repo.maxToolCallsPerRole");
-  const maxToolCallsPerSlot = optionalCount(row.maxToolCallsPerSlot, "repo.maxToolCallsPerSlot");
+  const maxToolCalls = optionalCount(row.maxToolCalls, "repo.maxToolCalls");
   const roleTimeoutMs = optionalDeadline(row.roleTimeoutMs, "repo.roleTimeoutMs");
   return {
     allowedPaths: row.allowedPaths === undefined ? [...defaultRepoPolicy.allowedPaths] : repositoryPaths(row.allowedPaths, "repo.allowedPaths"),
@@ -339,7 +339,7 @@ function parseRepository(input: unknown): RepoPolicy {
     instructions: repositoryPaths(row.instructions ?? [], "repo.instructions"),
     checks,
     ...(maxToolCallsPerRole === undefined ? {} : { maxToolCallsPerRole }),
-    ...(maxToolCallsPerSlot === undefined ? {} : { maxToolCallsPerSlot }),
+    ...(maxToolCalls === undefined ? {} : { maxToolCalls }),
     ...(roleTimeoutMs === undefined ? {} : { roleTimeoutMs }),
   };
 }
