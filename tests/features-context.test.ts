@@ -54,7 +54,7 @@ test("context selection full, pi-task-driven: every note is handed over, but in 
   assert.ok(full.of("context_artifact").length > 0, "selection full still archives every tool output and handoff");
 });
 
-test("context selection heuristic, pi-gvs5h: a note unrelated to the work is not handed to the worker", { skip: "pi-gvs5h follows the paper; research.context does not apply" });
+test("context selection heuristic, chungus-gorilla: a note unrelated to the work is not handed to the worker", { skip: "chungus-gorilla follows the paper; research.context does not apply" });
 
 test("context selection, pi-standard", { skip: "does not apply: pi-standard is one role with no handoff, so there is nothing to select" });
 
@@ -84,7 +84,7 @@ test("threshold, context selection decision: when every score is below minScore 
   assert.deepEqual(selection?.included, []);
 });
 
-test("context selection decision, pi-gvs5h", { skip: "pi-gvs5h follows the paper; research.context does not apply and it builds no decision model" });
+test("context selection decision, chungus-gorilla", { skip: "chungus-gorilla follows the paper; research.context does not apply and it builds no decision model" });
 test("context selection decision, pi-standard", { skip: "does not apply: pi-standard has no handoff" });
 
 // --- Compaction (mask) -------------------------------------------------------------------------------
@@ -105,7 +105,7 @@ test("compaction mask, pi-task-driven: old large tool outputs are masked before 
 
 test("compaction mask, pi-standard", { skip: "Chungus refuses research settings for pi-standard (src/modes.ts)" });
 
-test("compaction mask, pi-gvs5h: old large tool outputs are masked", { skip: "pi-gvs5h follows the paper; research.context does not apply" });
+test("compaction mask, chungus-gorilla: old large tool outputs are masked", { skip: "chungus-gorilla follows the paper; research.context does not apply" });
 
 test("compaction mask, pi-task-driven routed to its standard role: old large tool outputs are masked", {
   todo: "entry routing's standard role skips context management and effort (role !== \"standard\", src/pi/repository.ts:282,308)",
@@ -142,7 +142,7 @@ test("threshold, compaction decision: when every score is below minScore every e
 });
 
 test("compaction decision, pi-standard", { skip: "Chungus refuses research settings for pi-standard (src/modes.ts)" });
-test("compaction decision, pi-gvs5h", { skip: "pi-gvs5h follows the paper; research.context does not apply" });
+test("compaction decision, chungus-gorilla", { skip: "chungus-gorilla follows the paper; research.context does not apply" });
 
 // --- Retrieval ---------------------------------------------------------------------------------------
 
@@ -187,4 +187,4 @@ test("retrieval, pi-task-driven: an earlier note that is no longer current is re
 
 test("retrieval, pi-standard", { skip: "Chungus refuses research settings for pi-standard (src/modes.ts)" });
 
-test("retrieval, pi-gvs5h: the context_retrieve tool is offered", { skip: "pi-gvs5h follows the paper; research.context does not apply" });
+test("retrieval, chungus-gorilla: the context_retrieve tool is offered", { skip: "chungus-gorilla follows the paper; research.context does not apply" });

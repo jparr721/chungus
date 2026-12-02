@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[3]
 # oracle's solve.sh.
 TEMPLATES = Path(__file__).resolve().parent / "livecodebench"
 # The paper's prompt templates, as Chungus is built with them (npm run build).
-PROTOCOL = ROOT / "dist/src/gvs5h/protocol.json"
+PROTOCOL = ROOT / "dist/src/gorilla/protocol.json"
 # The workspace file that holds an agent's answer.
 ANSWER = "solution.py"
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}")

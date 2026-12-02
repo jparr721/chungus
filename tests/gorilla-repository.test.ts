@@ -1,4 +1,4 @@
-// pi-gvs5h runs the paper's loop (src/gvs5h/loop.ts) on a repository: the paper's roles, prompts, reply format,
+// chungus-gorilla runs the paper's loop (src/gorilla/loop.ts) on a repository: the paper's roles, prompts, reply format,
 // temperatures and verifier, plus only the workers' file tools and the repository's own checks.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -9,7 +9,7 @@ import { delimiter, join } from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { featureFixture, json, say, TASK, write } from "./features-harness.ts";
-import { fill, protocol } from "../src/gvs5h/protocol.ts";
+import { fill, protocol } from "../src/gorilla/protocol.ts";
 
 const fixture = await featureFixture();
 const plan = say("### PLAN\nSet the value.\n### TASKS\n- Set value=GOOD");
@@ -23,8 +23,8 @@ const workerSystem = fill(protocol.prompts.worker, { solver: protocol.prompts.so
 const outputCheck = (stdin: string) => ({ repo: { checks: [{ id: "out", stdin, stdout: "value=GOOD\n",
   argv: [process.execPath, "-e", "require('node:fs').readFileSync(0); process.stdout.write(require('node:fs').readFileSync('src/value.txt', 'utf8'))"] }] } });
 
-test("pi-gvs5h runs the paper's roles: advisors without tools at the paper's temperatures, workers with file tools", async () => {
-  const run = await fixture.run("pi-gvs5h", { reasoning: false },
+test("chungus-gorilla runs the paper's roles: advisors without tools at the paper's temperatures, workers with file tools", async () => {
+  const run = await fixture.run("chungus-gorilla", { reasoning: false },
     [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
   assert.deepEqual(run.roles, ["primary_plan", "ideation", "primary_manage", "worker:1", "primary_manage"]);
   assert.deepEqual(run.requests.map(({ tools }) => tools.length > 0), [false, false, false, true, true, false]);
@@ -47,7 +47,7 @@ test("pi-gvs5h runs the paper's roles: advisors without tools at the paper's tem
 });
 
 test("on a model Pi marks as reasoning the paper's default temperatures are left out, and the run record says so", async () => {
-  const run = await fixture.run("pi-gvs5h", { settings: { roles: { ideation: { temperature: 0.4 } } } },
+  const run = await fixture.run("chungus-gorilla", { settings: { roles: { ideation: { temperature: 0.4 } } } },
     [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
   assert.deepEqual(run.requests.map(({ temperature }) => temperature), [undefined, 0.4, undefined, undefined, undefined, undefined],
     "a role's own temperature setting is always sent");
@@ -60,13 +60,13 @@ test("on a model Pi marks as reasoning the paper's default temperatures are left
     ["primary_manage", undefined, "reasoning model"],
   ]);
   // On a model Pi does not mark as reasoning nothing is left out.
-  const plain = await fixture.run("pi-gvs5h", { reasoning: false },
+  const plain = await fixture.run("chungus-gorilla", { reasoning: false },
     [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
   assert.ok(plain.of("role_session_start").every((event) => !("temperatureLeftOut" in event)));
 });
 
 test("a failing check overrides the manager's done", async () => {
-  const run = await fixture.run("pi-gvs5h", { checks: true }, [plan, ideas, manage("continue"), write("value=BAD\n"), workerReply,
+  const run = await fixture.run("chungus-gorilla", { checks: true }, [plan, ideas, manage("continue"), write("value=BAD\n"), workerReply,
     manage("done"), write("value=GOOD\n"), workerReply, manage("done")]);
   assert.deepEqual(run.roles.filter((role) => role.startsWith("worker:")), ["worker:1", "worker:2"]);
   assert.match(run.prompt("primary_manage") ?? "", /LATEST WORKER RESULT: ideation complete/);
@@ -82,7 +82,7 @@ test("a failing check overrides the manager's done", async () => {
 
 test("a failing output check shows the paper's failing case, cropped by the protocol's limits", async () => {
   const stdin = "x".repeat(protocol.feedback.crop.input + 100);
-  const run = await fixture.run("pi-gvs5h", { settings: outputCheck(stdin) }, [plan, ideas, manage("continue"),
+  const run = await fixture.run("chungus-gorilla", { settings: outputCheck(stdin) }, [plan, ideas, manage("continue"),
     write("value=BAD\n"), workerReply, manage("done"), write("value=GOOD\n"), workerReply, manage("done")]);
   const manages = run.requests.filter(({ role }) => role === "primary_manage");
   const failed = fill(protocol.feedback.failed, { passed: "0", total: "1",
@@ -93,7 +93,7 @@ test("a failing output check shows the paper's failing case, cropped by the prot
 
 test("a worker reply cut off for length gets the paper's summary step, without tools", async () => {
   const cut = fauxAssistantMessage("### CODE\n```python\nprint(", { stopReason: "length" });
-  const run = await fixture.run("pi-gvs5h", { maxRounds: 1 }, [plan, ideas, manage("continue"), cut, say("It tried X."),
+  const run = await fixture.run("chungus-gorilla", { maxRounds: 1 }, [plan, ideas, manage("continue"), cut, say("It tried X."),
     manage("continue", "Try Y"), write("value=GOOD\n"), workerReply]);
   assert.deepEqual(run.roles, ["primary_plan", "ideation", "primary_manage", "worker:1", "cutoff_summary", "primary_manage", "finalize"]);
   assert.deepEqual(run.requests[4]!.tools, []);
@@ -110,7 +110,7 @@ test("a worker reply cut off for length gets the paper's summary step, without t
 test("with replyFile and tool-less writers, the CODE section becomes the file and is shown as the current solution", async () => {
   const settings = { replyFile: "src/value.txt", roles: { worker: { tools: false }, finalize: { tools: false } } };
   const code = say("### CODE\n```python\nvalue=GOOD\n```\n### NOTES\n- **Value:** set\n### NEXT\nnone\n### STATUS\nsolved");
-  const run = await fixture.run("pi-gvs5h", { settings }, [plan, ideas, manage("continue"), code, manage("done")]);
+  const run = await fixture.run("chungus-gorilla", { settings }, [plan, ideas, manage("continue"), code, manage("done")]);
   assert.deepEqual(run.requests[3]!.tools, []);
   assert.equal(run.requests[3]!.system, workerSystem);
   assert.match(run.requests[3]!.prompt, /CURRENT WORK:\nvalue=BASE\n/);
@@ -122,15 +122,15 @@ test("with replyFile and tool-less writers, the CODE section becomes the file an
 test("a replyFile that does not exist yet is shown as no solution", async () => {
   const settings = { replyFile: "src/solution.py", roles: { worker: { tools: false }, finalize: { tools: false } } };
   const code = say("### CODE\n```python\nprint('GOOD')\n```\n### NOTES\n- **Value:** set\n### NEXT\nnone\n### STATUS\nsolved");
-  const run = await fixture.run("pi-gvs5h", { settings }, [plan, ideas, manage("continue"), code, manage("done")]);
+  const run = await fixture.run("chungus-gorilla", { settings }, [plan, ideas, manage("continue"), code, manage("done")]);
   assert.match(run.requests[2]!.prompt, new RegExp("CURRENT SOLUTION:\n" + escape(protocol.empty.solution) + "\n"));
   assert.match(run.requests[3]!.prompt, new RegExp("CURRENT WORK:\n" + escape(protocol.empty.solution) + "\n"));
   assert.match(run.requests[4]!.prompt, /CURRENT SOLUTION:\nprint\('GOOD'\)\n/);
   assert.deepEqual(run.summary.changedFiles, ["src/solution.py"]);
 });
 
-test("pi-gvs5h starts only in the paper's two setups: writers without tools and a replyFile, or writers with tools and none", async () => {
-  const why = "pi-gvs5h shows its planners one solution: the reply file when worker and finalize have no tools (the paper's setup), " +
+test("chungus-gorilla starts only in the paper's two setups: writers without tools and a replyFile, or writers with tools and none", async () => {
+  const why = "chungus-gorilla shows its planners one solution: the reply file when worker and finalize have no tools (the paper's setup), " +
     "or the patch of every edit when they have tools.";
   const removeReplyFile = "Remove replyFile, or set tools: false for worker and finalize.";
   const refused = [
@@ -144,17 +144,17 @@ test("pi-gvs5h starts only in the paper's two setups: writers without tools and 
       "Set tools: false for both worker and finalize and set replyFile, or remove tools: false."],
   ] as const;
   for (const [settings, message] of refused) {
-    await assert.rejects(fixture.run("pi-gvs5h", { settings }, []), { message }, JSON.stringify(settings));
+    await assert.rejects(fixture.run("chungus-gorilla", { settings }, []), { message }, JSON.stringify(settings));
   }
   // Without replyFile, writers that all lack tools are refused by the general rule.
-  await assert.rejects(fixture.run("pi-gvs5h", { settings: { roles: { worker: { tools: false }, finalize: { tools: false } } } }, []),
-    /^Error: roles.worker.tools false needs replyFile in mode pi-gvs5h$/);
+  await assert.rejects(fixture.run("chungus-gorilla", { settings: { roles: { worker: { tools: false }, finalize: { tools: false } } } }, []),
+    /^Error: roles.worker.tools false needs replyFile in mode chungus-gorilla$/);
 });
 
 test("the plan's paper setup starts: worker and finalize without tools, replyFile solution.py", async () => {
   const settings = { replyFile: "solution.py", roles: { worker: { tools: false }, finalize: { tools: false } }, repo: { allowedPaths: ["*"] } };
   const code = say("### CODE\n```python\nprint('GOOD')\n```\n### NOTES\n- **Value:** set\n### NEXT\nnone\n### STATUS\nsolved");
-  const run = await fixture.run("pi-gvs5h", { settings }, [plan, ideas, manage("continue"), code, manage("done")]);
+  const run = await fixture.run("chungus-gorilla", { settings }, [plan, ideas, manage("continue"), code, manage("done")]);
   assert.equal(run.summary.termination, "manager_done_unverified", JSON.stringify(run.summary));
   assert.deepEqual(run.summary.changedFiles, ["solution.py"]);
   assert.match(run.last("primary_manage")!.prompt, /CURRENT SOLUTION:\nprint\('GOOD'\)\n/);
@@ -183,7 +183,7 @@ test("the roles are shown the patch the candidate's check just took, without a s
   const path = process.env.PATH;
   process.env.PATH = bin + delimiter + path;
   t.after(() => { process.env.PATH = path; });
-  const run = await fixture.run("pi-gvs5h", {}, [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
+  const run = await fixture.run("chungus-gorilla", {}, [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
   assert.match(run.last("primary_manage")!.prompt, /CURRENT SOLUTION:\ndiff --git a\/src\/value.txt b\/src\/value.txt\n/);
   const diffs = (await readFile(log, "utf8")).split("\n").filter((line) => / diff --binary /.test(line));
   assert.equal(diffs.length, 1, "one patch of the worker's candidate");
@@ -191,7 +191,7 @@ test("the roles are shown the patch the candidate's check just took, without a s
 
 test("a check that rewrites the role's file is in the solution the roles are shown next", async () => {
   // The second worker changes nothing, but the check's rewrite after the first makes the folder a new candidate.
-  const run = await fixture.run("pi-gvs5h", { checks: true, checkFormats: true },
+  const run = await fixture.run("chungus-gorilla", { checks: true, checkFormats: true },
     [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("continue", "Polish"), workerReply, manage("done")]);
   const manages = run.requests.filter(({ role }) => role === "primary_manage");
   assert.match(manages[1]!.prompt, /CURRENT SOLUTION:\n[^]*\n\+value=GOOD\n\+# formatted\n/);
@@ -204,8 +204,8 @@ test("a check that rewrites the role's file is in the solution the roles are sho
   assert.equal(run.of("repository_candidate").length, 2);
 });
 
-test("a pi-gvs5h run has one init checkpoint, the paper loop's", async () => {
-  const run = await fixture.run("pi-gvs5h", {}, [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
+test("a chungus-gorilla run has one init checkpoint, the paper loop's", async () => {
+  const run = await fixture.run("chungus-gorilla", {}, [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
   const inits = run.of("checkpoint").filter(({ phase }) => phase === "init");
   assert.equal(inits.length, 1);
   const hashes = inits[0]!.hashes as Record<string, string>;
@@ -216,7 +216,7 @@ test("a pi-gvs5h run has one init checkpoint, the paper loop's", async () => {
 });
 
 test("roles.<role>.temperature null sends no temperature for that role", async () => {
-  const run = await fixture.run("pi-gvs5h", { reasoning: false, settings: { roles: { primary_plan: { temperature: null } } } },
+  const run = await fixture.run("chungus-gorilla", { reasoning: false, settings: { roles: { primary_plan: { temperature: null } } } },
     [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
   assert.equal(run.requests[0]!.temperature, undefined);
   assert.equal(run.requests[1]!.temperature, 0.4);

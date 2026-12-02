@@ -4,7 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { featureFixture, json, judge, research, say, write } from "./features-harness.ts";
 import { TOOL_LESS_WORK } from "../src/pi/task-driven.ts";
-import { protocol } from "../src/gvs5h/protocol.ts";
+import { protocol } from "../src/gorilla/protocol.ts";
 
 const fixture = await featureFixture();
 const toolless = { replyFile: "src/value.txt", roles: { standard: { tools: false, temperature: 0.2, systemPrompt: "Solve." } } };
@@ -56,18 +56,18 @@ test("without role settings a role keeps its tools, its default system prompt an
   assert.equal(run.requests[0]!.temperature, undefined);
 });
 
-test("pi-gvs5h: roles keep the paper's tools, system prompts and temperatures by default, and role settings replace them", async () => {
+test("chungus-gorilla: roles keep the paper's tools, system prompts and temperatures by default, and role settings replace them", async () => {
   const steps = [say("### PLAN\nSet it.\n### TASKS\n- Set value=GOOD"), say("### NOTES\n- **Value:** one file\n### NEXT\n- Set value=GOOD"),
     say("### STATUS\ncontinue\n### NEXT\nSet value=GOOD\n### TASKS\n- [todo] Set value=GOOD"), write("value=GOOD\n"),
     say("### CODE\n```python\nprint(1)\n```\n### NOTES\n- **Value:** set\n### NEXT\nnone\n### STATUS\nsolved"),
     say("### STATUS\ndone\n### NEXT\n\n### TASKS\n- [done] Set value=GOOD")];
-  const run = await fixture.run("pi-gvs5h", { reasoning: false }, steps);
+  const run = await fixture.run("chungus-gorilla", { reasoning: false }, steps);
   assert.equal(run.summary.termination, "manager_done_unverified", JSON.stringify(run.summary));
   assert.equal(run.requests[0]!.role, "primary_plan");
   assert.equal(run.requests[0]!.system, protocol.prompts.plan);
   assert.deepEqual(run.requests[0]!.tools, []);
   assert.equal(run.requests[0]!.temperature, protocol.roles.primary_plan.temperature);
-  const set = await fixture.run("pi-gvs5h", { reasoning: false, settings: { roles: { primary_plan: { systemPrompt: "Plan.", temperature: 0.7 } } } }, steps);
+  const set = await fixture.run("chungus-gorilla", { reasoning: false, settings: { roles: { primary_plan: { systemPrompt: "Plan.", temperature: 0.7 } } } }, steps);
   assert.equal(set.summary.termination, "manager_done_unverified", JSON.stringify(set.summary));
   assert.equal(set.requests[0]!.system, "Plan.");
   assert.equal(set.requests[0]!.temperature, 0.7);
@@ -75,8 +75,8 @@ test("pi-gvs5h: roles keep the paper's tools, system prompts and temperatures by
   assert.equal(set.requests[1]!.system, protocol.prompts.ideation, "other roles keep their defaults");
   assert.deepEqual(set.requests[1]!.tools, []);
   assert.equal(set.requests[1]!.temperature, protocol.roles.ideation.temperature);
-  await assert.rejects(fixture.run("pi-gvs5h", { settings: { roles: { worker: { tools: false }, finalize: { tools: false } } } }, []),
-    /roles.worker.tools false needs replyFile in mode pi-gvs5h/);
+  await assert.rejects(fixture.run("chungus-gorilla", { settings: { roles: { worker: { tools: false }, finalize: { tools: false } } } }, []),
+    /roles.worker.tools false needs replyFile in mode chungus-gorilla/);
 });
 
 test("a writing role without tools and without replyFile is refused before any model call", async () => {

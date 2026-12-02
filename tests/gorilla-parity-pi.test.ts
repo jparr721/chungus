@@ -1,5 +1,5 @@
 // The paper's LiveCodeBench setups through Chungus's own modes, from the settings files a user runs: the single baseline
-// through pi-standard, and the paper's loop through pi-gvs5h. What each request shows the model, and the file that is
+// through pi-standard, and the paper's loop through chungus-gorilla. What each request shows the model, and the file that is
 // graded, must equal the upstream oracle's (reference/fixtures/upstream-oracle.json).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -11,8 +11,8 @@ import type { FauxResponseFactory } from "@earendil-works/pi-ai";
 import { parseConfig } from "../src/config.ts";
 import { startRepository } from "../src/pi/repository.ts";
 import type { RunOutcome } from "../src/run.ts";
-import { classify } from "../src/gvs5h/loop.ts";
-import { protocol } from "../src/gvs5h/protocol.ts";
+import { classify } from "../src/gorilla/loop.ts";
+import { protocol } from "../src/gorilla/protocol.ts";
 import { requestView } from "./features-harness.ts";
 import type { Request } from "./features-harness.ts";
 import { buildCodePrompt, fauxPi, lcbFolder, oracle, toFaux } from "./lcb-folder.ts";
@@ -37,7 +37,7 @@ function replay(replies: (typeof oracle.cases)[number]["replies"]): Omit<Request
 }
 
 test("the single-arm settings carry the paper's solver prompt exactly and set no temperature", () => {
-  const standard = (settings("paper-lcb-single.json").roles as Record<string, Record<string, unknown>>).standard!;
+  const standard = (settings("lcb-single.json").roles as Record<string, Record<string, unknown>>).standard!;
   assert.equal(standard.systemPrompt, protocol.prompts.solver);
   assert.equal(Object.hasOwn(standard, "temperature"), false);
 });
@@ -54,7 +54,7 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "single")) {
     const problem = buildCodePrompt(fixture.task);
     const folder = await lcbFolder(t, problem);
     const seen = replay(fixture.replies);
-    const handle = await startRepository("pi-standard", parseConfig({ ...withPaperTemperature(settings("paper-lcb-single.json")), output }),
+    const handle = await startRepository("pi-standard", parseConfig({ ...withPaperTemperature(settings("lcb-single.json")), output }),
       { repo: folder, task: problem, pi: pi(fixture.model) });
     const outcome = await handle.result;
     // The paper's "infra" class is a run that ended on a provider failure.
@@ -75,16 +75,16 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "single")) {
 }
 
 // Three cases without public samples, so the run has no checks: a reissued task, a cut-off worker whose digest is empty, and
-// the round cap. Each ends with a finalizer, so every writing role's path through pi-gvs5h is covered.
+// the round cap. Each ends with a finalizer, so every writing role's path through chungus-gorilla is covered.
 for (const id of ["repeated", "cutoff-empty-digest", "round-cap"]) {
   const fixture = oracle.cases.find((candidate) => candidate.id === id)!;
-  test("upstream GVS5H through pi-gvs5h / " + id, async (t) => {
+  test("upstream GVS5H through chungus-gorilla / " + id, async (t) => {
     assert.equal(fixture.strictFormat, "auto");
     assert.equal(fixture.maxRounds, protocol.maxRounds);
     const problem = buildCodePrompt(fixture.task);
     const folder = await lcbFolder(t, problem);
     const seen = replay(fixture.replies);
-    const handle = await startRepository("pi-gvs5h", parseConfig({ ...settings("paper-lcb-gvs5h.json"), output }),
+    const handle = await startRepository("chungus-gorilla", parseConfig({ ...settings("lcb-chungus-gorilla.json"), output }),
       { repo: folder, task: problem, pi: pi(fixture.model) });
     const outcome = await handle.result;
     assert.equal(outcome.state, "completed", JSON.stringify(outcome.summary));

@@ -13,15 +13,15 @@ import type { PiSession } from "../src/pi/session.ts";
 test("each mode refuses a setting it does not read, naming the setting and the mode", () => {
   assert.throws(() => refuseUnusedSettings("pi-standard", { maxRounds: 3 }), /Setting maxRounds is not used by mode pi-standard/);
   assert.throws(() => refuseUnusedSettings("pi-standard", { singleReview: false }), /Setting singleReview is not used by mode pi-standard/);
-  assert.throws(() => refuseUnusedSettings("pi-gvs5h", { research: { rollback: true } }), /Setting research.rollback is not used by mode pi-gvs5h/);
+  assert.throws(() => refuseUnusedSettings("chungus-gorilla", { research: { rollback: true } }), /Setting research.rollback is not used by mode chungus-gorilla/);
   assert.throws(() => refuseUnusedSettings("pi-task-driven", { singleReview: true }), /Setting singleReview is not used by mode pi-task-driven/);
   assert.throws(() => refuseUnusedSettings("pi-single-budgeted", { research: { scheduler: { order: "unblock" } } }),
     /Setting research.scheduler.order is not used by mode pi-single-budgeted/);
   assert.throws(() => refuseUnusedSettings("pi-standard", { models: { roles: { planner: { provider: "p", id: "m" } } } }),
     /Setting models.roles.planner is not used by mode pi-standard/);
-  assert.throws(() => refuseUnusedSettings("pi-gvs5h", { roles: { planner: {} } }), /Setting roles.planner is not used by mode pi-gvs5h/);
-  assert.throws(() => refuseUnusedSettings("pi-gvs5h", { roles: { primary_manage: { tools: true } } }),
-    /Setting roles.primary_manage.tools is not used by mode pi-gvs5h/);
+  assert.throws(() => refuseUnusedSettings("chungus-gorilla", { roles: { planner: {} } }), /Setting roles.planner is not used by mode chungus-gorilla/);
+  assert.throws(() => refuseUnusedSettings("chungus-gorilla", { roles: { primary_manage: { tools: true } } }),
+    /Setting roles.primary_manage.tools is not used by mode chungus-gorilla/);
   // pi-task-driven runs its standard role only through entry routing, which is off by default.
   assert.throws(() => refuseUnusedSettings("pi-task-driven", { roles: { standard: { tools: false } } }),
     /Setting roles.standard is not used by mode pi-task-driven/);
@@ -34,14 +34,14 @@ test("every mode accepts the settings it declares", () => {
   refuseUnusedSettings("pi-standard", { repo: { checks: [] }, replyFile: "solution.py",
     roles: { standard: { tools: false } }, models: { default: { provider: "p", id: "m" } }, maxCalls: 2, timeoutMs: 5, maxCostUsd: 1, maxTokens: 9 });
   refuseUnusedSettings("pi-single-budgeted", { singleReview: false, research: { rollback: false }, maxRounds: 3, roles: { "standard:repair-2": {} } });
-  refuseUnusedSettings("pi-gvs5h", { maxRounds: 10, replyFile: "solution.py",
+  refuseUnusedSettings("chungus-gorilla", { maxRounds: 10, replyFile: "solution.py",
     roles: { worker: { tools: false }, finalize: { tools: false }, primary_plan: { temperature: null } }, models: { roles: { primary_manage: { provider: "p", id: "m" } } } });
   refuseUnusedSettings("pi-task-driven", { maxRounds: 4, replyFile: "solution.py", research: { rollback: true, scheduler: { order: "unblock" }, context: { selection: "full" },
     decision: { mode: "disabled" }, roleGuidance: { planner: "x" } }, models: { roles: { "worker:2": { provider: "p", id: "m" } } } });
 });
 
 test("an empty object is read when it leads to a setting the mode reads, and refused otherwise", () => {
-  refuseUnusedSettings("pi-gvs5h", { repo: {} });
+  refuseUnusedSettings("chungus-gorilla", { repo: {} });
   refuseUnusedSettings("pi-task-driven", { research: {} });
   refuseUnusedSettings("pi-single-budgeted", { research: {} });
   refuseUnusedSettings("pi-standard", { models: {} });
@@ -55,14 +55,14 @@ test("an empty object is read when it leads to a setting the mode reads, and ref
 test("a role instance is read only when the mode creates that instance", () => {
   assert.throws(() => refuseUnusedSettings("pi-standard", { roles: { "standard:review-2": {} } }),
     /Setting roles.standard:review-2 is not used by mode pi-standard/);
-  assert.throws(() => refuseUnusedSettings("pi-gvs5h", { models: { roles: { "primary_plan:2": { provider: "p", id: "m" } } } }),
-    /Setting models.roles.primary_plan:2 is not used by mode pi-gvs5h/);
-  assert.throws(() => refuseUnusedSettings("pi-gvs5h", { roles: { "finalize:1": { temperature: null } } }),
-    /Setting roles.finalize:1 is not used by mode pi-gvs5h/);
+  assert.throws(() => refuseUnusedSettings("chungus-gorilla", { models: { roles: { "primary_plan:2": { provider: "p", id: "m" } } } }),
+    /Setting models.roles.primary_plan:2 is not used by mode chungus-gorilla/);
+  assert.throws(() => refuseUnusedSettings("chungus-gorilla", { roles: { "finalize:1": { temperature: null } } }),
+    /Setting roles.finalize:1 is not used by mode chungus-gorilla/);
   assert.throws(() => refuseUnusedSettings("pi-task-driven", { roles: { "manager:1": {} } }), /Setting roles.manager:1 is not used by mode pi-task-driven/);
   assert.throws(() => refuseUnusedSettings("pi-single-budgeted", { roles: { "standard:9": {} } }),
     /Setting roles.standard:9 is not used by mode pi-single-budgeted/);
-  refuseUnusedSettings("pi-gvs5h", { models: { roles: { "worker:2": { provider: "p", id: "m" } } } });
+  refuseUnusedSettings("chungus-gorilla", { models: { roles: { "worker:2": { provider: "p", id: "m" } } } });
   refuseUnusedSettings("pi-task-driven", { models: { roles: { "worker:2": { provider: "p", id: "m" } } } });
   refuseUnusedSettings("pi-single-budgeted", { roles: { "standard:repair-2": {}, "standard:review-1": {} } });
 });
@@ -87,8 +87,8 @@ test("every shipped settings file is accepted by the mode it is used with", asyn
     ["configs/repo-v2.json", modes],
     ["configs/research.json", ["pi-task-driven"]],
     ["configs/lcb-task-driven-raw.json", ["pi-task-driven"]],
-    ["configs/paper-lcb-gvs5h.json", ["pi-gvs5h"]],
-    ["configs/paper-lcb-single.json", ["pi-standard"]],
+    ["configs/lcb-chungus-gorilla.json", ["chungus-gorilla"]],
+    ["configs/lcb-single.json", ["pi-standard"]],
     // research/round2/benchmark/harbor-benchmark.json runs this folder with pi-task-driven.
     ...(await readdir(variants)).filter((name) => name.endsWith(".json")).sort()
       .map((name): [string, readonly Mode[]] => [join("research/round2/benchmark/settings", name), ["pi-task-driven"]]),

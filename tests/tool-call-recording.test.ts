@@ -288,7 +288,7 @@ const modes: readonly { mode: Mode; config?: Record<string, unknown>; script: ()
     { role: "standard:review-2", reply: fauxAssistantMessage("The change is correct") },
   ] },
   // The paper's planning roles have no tools; its workers and finalizer have the file tools.
-  { mode: "pi-gvs5h", config: { maxRounds: 1 }, script: () => [
+  { mode: "chungus-gorilla", config: { maxRounds: 1 }, script: () => [
     { role: "primary_plan", reply: say("### PLAN\nUpdate the value.\n### TASKS\n- Update value") },
     { role: "ideation", reply: say("### NOTES\n- **Value:** only one file holds it\n### NEXT\n- Update value") },
     { role: "primary_manage", reply: say("### STATUS\ncontinue\n### NEXT\nUpdate value\n### TASKS\n- [todo] Update value") },

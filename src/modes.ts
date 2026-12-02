@@ -9,7 +9,7 @@ const shared = ["repo.*", "output", "models.default.*", "models.roles.*", "roles
 const modeSettings: Readonly<Record<Mode, readonly string[]>> = {
   "pi-standard": [...shared, "replyFile"],
   "pi-single-budgeted": [...shared, "replyFile", "maxRounds", "singleReview", "research.rollback"],
-  "pi-gvs5h": [...shared, "replyFile", "maxRounds"],
+  "chungus-gorilla": [...shared, "replyFile", "maxRounds"],
   "pi-task-driven": [...shared, "replyFile", "maxRounds", "research.*"],
 };
 
@@ -18,21 +18,21 @@ const modeSettings: Readonly<Record<Mode, readonly string[]>> = {
 export const modeRoles: Readonly<Record<Mode, readonly string[]>> = {
   "pi-standard": ["standard"],
   "pi-single-budgeted": ["standard"],
-  "pi-gvs5h": ["primary_plan", "ideation", "primary_manage", "worker", "finalize", "cutoff_summary"],
+  "chungus-gorilla": ["primary_plan", "ideation", "primary_manage", "worker", "finalize", "cutoff_summary"],
   "pi-task-driven": ["planner", "worker", "manager", "finalizer", "standard"],
 };
 
-/** The instances each mode creates, by the suffix after "role:": pi-gvs5h's workers (src/gvs5h/prompts.ts), pi-task-driven's
+/** The instances each mode creates, by the suffix after "role:": chungus-gorilla's workers (src/gorilla/prompts.ts), pi-task-driven's
  * workers (src/pi/task-driven.ts) and pi-single-budgeted's repair and review sessions (src/pi/repository.ts). */
 const modeInstances: Partial<Readonly<Record<Mode, Readonly<Record<string, RegExp>>>>> = {
-  "pi-gvs5h": { worker: /^\d+$/ },
+  "chungus-gorilla": { worker: /^\d+$/ },
   "pi-task-driven": { worker: /^\d+$/ },
   "pi-single-budgeted": { standard: /^(?:repair|review)-\d+$/ },
 };
 
-/** pi-gvs5h follows the paper: its advisors never get tools, so roles.<advisor>.tools is not read. */
+/** chungus-gorilla follows the paper: its advisors never get tools, so roles.<advisor>.tools is not read. */
 const advisorsWithoutTools: Partial<Record<Mode, readonly string[]>> = {
-  "pi-gvs5h": ["primary_plan", "ideation", "primary_manage", "cutoff_summary"],
+  "chungus-gorilla": ["primary_plan", "ideation", "primary_manage", "cutoff_summary"],
 };
 
 /** Each setting in a settings file: a value, or an object with nothing in it (empty). */

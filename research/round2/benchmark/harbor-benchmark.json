@@ -14,7 +14,7 @@
   "setups": [
     {"id": "pi", "agent": "pi"},
     {"mode": "pi-standard"},
-    {"mode": "pi-gvs5h"},
+    {"mode": "chungus-gorilla"},
     {"mode": "pi-task-driven"},
     {"mode": "pi-single-budgeted"},
     {"settingsFolder": "settings", "modes": ["pi-task-driven"]}

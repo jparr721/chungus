@@ -88,7 +88,7 @@ def final_reply(log):
 
 def last_code_block(text):
     """The answer in a reply: the lines between its last two fence lines. This is LiveCodeBench's rule, the one
-    Chungus's `extractSubmission` (src/gvs5h/parse.ts:120-126) applies. No fenced block gives an empty answer."""
+    Chungus's `extractSubmission` (src/gorilla/parse.ts:120-126) applies. No fenced block gives an empty answer."""
     lines = text.split("\n")
     fences = [index for index, line in enumerate(lines) if "```" in line]
     return "\n".join(lines[fences[-2] + 1:fences[-1]]) if len(fences) >= 2 else ""

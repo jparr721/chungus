@@ -145,7 +145,7 @@ test("the same task through /chungus and through chungus run gives Chungus the s
   const resolved = async (directory: string) => JSON.parse(await readFile(join(directory, "config.resolved.json"), "utf8"));
   const settings = await resolved(extension.artifacts);
   assert.deepEqual(await resolved(cli.directory), settings);
-  assert.equal(settings.mode, "pi-gvs5h");
+  assert.equal(settings.mode, "chungus-gorilla");
   assert.equal(settings.thinkingLevel, "medium");
   assert.deepEqual(settings.config.repo.protectedPaths, ["secret.txt"]);
   assert.equal(extensionRequests.length, 6);
@@ -171,7 +171,7 @@ test("chungus run works for every repository mode with no settings file", async 
   const scripts = {
     "pi-standard": [write(), reply("Done.")],
     "pi-single-budgeted": [write(), reply("Done."), reply("Reviewed; no change needed.")],
-    "pi-gvs5h": [reply("### PLAN\nEdit.\n### TASKS\n- Update README.md"), reply("### NOTES\n- **README:** short\n### NEXT\n- Update README.md"),
+    "chungus-gorilla": [reply("### PLAN\nEdit.\n### TASKS\n- Update README.md"), reply("### NOTES\n- **README:** short\n### NEXT\n- Update README.md"),
       reply("### STATUS\ncontinue\n### NEXT\nUpdate README.md\n### TASKS\n- [todo] Update README.md"), write(),
       reply("### CODE\n```python\nprint(1)\n```\n### NOTES\n- **README:** updated\n### NEXT\nnone\n### STATUS\nsolved"),
       reply("### STATUS\ndone\n### NEXT\n\n### TASKS\n- [done] Update README.md")],

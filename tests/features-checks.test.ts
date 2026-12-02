@@ -108,7 +108,7 @@ test("rollback returns to the exact version the checks passed, even when every c
   assert.equal(await value(), "value=GOOD\n# formatted\n");
 });
 
-test("rollback, pi-gvs5h", { skip: "pi-gvs5h follows the paper; it has no rollback" });
+test("rollback, chungus-gorilla", { skip: "chungus-gorilla follows the paper; it has no rollback" });
 test("rollback, pi-standard", { skip: "does not apply: pi-standard produces a single candidate, so there is no earlier passing one to return to" });
 
 // --- Finalizer ---------------------------------------------------------------------------------------
@@ -128,26 +128,26 @@ test("finalizer, pi-task-driven: failing checks after every task is done get one
 // The paper's replies: plan, ideation, one manager-assigned worker, then a manager that continues past the round limit.
 const manage = (status: "continue" | "done", next = "") => say(`### STATUS\n${status}\n### NEXT\n${next}\n### TASKS\n- [todo] Update value file`);
 const paperWorker = say("### CODE\n```python\nprint(1)\n```\n### NOTES\n- **Value:** changed\n### NEXT\nnone\n### STATUS\nsolved");
-const gvs5hRoundLimit = [say("### PLAN\nFix the value.\n### TASKS\n- Update value file"),
+const gorillaRoundLimit = [say("### PLAN\nFix the value.\n### TASKS\n- Update value file"),
   say("### NOTES\n- **Value:** consider the value file\n### NEXT\n- Update value file"),
   manage("continue", "Update value file"), write("value=GOOD\n"), paperWorker, manage("continue", "Polish"), paperWorker];
 
-test("finalizer, pi-gvs5h: GVS5H's own finalizer runs when the manager loop ends without done, with or without checks", async () => {
-  const run = await fixture.run("pi-gvs5h", { maxRounds: 1, research: research() }, gvs5hRoundLimit);
+test("finalizer, chungus-gorilla: GVS5H's own finalizer runs when the manager loop ends without done, with or without checks", async () => {
+  const run = await fixture.run("chungus-gorilla", { maxRounds: 1, research: research() }, gorillaRoundLimit);
   assert.equal(run.summary.termination, "round_limit", JSON.stringify(run.summary));
   assert.equal(run.roles.at(-1), "finalize");
 
-  const checked = await fixture.run("pi-gvs5h", { checks: true, maxRounds: 1, research: research() }, gvs5hRoundLimit);
+  const checked = await fixture.run("chungus-gorilla", { checks: true, maxRounds: 1, research: research() }, gorillaRoundLimit);
   assert.equal(checked.summary.termination, "round_limit", JSON.stringify(checked.summary));
   assert.equal(checked.roles.at(-1), "finalize");
 
-  const finished = await fixture.run("pi-gvs5h", { research: research() }, [...gvs5hRoundLimit.slice(0, 5), manage("done")]);
+  const finished = await fixture.run("chungus-gorilla", { research: research() }, [...gorillaRoundLimit.slice(0, 5), manage("done")]);
   assert.equal(finished.summary.termination, "manager_done_unverified", JSON.stringify(finished.summary));
   assert.ok(!finished.roles.includes("finalize"), "a manager that reports done skips the finalizer");
 });
 
-test("finalizer, pi-gvs5h: scheduler.finalizer false skips the finalizer", {
-  skip: "pi-gvs5h follows the paper; its finalizer runs whenever the manager loop ends without done",
+test("finalizer, chungus-gorilla: scheduler.finalizer false skips the finalizer", {
+  skip: "chungus-gorilla follows the paper; its finalizer runs whenever the manager loop ends without done",
 });
 
 test("finalizer, pi-standard", { skip: "does not apply: pi-standard is one session with no finalizer; repair rounds are pi-single-budgeted" });
@@ -182,7 +182,7 @@ test("early stop with decision.mode heuristic: a run can stop early at a passing
 });
 
 test("early stop, pi-standard", { skip: "does not apply: pi-standard has no remaining tasks to skip" });
-test("early stop, pi-gvs5h", { skip: "pi-gvs5h follows the paper: its manager decides when to stop, and Chungus refuses research settings for pi-gvs5h (src/modes.ts)" });
+test("early stop, chungus-gorilla", { skip: "chungus-gorilla follows the paper: its manager decides when to stop, and Chungus refuses research settings for chungus-gorilla (src/modes.ts)" });
 
 // --- Without checks ----------------------------------------------------------------------------------
 

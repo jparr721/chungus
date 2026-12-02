@@ -24,9 +24,9 @@ import type {
   V2Ledger,
 } from "./types.ts";
 
-export type Gvs5hReason = "done" | "repeat" | "no_next_task" | "round_limit";
+export type GorillaReason = "done" | "repeat" | "no_next_task" | "round_limit";
 
-export interface Gvs5hInput {
+export interface GorillaInput {
   readonly problem: string;
   /** Worker rounds; unset is the paper's protocol.maxRounds. */
   readonly maxRounds?: number;
@@ -38,15 +38,15 @@ export interface Gvs5hInput {
   readonly signal?: AbortSignal;
 }
 
-export interface Gvs5hReply {
+export interface GorillaReply {
   readonly text: string;
   /** "length" marks a reply cut off at the token limit. */
   readonly finishReason: string | null;
 }
 
-export interface Gvs5hPorts {
+export interface GorillaPorts {
   /** One role call. A provider failure throws; the run then ends as an infrastructure failure. */
-  call(request: ReferenceRequest, signal: AbortSignal): Promise<Gvs5hReply>;
+  call(request: ReferenceRequest, signal: AbortSignal): Promise<GorillaReply>;
   /** After a worker or finalizer reply: save `code` (the paper's CODE rule; "" when the reply had none)
    * and record the candidate. Resolves true when the candidate changed. */
   settle(role: ReferenceRole, code: string, signal: AbortSignal): Promise<boolean>;
@@ -57,8 +57,8 @@ export interface Gvs5hPorts {
   checkpoint?(checkpoint: ReferenceCheckpoint): void | Promise<void>;
 }
 
-export interface Gvs5hResult {
-  readonly reason: Gvs5hReason;
+export interface GorillaResult {
+  readonly reason: GorillaReason;
   readonly rounds: number;
   readonly ledger: V2Ledger;
   readonly candidateRevision: number;
@@ -123,7 +123,7 @@ const NO_SAMPLE_RESULT: SampleResult = { ran: false };
 
 /** The GVS5H v2 loop: plan, ideation, then manager-assigned worker rounds and a finalizer.
  * The ports carry every effect, so the same loop runs on a replayed fixture, a Pi session or a repository. */
-export async function runGvs5h(input: Gvs5hInput, ports: Gvs5hPorts): Promise<Gvs5hResult> {
+export async function runGorilla(input: GorillaInput, ports: GorillaPorts): Promise<GorillaResult> {
   const signal = input.signal ?? new AbortController().signal;
   signal.throwIfAborted();
   const { problem } = input;
@@ -133,7 +133,7 @@ export async function runGvs5h(input: Gvs5hInput, ports: Gvs5hPorts): Promise<Gv
   let nCalls = 0;
   let truncatedCalls = 0;
 
-  async function generate(request: ReferenceRequest): Promise<Gvs5hReply> {
+  async function generate(request: ReferenceRequest): Promise<GorillaReply> {
     signal.throwIfAborted();
     const reply = await ports.call(request, signal);
     signal.throwIfAborted();
@@ -233,7 +233,7 @@ export async function runGvs5h(input: Gvs5hInput, ports: Gvs5hPorts): Promise<Gv
 
   let decision = await manage(tasks, proposals, protocol.summaries.ideation, NO_SAMPLE_RESULT);
   let previous: string | undefined;
-  let reason: Gvs5hReason | undefined;
+  let reason: GorillaReason | undefined;
 
   while (decision.status === "continue" && decision.next && rounds < maxRounds) {
     const assignment = trimPython(decision.next).toLowerCase();

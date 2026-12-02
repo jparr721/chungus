@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { constants } from "node:os";
 import { join } from "node:path";
 import type { CheckSpec } from "../config.ts";
-import { trimPython } from "../gvs5h/parse.ts";
+import { trimPython } from "../gorilla/parse.ts";
 
 // A plain check keeps the first and last bytes of its output (failure summaries come at the end), so output never
 // stops a program and memory stays bounded.

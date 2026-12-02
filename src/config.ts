@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import type { ContextPolicy } from "./context.ts";
 import { refuseUnusedSettings } from "./modes.ts";
 
-export const modes = ["pi-standard", "pi-gvs5h", "pi-task-driven", "pi-single-budgeted"] as const;
+export const modes = ["pi-standard", "chungus-gorilla", "pi-task-driven", "pi-single-budgeted"] as const;
 export type Mode = typeof modes[number];
 export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type ThinkingLevel = typeof thinkingLevels[number];
@@ -134,7 +134,7 @@ export interface Config {
   readonly models?: ModelPolicy;
   readonly roles?: Readonly<Record<string, RoleSettings>>;
   /** Checkout-relative file that a role without tools writes the code in its reply to.
-   * pi-gvs5h also shows it to its roles as the current solution. */
+   * chungus-gorilla also shows it to its roles as the current solution. */
   readonly replyFile?: string;
   readonly research?: ResearchPolicy;
   // Settled-usage limits stop subsequent dispatches; maxCalls, when set, is the hard dispatch cap.

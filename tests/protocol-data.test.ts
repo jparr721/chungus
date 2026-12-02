@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
-import { fill, protocol } from "../src/gvs5h/protocol.ts";
+import { fill, protocol } from "../src/gorilla/protocol.ts";
 
-const gvs5h = new URL("../src/gvs5h/", import.meta.url);
+const gorilla = new URL("../src/gorilla/", import.meta.url);
 
-/** Every src/gvs5h/*.ts file, with concatenated literals joined ("a " + "b" reads "a b") and \x60 read as a backtick. */
+/** Every src/gorilla/*.ts file, with concatenated literals joined ("a " + "b" reads "a b") and \x60 read as a backtick. */
 async function code(): Promise<string> {
-  const names = (await readdir(gvs5h)).filter((name) => name.endsWith(".ts"));
-  const raw = (await Promise.all(names.map((name) => readFile(new URL(name, gvs5h), "utf8")))).join("\n");
+  const names = (await readdir(gorilla)).filter((name) => name.endsWith(".ts"));
+  const raw = (await Promise.all(names.map((name) => readFile(new URL(name, gorilla), "utf8")))).join("\n");
   return raw.replace(/["'`]\s*\+\s*["'`]/g, "").replace(/\\x60/g, "`");
 }
 

@@ -33,7 +33,7 @@ class DefaultsTest(unittest.TestCase):
         self.assertEqual(settings["cutoffs"], {})
         self.assertNotIn("review", settings, "the readiness review has no folder setting")
         self.assertEqual(settings["setups"], [
-            {"id": "pi", "agent": "pi"}, {"mode": "pi-standard"}, {"mode": "pi-gvs5h"}, {"mode": "pi-task-driven"},
+            {"id": "pi", "agent": "pi"}, {"mode": "pi-standard"}, {"mode": "chungus-gorilla"}, {"mode": "pi-task-driven"},
             {"mode": "pi-single-budgeted"}, {"settingsFolder": str(here / "settings"), "modes": ["pi-task-driven"]}])
 
     def test_the_kind_picks_its_defaults_and_its_own_keys(self):
@@ -54,8 +54,8 @@ class DefaultsTest(unittest.TestCase):
         self.assertEqual(described["benchmark"], "livecodebench")
         self.assertEqual([(s["id"], s["agent"], s["mode"], s["settings"] and Path(s["settings"]).name) for s in described["setups"]],
                          [("pi", "pi", None, None),
-                          ("pi-standard_paper-lcb-single", "chungus", "pi-standard", "paper-lcb-single.json"),
-                          ("pi-gvs5h_paper-lcb-gvs5h", "chungus", "pi-gvs5h", "paper-lcb-gvs5h.json")])
+                          ("pi-standard_lcb-single", "chungus", "pi-standard", "lcb-single.json"),
+                          ("chungus-gorilla_lcb-chungus-gorilla", "chungus", "chungus-gorilla", "lcb-chungus-gorilla.json")])
         self.assertEqual(described["tasks"], len(json.loads((BENCHMARK / "lcb100_hardest_v6.json").read_text())))
         self.assertEqual(set(load_settings(BENCHMARK / "livecodebench.json")["images"]), {"task", "verifier"})
 
@@ -125,11 +125,11 @@ class SetupsTest(unittest.TestCase):
 
     def test_standalone_pi_and_modes_without_settings(self):
         with tempfile.TemporaryDirectory() as directory:
-            setups = resolve_setups(self.settings(Path(directory), [{"id": "pi", "agent": "pi"}, {"mode": "pi-gvs5h"}]))
+            setups = resolve_setups(self.settings(Path(directory), [{"id": "pi", "agent": "pi"}, {"mode": "chungus-gorilla"}]))
         self.assertEqual(setups, [
             {"id": "pi", "agent": "pi", "mode": None, "settings": None, "settingsSha256": None, "decisionModel": None,
              "decisionMode": None},
-            {"id": "pi-gvs5h", "agent": "chungus", "mode": "pi-gvs5h", "settings": None, "settingsSha256": None,
+            {"id": "chungus-gorilla", "agent": "chungus", "mode": "chungus-gorilla", "settings": None, "settingsSha256": None,
              "decisionModel": None, "decisionMode": None}])
 
     def test_each_settings_file_in_a_folder_runs_in_every_mode_the_setup_lists(self):

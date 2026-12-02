@@ -4,7 +4,7 @@ import type { Task } from "./parse.ts";
 import type { ReferenceRequest, ReferenceRole } from "./types.ts";
 
 // Prompt strings ported from GVS5H (MIT) live in protocol.json. reference/manifest.json pins the upstream commit;
-// tests/gvs5h-parity.test.ts checks the rendered requests byte for byte against that commit.
+// tests/gorilla-parity.test.ts checks the rendered requests byte for byte against that commit.
 const { prompts, roles, user, empty, tasks: taskText } = protocol;
 type PaperRole = keyof typeof roles;
 

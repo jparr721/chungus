@@ -204,7 +204,7 @@ class FingerprintTest(unittest.TestCase):
     def test_the_fingerprint_covers_every_built_file_and_every_runner_source(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in ("dist/src/cli.js", "dist/src/gvs5h/protocol.json", "package.json", "bun.lock"):
+            for name in ("dist/src/cli.js", "dist/src/gorilla/protocol.json", "package.json", "bun.lock"):
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text(name)
             before = harbor_benchmark.implementation_identity(root)
@@ -212,7 +212,7 @@ class FingerprintTest(unittest.TestCase):
                 (root / hidden).parent.mkdir(parents=True, exist_ok=True)
                 (root / hidden).write_text("hidden")
             self.assertEqual(harbor_benchmark.implementation_identity(root), before, "hidden files do not count")
-            (root / "dist/src/gvs5h/protocol.json").write_text("changed")
+            (root / "dist/src/gorilla/protocol.json").write_text("changed")
             self.assertNotEqual(harbor_benchmark.implementation_identity(root), before, "built data files count")
         with tempfile.TemporaryDirectory() as directory:
             runner = Path(directory)
@@ -961,14 +961,14 @@ class CommandLineTest(unittest.TestCase):
             settings = root / "bench.json"
             settings.write_text(json.dumps({"cohort": "cohort.json", "attempts": 1, "tasks": ["b"], "release": "release",
                                             "runs": "runs", "cutoffs": {"acme/big": "2026-05-18"},
-                                            "setups": [{"agent": "pi"}, {"mode": "pi-gvs5h", "settings": "s.json"}]}))
+                                            "setups": [{"agent": "pi"}, {"mode": "chungus-gorilla", "settings": "s.json"}]}))
             with mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
                  mock.patch("sys.argv", ["harbor_benchmark.py", "setups", "--settings", str(settings)]):
                 harbor_benchmark.main()
             described = json.loads(out.getvalue())
             self.assertFalse((root / "runs").exists(), "setups writes nothing")
         self.assertEqual(described["benchmark"], "swe-rebench")
-        self.assertEqual([s["id"] for s in described["setups"]], ["pi", "pi-gvs5h_s"])
+        self.assertEqual([s["id"] for s in described["setups"]], ["pi", "chungus-gorilla_s"])
         self.assertEqual([(s["decisionModel"], s["decisionMode"]) for s in described["setups"]],
                          [(None, None), ("ranker/small", "chat-json")])
         self.assertEqual((described["decisionModels"], described["tasks"], described["trials"]), (["ranker/small"], 1, 2))

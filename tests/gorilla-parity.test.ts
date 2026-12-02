@@ -3,10 +3,10 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { classify, readText, runGvs5h } from "../src/gvs5h/loop.ts";
-import type { Gvs5hReason } from "../src/gvs5h/loop.ts";
-import { crop, extractPython, extractSubmission, parseBullets, parseSections, sampleFeedback } from "../src/gvs5h/parse.ts";
-import type { ReferenceCheckpoint } from "../src/gvs5h/types.ts";
+import { classify, readText, runGorilla } from "../src/gorilla/loop.ts";
+import type { GorillaReason } from "../src/gorilla/loop.ts";
+import { crop, extractPython, extractSubmission, parseBullets, parseSections, sampleFeedback } from "../src/gorilla/parse.ts";
+import type { ReferenceCheckpoint } from "../src/gorilla/types.ts";
 import { buildCodePrompt, oracle } from "./lcb-folder.ts";
 
 /** The paper's in-memory solution file: a reply's CODE replaces it, and the candidate changed when the code differs. */
@@ -42,7 +42,7 @@ test("the oracle fixture was generated from the upstream commit pinned in the ma
 });
 
 test("the protocol limits are data and equal the upstream defaults", () => {
-  const protocol = readJson("../src/gvs5h/protocol.json") as Record<string, unknown>;
+  const protocol = readJson("../src/gorilla/protocol.json") as Record<string, unknown>;
   assert.equal(protocol.maxRounds, oracle.defaults.MAX_ITERS);
   assert.equal(protocol.maxTasks, oracle.defaults.MAX_TASKS);
   assert.equal(protocol.maxPlanChars, oracle.defaults.MAX_PLAN_CHARS);
@@ -51,11 +51,11 @@ test("the protocol limits are data and equal the upstream defaults", () => {
 });
 
 test("an unset round budget runs the protocol's number of worker rounds", async () => {
-  const protocol = readJson("../src/gvs5h/protocol.json") as { maxRounds: number };
+  const protocol = readJson("../src/gorilla/protocol.json") as { maxRounds: number };
   let assignment = 0;
   const memory = memoryFile();
   const roles: string[] = [];
-  const result = await runGvs5h({ problem: "Print one.", hasChecks: false }, {
+  const result = await runGorilla({ problem: "Print one.", hasChecks: false }, {
     async call(request) {
       roles.push(request.role);
       if (request.role !== "primary_manage") return { text: "### CODE\n```python\nprint(1)\n```", finishReason: "stop" };
@@ -87,7 +87,7 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "gvs5h-v2")) {
     const memory = memoryFile();
     let made = 0;
     const failsAt = fixture.replies.findIndex(({ infraExhausted }) => infraExhausted);
-    const run = runGvs5h({ problem: buildCodePrompt(task), model, maxRounds, strictFormat, hasChecks: stdin.length > 0 }, {
+    const run = runGorilla({ problem: buildCodePrompt(task), model, maxRounds, strictFormat, hasChecks: stdin.length > 0 }, {
       async call(request) {
         const reply = replies.next().value;
         const expectedRequest = requests.next().value;
@@ -144,7 +144,7 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "gvs5h-v2")) {
       assert.ok(result.verification && result.verification.candidateRevision < result.candidateRevision);
     }
 
-    const reason: Gvs5hReason =
+    const reason: GorillaReason =
       expected.requests.at(-1)?.role !== "finalize" ? "done" :
       expected.logs.some((line) => line.includes("reissued the same task")) ? "repeat" :
       result.rounds === maxRounds ? "round_limit" : "no_next_task";
@@ -174,7 +174,7 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "gvs5h-v2")) {
   });
 }
 
-// The single baseline's cases run through pi-standard, from the paper's settings file (tests/paper-parity-pi.test.ts).
+// The single baseline's cases run through pi-standard, from the paper's settings file (tests/gorilla-parity-pi.test.ts).
 
 test("uses the upstream section, bullet, worker-code and grader extraction rules", () => {
   assert.deepEqual(
@@ -210,7 +210,7 @@ test("crop slices by code point like a Python slice, and a slice at either end o
 test("cancellation raised during a role call prevents any later loop effects", async () => {
   const controller = new AbortController();
   const calls: string[] = [];
-  await assert.rejects(runGvs5h({ problem: "test", hasChecks: true, signal: controller.signal }, {
+  await assert.rejects(runGorilla({ problem: "test", hasChecks: true, signal: controller.signal }, {
     async call(request) {
       calls.push(request.role);
       controller.abort();

@@ -52,7 +52,7 @@ Every file is the `full` control plus the change in its row.
 | `adaptive-effort.json` | `adaptive-effort` | Effort `decision`: the decision model picks each role's thinking level from the listed levels its model supports. Below 0.6 a role keeps its configured level. | pi-task-driven | No | **Yes** |
 
 "Needs a decision model" means TypeSafe's `jev-latest` through Pi's native classifier interface, which is a paid
-service and needs its key in Pi. **No file takes effect in pi-standard or pi-gvs5h**: those modes read none of
+service and needs its key in Pi. **No file takes effect in pi-standard or chungus-gorilla**: those modes read none of
 these settings (see "What takes effect" below).
 
 ## Values that differ from `src/config.ts` defaults
@@ -87,7 +87,7 @@ local decision model (`tests/features-context.test.ts`, `tests/features-decision
 `tests/features-checks.test.ts`). Tests marked `todo` assert an effect the code accepts but never applies.
 
 - **pi-task-driven** applies every setting above.
-- **pi-standard** and **pi-gvs5h** ignore the whole `research` section (`src/pi/repository.ts`): they build no
+- **pi-standard** and **chungus-gorilla** ignore the whole `research` section (`src/pi/repository.ts`): they build no
   decision model (`startRepository` constructs it only for pi-task-driven), read no context, scheduler or rollback
   setting (`runRepository` reads the `research` section only in pi-task-driven, and rollback only in pi-task-driven
   and pi-single-budgeted), and limit context management and effort to roles other than `standard` (the context and

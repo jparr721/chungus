@@ -16,7 +16,7 @@
   "sampleCheckTimeoutMs": 10000,
   "setups": [
     {"id": "pi", "agent": "pi"},
-    {"mode": "pi-standard", "settings": "../../../configs/paper-lcb-single.json"},
-    {"mode": "pi-gvs5h", "settings": "../../../configs/paper-lcb-gvs5h.json"}
+    {"mode": "pi-standard", "settings": "../../../configs/lcb-single.json"},
+    {"mode": "chungus-gorilla", "settings": "../../../configs/lcb-chungus-gorilla.json"}
   ]
 }

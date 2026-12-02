@@ -42,11 +42,11 @@ function fixture(replies: readonly Record<string, unknown>[], candidates: readon
 const changed = (digest: string, checks = pass): Candidate => ({ digest, changed: true, checks });
 
 test("experimental mode is explicit and other modes remain valid", () => {
-  for (const mode of ["pi-standard", "pi-gvs5h", "pi-task-driven", "pi-single-budgeted"]) assert.equal(parseMode(mode), mode);
+  for (const mode of ["pi-standard", "chungus-gorilla", "pi-task-driven", "pi-single-budgeted"]) assert.equal(parseMode(mode), mode);
 });
 
 test("Chungus has exactly four modes", () => {
-  assert.deepEqual([...modes], ["pi-standard", "pi-gvs5h", "pi-task-driven", "pi-single-budgeted"]);
+  assert.deepEqual([...modes], ["pi-standard", "chungus-gorilla", "pi-task-driven", "pi-single-budgeted"]);
   for (const old of ["single", "gvs5h-v2", "single-budgeted", "task-driven-raw", "single-best-of-n"]) assert.throws(() => parseMode(old));
   assert.throws(() => parseConfig({ bestOfN: 3 }), /Unknown config field bestOfN/);
   assert.throws(() => parseConfig({ publicSamplePolicy: "strict" }), /Unknown config field publicSamplePolicy/);

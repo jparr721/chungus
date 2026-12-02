@@ -12,7 +12,7 @@ import { waitForRun } from "./run.ts";
 const help = `Chungus headless runner
   run --provider ID --model ID [--thinking LEVEL] [--mode MODE] --task-file FILE [--repo DIR] [--config FILE] [--output DIR]
 
-run starts the same run as /chungus inside DIR (default: the current directory). The default mode is pi-gvs5h.
+run starts the same run as /chungus inside DIR (default: the current directory). The default mode is chungus-gorilla.
 Without --config it reads $CHUNGUS_CONFIG or DIR/.chungus.json; with no settings file Chungus may edit any file
 and runs no checks. Without --thinking it uses the level a new Pi session would use for the model.
 Each run writes OUTPUT/RUN_ID/ (default OUTPUT: ~/.cache/chungus/runs): events.jsonl, usage.json and

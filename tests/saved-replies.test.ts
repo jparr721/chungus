@@ -19,7 +19,7 @@ function sessions(events: readonly Event[]): { role: string; receipts: Event[] }
   return grouped;
 }
 
-test("every role session in a pi-gvs5h run has its reply saved, untrimmed, at the path its receipt records", async () => {
+test("every role session in a chungus-gorilla run has its reply saved, untrimmed, at the path its receipt records", async () => {
   // Untrimmed on purpose: surrounding whitespace must survive in the saved file.
   const replies = {
     plan: "### PLAN\nSet it.\n### TASKS\n- Set value=GOOD\n",
@@ -28,7 +28,7 @@ test("every role session in a pi-gvs5h run has its reply saved, untrimmed, at th
     worker: "### CODE\n```python\nprint(1)\n```\n### NOTES\n- **Value:** set\n### NEXT\nnone\n### STATUS\nsolved\n\n",
     done: "### STATUS\ndone\n### NEXT\n\n### TASKS\n- [done] Set value=GOOD",
   };
-  const run = await fixture.run("pi-gvs5h", {}, [say(replies.plan), say(replies.ideation), say(replies.manage),
+  const run = await fixture.run("chungus-gorilla", {}, [say(replies.plan), say(replies.ideation), say(replies.manage),
     write("value=GOOD\n"), say(replies.worker), say(replies.done)]);
   assert.equal(run.summary.termination, "manager_done_unverified", JSON.stringify(run.summary));
   const roles = sessions(run.events);
