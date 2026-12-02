@@ -3,12 +3,13 @@ import { mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { ModelProtocolError, parseModelJson } from "../model-protocol.ts";
-import { baseRole, defaultRepoPolicy, settingsForRole } from "../config.ts";
+import { baseRole, defaultRepoPolicy, modes, settingsForRole } from "../config.ts";
 import type { Config, Mode, RepoPolicy } from "../config.ts";
 import { activeContextQuery, compactObservations, contextArtifact, retrieveContext } from "../context.ts";
 import type { ContextArtifact } from "../context.ts";
 import { chooseEffort, createDecisionRanker, prefers } from "../decision.ts";
 import type { DecisionRanker } from "../decision.ts";
+import { modeRoles } from "../modes.ts";
 import { runGvs5h } from "../gvs5h/loop.ts";
 import { crop, extractSubmission, trimPython } from "../gvs5h/parse.ts";
 import { protocol } from "../gvs5h/protocol.ts";
@@ -39,12 +40,17 @@ async function repositoryOutput(config: Config, repo: string): Promise<string> {
   return output;
 }
 
-/** The roles that change the checkout in each mode. A writing role without tools writes its reply's code to replyFile. */
+/** The roles that change the checkout in each mode, among the roles it runs (modeRoles). A writing role without tools
+ * writes its reply's code to replyFile. */
 const writingRoles: Readonly<Record<Mode, readonly string[]>> = {
   "pi-standard": ["standard"], "pi-single-budgeted": ["standard"],
   "pi-gvs5h": ["worker", "finalize"],
   "pi-task-driven": ["worker", "finalizer", "standard"],
 };
+for (const mode of modes) {
+  const stray = writingRoles[mode].find((role) => !modeRoles[mode].includes(role));
+  if (stray) throw new Error(`Writing role ${stray} is not a role of mode ${mode}`);
+}
 
 /** The system prompt of a role whose mode and settings give it none. */
 const defaultSystemPrompt = "You are a repository coding assistant. Complete the task and verify the changes when possible.";
