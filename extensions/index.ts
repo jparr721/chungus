@@ -3,19 +3,17 @@ import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { thinkingLevels } from "../src/config.ts";
 import { launch, locateRun } from "../src/application.ts";
 import type { RunHandle } from "../src/run.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import { cancelRun, inspectRun, readStatus } from "../src/storage/runs.ts";
 import { inspectSweRebenchInventory, startNativeSmokeBenchmark, startSweRebenchControls, startNativeHarborBenchmark, resumeNativeHarborBenchmark, HARBOR_BENCHMARK, HARBOR_DIAGNOSTIC, isVersionLabel, LCB_SMOKE } from "./native-benchmark.ts";
-import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborBenchmarkHandle, HarborSystemControlOptions } from "./native-benchmark.ts";
+import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborBenchmarkHandle } from "./native-benchmark.ts";
 import { candidateFilename } from "../src/benchmark.ts";
 import type { BenchmarkProgress } from "../src/benchmark.ts";
 import { readActiveBenchmarkUsage } from "../src/benchmark-telemetry.ts";
 import type { LiveRunUsage } from "../src/benchmark-telemetry.ts";
 import { clearBenchmarkView, renderBenchmarkFinal, renderBenchmarkView, showBenchmarkView } from "./benchmark-view.ts";
-import { builderKey, modelParts } from "../src/system-control/paths.ts";
 import { startMapCommand } from "./system-control.ts";
 import { reviewSweRebenchDirectory } from "../research/round2/benchmark/swe-rebench-review.ts";
 
@@ -154,45 +152,18 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
   /** Every reviewed task × standalone Pi and every Chungus configuration × attempts. */
   async function startFullBenchmark(args: string, ctx: ExtensionCommandContext) {
     if (!lunaSelected(ctx, "the full benchmark", "The benchmark")) return;
-    const usage = `Use /chungus benchmark swe-rebench full [--attempts N] [--parallel N] [--version LABEL] [--map-builder provider/model|none [--handoff-tokens N] [--all-conditions]] (defaults: ${HARBOR_BENCHMARK.attempts} attempts, ${HARBOR_BENCHMARK.parallel} at a time)`;
+    const usage = `Use /chungus benchmark swe-rebench full [--attempts N] [--parallel N] [--version LABEL] (defaults: ${HARBOR_BENCHMARK.attempts} attempts, ${HARBOR_BENCHMARK.parallel} at a time)`;
     await launching(ctx, "Harbor benchmark failed to start", async () => {
-      let values: { attempts?: string; parallel?: string; version?: string; "map-builder"?: string; "map-variant"?: string;
-        "map-maintainer"?: string; "map-maintainer-thinking"?: string;
-        "handoff-tokens"?: string; "all-conditions"?: boolean };
+      let values: { attempts?: string; parallel?: string; version?: string };
       try {
         ({ values } = parseArgs({ args: wordsOf(args),
-          options: { attempts: { type: "string" }, parallel: { type: "string" }, version: { type: "string" },
-            "map-builder": { type: "string" }, "map-variant": { type: "string" }, "map-maintainer": { type: "string" },
-            "map-maintainer-thinking": { type: "string" },
-            "handoff-tokens": { type: "string" }, "all-conditions": { type: "boolean" } }, strict: true }));
+          options: { attempts: { type: "string" }, parallel: { type: "string" }, version: { type: "string" } }, strict: true }));
       } catch { ctx.ui.notify(usage, "warning"); return; }
       const attempts = values.attempts === undefined ? HARBOR_BENCHMARK.attempts : Number(values.attempts);
       const parallel = values.parallel === undefined ? HARBOR_BENCHMARK.parallel : Number(values.parallel);
       const version = values.version ?? defaultVersion();
       if (!Number.isSafeInteger(attempts) || attempts < 1 || !Number.isSafeInteger(parallel) || parallel < 1 || !isVersionLabel(version)) {
         ctx.ui.notify(usage, "warning"); return;
-      }
-      const builder = values["map-builder"], variant = values["map-variant"], maintainer = values["map-maintainer"];
-      const effort = values["map-maintainer-thinking"];
-      const handoff = values["handoff-tokens"], allConditions = values["all-conditions"];
-      if (!builder && [variant, maintainer, effort, handoff, allConditions].some(value => value !== undefined))
-        throw new Error("Map options require --map-builder");
-      const handoffTokens = handoff === undefined ? undefined : Number(handoff);
-      if (handoff !== undefined && (!/^\d+$/.test(handoff) || !Number.isSafeInteger(handoffTokens)))
-        throw new Error("Use a nonnegative integer for --handoff-tokens");
-      if (variant !== undefined && variant !== "plain" && variant !== "criticality")
-        throw new Error("Use --map-variant plain or criticality");
-      const thinkingLevel = thinkingLevels.find(level => level === effort);
-      if (effort !== undefined && (!maintainer || !thinkingLevel))
-        throw new Error("Use a supported thinking level with --map-maintainer");
-      let systemControl: HarborSystemControlOptions | undefined;
-      if (builder !== undefined) {
-        builderKey(builder);
-        const maintain = maintainer === undefined ? undefined : modelParts(maintainer);
-        if (maintain && maintain[0] !== "openai") throw new Error("Harbor map maintenance uses an OpenAI model");
-        systemControl = { builder, ...(variant === undefined ? {} : { variant }),
-          ...(maintain === undefined ? {} : { maintain: { provider: maintain[0], id: maintain[1], ...(thinkingLevel ? { thinkingLevel } : {}) } }),
-          ...(handoffTokens === undefined ? {} : { handoffTokens }), ...(allConditions ? { allConditions } : {}) };
       }
       // Both keys come from Pi's own logins (/login and /login typesafe); they reach only the paid phase.
       const apiKey = await ctx.modelRegistry.getApiKeyForProvider(HARBOR_DIAGNOSTIC.provider);
@@ -204,10 +175,8 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
         hint: "Every configuration vs standalone Pi · use /chungus-cancel to stop.", kind: "swe-rebench-benchmark",
         finished: report => `Benchmark finished. Report: ${report}`, failed: "Harbor benchmark failed" },
       async onStage => (dependencies.startBenchmarkFull ?? startNativeHarborBenchmark)({ version, attempts, parallel, apiKey, decisionKey, onStage,
-        ...(systemControl ? { systemControl } : {}),
         confirm: async plan => !shutdown && await ctx.ui.confirm("Run the full SWE-rebench benchmark?",
           `Model: openai/gpt-6-luna · medium · decision model typesafe/jev-latest\nVersion: ${version}\n` +
-          (systemControl ? `In-trial map builder: ${systemControl.builder} · ${systemControl.variant ?? "plain"} variant. Up to ${plan.mapBuilds} repository maps.\n` : "") +
           `${plan.tasks} reviewed tasks × ${plan.conditions} configurations × ` +
           `${plan.attempts} attempts = ${plan.trials} trials, ${parallel} at a time.\n` +
           "The official no-model controls run first; tasks that fail them are left out, so the paid count can only be lower. " +

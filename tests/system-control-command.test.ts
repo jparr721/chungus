@@ -75,24 +75,6 @@ test("Pi refuses a map command while another Chungus run is active", async () =>
   assert.match(notifications.at(-1)!, /already active/);
 });
 
-test("Pi forwards explicit map settings for the paired benchmark configuration", async () => {
-  const handlers = new Map<string, (raw: string, ctx: ExtensionCommandContext) => Promise<void>>();
-  const pi = { registerCommand(name: string, command: { handler: (raw: string, ctx: ExtensionCommandContext) => Promise<void> }) {
-    handlers.set(name, command.handler);
-  }, on() {}, appendEntry() {}, getThinkingLevel() { return "medium"; } } as unknown as ExtensionAPI;
-  let settings: unknown;
-  chungus(pi, { startBenchmarkFull(options) {
-    settings = options.systemControl;
-    return { directory: "/fixture/run", result: new Promise(() => {}), cancel() {} };
-  } });
-  const ctx = { cwd: "/fixture", hasUI: true, model: { provider: "openai", id: "gpt-6-luna" }, thinkingLevel: "medium",
-    modelRegistry: { async getApiKeyForProvider() { return "fixture"; } }, ui: { notify() {}, setStatus() {}, setWidget() {} },
-  } as unknown as ExtensionCommandContext;
-  await handlers.get("chungus")!("benchmark swe-rebench full --map-builder openai/sol --map-variant criticality --map-maintainer openai/luna --map-maintainer-thinking low", ctx);
-  assert.deepEqual(settings, { builder: "openai/sol", variant: "criticality", maintain: { provider: "openai", id: "luna", thinkingLevel: "low" } });
-});
-
-
 test("Pi catalog IDs may contain a namespaced model ID", () => {
   assert.deepEqual(modelParts("openrouter/anthropic/claude-sonnet-5"), ["openrouter", "anthropic/claude-sonnet-5"]);
   assert.equal(mapPath("/maps", "o/r", "a".repeat(40), "openrouter/anthropic/claude-sonnet-5"),

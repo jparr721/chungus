@@ -249,8 +249,6 @@ test("the full benchmark command runs with the chosen defaults, flags override t
   assert.match(String(plain.started[0]!.version), /^chungus-/);
   const custom = await launch("benchmark swe-rebench full --attempts 1 --parallel 8 --version baseline");
   assert.deepEqual([custom.started[0]!.attempts, custom.started[0]!.parallel, custom.started[0]!.version], [1, 8, "baseline"]);
-  const mapped = await launch("benchmark swe-rebench full --map-builder none --all-conditions --handoff-tokens 2048");
-  assert.deepEqual(mapped.started[0]!.systemControl, { builder: "none", handoffTokens: 2048, allConditions: true });
   const invalid = await launch("benchmark swe-rebench full --attempts 0");
   assert.equal(invalid.started.length, 0);
   assert.match(invalid.notifications.at(-1)!, /--attempts/);
@@ -428,26 +426,17 @@ test("failed controls stop the paid phase and run cleanup without model credenti
   assert.deepEqual(phases, ["prepare", "controls", "cleanup"]);
 });
 
-test("the map benchmark binds builder, selection, and maintenance during its no-model preparation", async () => {
-  const phases: { phase: string; args: readonly string[]; env: NodeJS.ProcessEnv }[] = [];
-  const outcome = await runHarborBenchmarkPhases({ directory: "/fixture/run", release: "/fixture/release",
-    version: "mapped", attempts: 1, parallel: 2, openaiKey: "openai-key", decisionKey: "jev-key",
-    environment: {}, signal: new AbortController().signal, onStage() {},
-    systemControl: { builder: "openai/gpt-6.2-sol", variant: "criticality",
-      handoffTokens: 2048, allConditions: true, maintain: { provider: "openai", id: "gpt-6-luna", thinkingLevel: "low" } },
-    confirm: async plan => { assert.equal(plan.conditions, 22); assert.equal(plan.mapBuilds, 72); return false; },
-    run: async (phase, args, env) => { phases.push({ phase, args, env }); return '{"tasks":24,"conditions":22,"attempts":1,"trials":528,"mapBuilds":72}'; } });
-  assert.equal(outcome, "declined");
-  assert.deepEqual(phases.map(({ phase }) => phase), ["prepare"]);
-  const { args, env } = phases[0]!;
-  for (const [name, value] of Object.entries({ "map-builder": "openai/gpt-6.2-sol", "map-variant": "criticality",
-    "map-maintainer": "openai/gpt-6-luna", "map-maintainer-thinking": "low", "handoff-tokens": "2048" }))
-    assert.equal(args[args.indexOf("--" + name) + 1], value);
-  assert.ok(args.includes("--all-conditions"));
-  assert.equal(env.OPENAI_API_KEY, undefined);
-  assert.equal(env.TYPESAFE_API_KEY, undefined);
+test("the shelved map has no benchmark flags", async () => {
+  for (const flag of ["--map-builder none", "--map-variant plain", "--map-maintainer openai/luna", "--map-maintainer-thinking low",
+    "--handoff-tokens 2048", "--all-conditions"]) {
+    const fake = fakePi(true, "gpt-6-luna");
+    chungus(fake.pi, { startBenchmarkFull: () => { throw new Error(`${flag} must not start a benchmark`); } });
+    await fake.handlers.get("chungus")!(`benchmark swe-rebench full ${flag}`, fake.ctx);
+    assert.equal(fake.confirmations.length, 0);
+    assert.match(fake.notifications.at(-1)!, /^Use \/chungus benchmark swe-rebench full/);
+    assert.doesNotMatch(fake.notifications.at(-1)!, /map|handoff|all-conditions/);
+  }
 });
-
 
 test("the Harbor agent configuration requires an in-trial map builder for mapped arms", () => {
   const directory = "/fixture/run";
