@@ -2,7 +2,8 @@ import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import type { Stats } from "node:fs";
-import { lstat, mkdir, open, readdir, readlink, realpath, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, readlink, realpath, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -204,6 +205,25 @@ export function accessPolicy(policy: Pick<RepoPolicy, "allowedPaths" | "protecte
     touchesProtected: (name: string) => isProtected(name) || protectedPaths.some((entry) => containsPath(portable(name), entry)),
   };
 }
+
+/** The global ignore file exactly as fd and ripgrep (and so Pi's find and grep) find it: core.excludesFile from
+ * ~/.gitconfig, else from $XDG_CONFIG_HOME/git/config, else $XDG_CONFIG_HOME/git/ignore, where XDG_CONFIG_HOME
+ * defaults to ~/.config. Like them, every "~" in the configured path becomes the home directory. */
+async function globalIgnoreFile(root: string): Promise<string> {
+  const home = homedir();
+  const xdg = process.env.XDG_CONFIG_HOME || (home ? join(home, ".config") : undefined);
+  for (const config of [home ? join(home, ".gitconfig") : undefined, xdg ? join(xdg, "git", "config") : undefined]) {
+    if (!config) continue;
+    const contents = await readFile(config, "utf8").catch((error: unknown) => {
+      if (missing(error)) return undefined;
+      throw error;
+    });
+    const configured = contents === undefined ? undefined : EXCLUDES_FILE.exec(contents)?.[1];
+    if (configured) return resolve(root, home ? configured.replaceAll("~", home) : configured);
+  }
+  return xdg ? join(xdg, "git", "ignore") : "/dev/null";
+}
+const EXCLUDES_FILE = /^\s*excludesfile\s*=\s*"?\s*(\S+?)\s*"?\s*$/im;
 
 /** Without a settings file, Chungus may write anywhere in the repository. */
 const WHOLE_REPOSITORY_POLICY = { allowedPaths: [WHOLE_REPOSITORY], protectedPaths: [] } as const;
@@ -434,7 +454,12 @@ type VersionRecord = ReturnType<typeof versionRecord>;
 
 /** Open the project folder for direct editing. Versions are recorded in a hidden Git directory at `destination`,
  * which must be outside the folder. The folder is used exactly as it is: uncommitted, staged and untracked changes
- * included, ignored files excluded, and the user's index never consulted or written. */
+ * included, and the user's index never consulted or written.
+ *
+ * What Chungus sees follows Pi's own tools. Like Pi's read, any file in the folder can be read, ignored files and
+ * .git included. Like Pi's find and grep, listings leave out what .gitignore files, the repository's info/exclude
+ * and the user's global ignore file exclude, and show .git filtered by those same rules. Versions never include
+ * ignored files or .git, and nothing under .git can be written. */
 export async function openRepository(
   source: RepositorySource, destination: string,
   policy: Pick<RepoPolicy, "allowedPaths" | "protectedPaths"> = WHOLE_REPOSITORY_POLICY,
@@ -575,6 +600,29 @@ export async function openRepository(
     }
   }
 
+  /** Files under the folder's own .git that the ignore rules leave visible, as fd and rg list them. */
+  async function metadataFiles(): Promise<string[]> {
+    const top = await lstatIfPresent(join(root, ".git"));
+    const found: string[] = [];
+    async function walk(directory: string, name: string): Promise<void> {
+      const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
+        if (missing(error)) return [];
+        throw error;
+      });
+      for (const entry of entries) {
+        const path = name + "/" + entry.name;
+        if (entry.isDirectory()) await walk(join(directory, entry.name), path);
+        else if (entry.isFile() || entry.isSymbolicLink()) found.push(path);
+      }
+    }
+    if (top?.isDirectory()) await walk(join(root, ".git"), ".git");
+    else if (top?.isFile() || top?.isSymbolicLink()) found.push(".git");
+    if (!found.length) return found;
+    const ignored = new Set(gitPathRows(await record.run(["check-ignore", "--no-index", "-z", "--stdin"],
+      { input: Buffer.from(found.join("\0") + "\0"), accept: [1] })));
+    return found.filter((path) => !ignored.has(path));
+  }
+
   function writePath(path: string): string {
     const name = repositoryPath(path);
     if (access.touchesProtected(name)) throw new Error("The repository path is protected");
@@ -583,7 +631,7 @@ export async function openRepository(
   }
 
   function readPath(path: string): string {
-    const name = repositoryPath(path);
+    const name = checkedPath(path, true);
     if (access.isProtected(name)) throw new Error("The repository path is protected");
     return name;
   }
@@ -601,7 +649,13 @@ export async function openRepository(
       "--object-format=" + (actual.base.length === 64 ? "sha256" : "sha1"), "--", gitDir]);
     await mkdir(join(gitDir, "info"), { mode: 0o700 });
     await writeFile(join(gitDir, "info", "attributes"), RECORD_ATTRIBUTES);
-    record = versionRecord(gitDir, root, "/dev/null");
+    // The ignore rules Pi's find and grep apply: the repository's info/exclude and the user's global ignore file.
+    const exclude = resolve(root, text(await git(root, ["rev-parse", "--git-path", "info/exclude"])).trim());
+    await writeFile(join(gitDir, "info", "exclude"), await readFile(exclude).catch((error: unknown) => {
+      if (missing(error)) return EMPTY;
+      throw error;
+    }));
+    record = versionRecord(gitDir, root, await globalIgnoreFile(root));
     // An uninitialized submodule is an empty directory in the folder; keep the commit the repository pins for it.
     const submodules: string[] = [];
     for (const row of gitPathRows(await git(root, ["ls-tree", "-r", "-z", "--full-tree", actual.base]))) {
@@ -655,7 +709,8 @@ export async function openRepository(
     },
     async list(path) {
       const name = path === undefined || path === "." ? undefined : readPath(path);
-      return serial(async () => [...(await snapshot()).entries.keys()]
+      return serial(async () => [...(await snapshot()).entries.keys(),
+        ...(name === undefined || containsPath(".git", name) ? await metadataFiles() : [])]
         .filter((file) => !access.isProtected(file) && (name === undefined || containsPath(name, file))).sort());
     },
     async write(path, contents) {
