@@ -14,11 +14,12 @@ import { sha256 } from "./storage/runs.ts";
 
 const graderId = "candidate-sha256-v1";
 const help = `Chungus headless runner
-  run --provider ID --model ID [--thinking LEVEL] --mode MODE --task-file FILE [--repo DIR] [--config FILE] [--output DIR]
+  run --provider ID --model ID [--thinking LEVEL] [--mode MODE] --task-file FILE [--repo DIR] [--config FILE] [--output DIR]
   benchmark --provider ID --model ID [--thinking LEVEL] --manifest FILE --output DIR
 
-run works in DIR (default: the current directory). With no settings file Chungus may edit any file and runs no checks.
-Without --thinking it uses the level a new Pi session would use for the model.
+run starts the same run as /chungus inside DIR (default: the current directory). The default mode is pi-gvs5h.
+Without --config it reads $CHUNGUS_CONFIG or DIR/.chungus.json; with no settings file Chungus may edit any file
+and runs no checks. Without --thinking it uses the level a new Pi session would use for the model.
 Each run writes OUTPUT/RUN_ID/ (default OUTPUT: ~/.cache/chungus/runs): events.jsonl, usage.json and
 attempts/initial/candidate/change.patch. The run's outcome, including its directory, is printed as JSON.
 
@@ -82,7 +83,7 @@ export async function main(args: readonly string[], host: CliHost = {}): Promise
     }
   } else {
     if (values.manifest) throw new Error("--manifest is only for benchmark");
-    parseMode(values.mode);
+    if (values.mode !== undefined) parseMode(values.mode);
     requiredText(values["task-file"], "--task-file");
   }
 
@@ -93,7 +94,7 @@ export async function main(args: readonly string[], host: CliHost = {}): Promise
     // Use Pi's real model/auth runtime. No separate inference runtime.
     const { ModelRuntime, ModelRegistry, SettingsManager, getAgentDir, VERSION } = await import("@earendil-works/pi-coding-agent");
     const { createPiSession, resolvePiSession } = await import("./pi/session.ts");
-    const { launch } = await import("./application.ts");
+    const { launch, startChungus } = await import("./application.ts");
     const runtime = host.registry ? undefined : await ModelRuntime.create({ allowModelNetwork: false, signal: controller.signal });
     try {
       const registry = host.registry ?? new ModelRegistry(runtime!);
@@ -123,11 +124,13 @@ export async function main(args: readonly string[], host: CliHost = {}): Promise
         console.log(JSON.stringify({ output: resolve(values.output!), conditions: report.conditions, comparisons: report.comparisons }, null, 2));
         return report.attempts.some(({ grade }) => grade === "ungraded") ? 2 : 0;
       }
-      const opts = ["--mode", values.mode!];
+      // The same entry as /chungus, as if it were typed inside the repository.
+      const opts: string[] = [];
+      if (values.mode !== undefined) opts.push("--mode", values.mode);
       for (const key of ["repo", "task-file", "config", "output"] as const) {
         if (values[key] !== undefined) opts.push(`--${key}`, resolve(values[key]!));
       }
-      const outcome = await waitForRun(launch(opts, { cwd: directory, pi }), signal);
+      const outcome = await waitForRun(startChungus(opts, { cwd: directory, pi }), signal);
       console.log(JSON.stringify(outcome, null, 2));
       return outcome.state === "completed" ? 0 : 2;
     } finally { await runtime?.settleCredentialWrites(); }

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -7,6 +8,25 @@ import { resolvePiSession } from "./pi/session.ts";
 import type { PiSession } from "./pi/session.ts";
 import { startReference } from "./run-reference.ts";
 import { defaultRepositoryOutput, readStatus } from "./storage/runs.ts";
+
+/** The mode /chungus and `chungus run` use when no --mode is given. */
+export const DEFAULT_MODE: Mode = "pi-gvs5h";
+
+/** The settings file used when no --config is given: $CHUNGUS_CONFIG, else .chungus.json in the directory. */
+export function projectSettings(directory: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const project = join(directory, ".chungus.json");
+  return env.CHUNGUS_CONFIG ?? (existsSync(project) ? project : undefined);
+}
+
+/** The single way into Chungus. The /chungus command and `chungus run` both start here, with the directory
+ * Chungus works in as cwd, so the same task gets the same mode, settings, tools and prompts either way. */
+export function startChungus(args: readonly string[], environment: {
+  readonly cwd: string;
+  readonly task?: string;
+  readonly pi?: PiSession;
+}) {
+  return launch(args, { ...environment, defaultMode: DEFAULT_MODE, defaultConfig: projectSettings(environment.cwd) });
+}
 
 export async function launch(args: readonly string[], environment: {
   readonly cwd: string;

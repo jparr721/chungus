@@ -4,8 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import type { FauxResponseFactory } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import chungus from "../extensions/index.ts";
 import { launch } from "../src/application.ts";
 import { main, piThinkingLevel } from "../src/cli.ts";
 import { createPiSession } from "../src/pi/session.ts";
@@ -75,4 +78,82 @@ test("chungus run without --thinking records the Pi session's thinking level, no
   assert.equal(JSON.parse(await readFile(join(directory, "config.resolved.json"), "utf8")).thinkingLevel, "high");
   await assert.rejects(main(["run", "--provider", provider, "--model", "plain", "--thinking", "high", "--mode", "pi-standard",
     "--repo", repo, "--task-file", taskFile, "--output", output], { registry, settings }), /not supported/);
+});
+
+test("the same task through /chungus and through chungus run gives Chungus the same settings, tools and prompts", async t => {
+  const { repo, output, taskFile, faux, registry, provider, model } = await fixture(t);
+  // Project settings each entry has to find by itself, committed so the checkout starts clean.
+  await writeFile(join(repo, "NOTES.md"), "Project notes for Chungus.\n");
+  await writeFile(join(repo, "secret.txt"), "hidden\n");
+  await writeFile(join(repo, ".chungus.json"), JSON.stringify({ repo: { protectedPaths: ["secret.txt"], instructions: ["NOTES.md"] } }));
+  await git(repo, ["add", "."]);
+  await git(repo, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "settings"]);
+  const saved = process.env.CHUNGUS_CONFIG;
+  delete process.env.CHUNGUS_CONFIG;
+  t.after(() => { if (saved !== undefined) process.env.CHUNGUS_CONFIG = saved; });
+
+  // What the model is shown on each request: the transcript, whose system messages carry the system prompt
+  // and tool declarations, and the thinking level.
+  let requests: unknown[] = [];
+  const record = (reply: ReturnType<typeof fauxAssistantMessage>): FauxResponseFactory => (context, options) => {
+    requests.push(structuredClone({ messages: context.messages, reasoning: options?.reasoning }));
+    return reply;
+  };
+  const script = () => [
+    record(fauxAssistantMessage(JSON.stringify({ plan: "Edit the README", tasks: ["Update README.md"] }))),
+    record(fauxAssistantMessage(JSON.stringify({ notes: "Keep it short" }))),
+    record(fauxAssistantMessage(JSON.stringify({ action: "continue", next: "Update README.md", tasks: ["Update README.md"] }))),
+    record(fauxAssistantMessage(fauxToolCall("repo_write", { path: "README.md", text: "new\n" }, { id: "write" }), { stopReason: "toolUse" })),
+    record(fauxAssistantMessage(JSON.stringify({ notes: "Updated", summary: "Rewrote README.md" }))),
+    record(fauxAssistantMessage(JSON.stringify({ action: "done", next: "", tasks: [] }))),
+  ];
+
+  // /chungus typed in a fresh Pi session inside the repository.
+  const handlers = new Map<string, (raw: string, ctx: ExtensionCommandContext) => Promise<void>>();
+  let finished!: (entry: { artifacts: string; state: string }) => void;
+  const result = new Promise<{ artifacts: string; state: string }>(resolve => { finished = resolve; });
+  chungus({
+    registerCommand(name: string, options: { handler: (raw: string, ctx: ExtensionCommandContext) => Promise<void> }) { handlers.set(name, options.handler); },
+    on() {}, getThinkingLevel() { return "medium"; },
+    appendEntry(name: string, entry: { artifacts: string; state: string }) { if (name === "chungus-result") finished(entry); },
+  } as unknown as ExtensionAPI);
+  const notices: string[] = [];
+  const ctx = { hasUI: true, cwd: repo, model, modelRegistry: registry, thinkingLevel: "medium",
+    ui: { notify(text: string) { notices.push(text); }, setStatus() {} } } as unknown as ExtensionCommandContext;
+  faux.setResponses(script());
+  await handlers.get("chungus")!(`--task-file ${taskFile} --output ${output}`, ctx);
+  const extension = await result;
+  assert.equal(extension.state, "completed", notices.join("\n"));
+  const extensionRequests = requests;
+
+  // The same task through the headless CLI, from another directory, with Pi's default settings.
+  await git(repo, ["checkout", "--", "."]);
+  await git(repo, ["clean", "-fdq"]);
+  requests = [];
+  const printed: string[] = [];
+  t.mock.method(console, "log", (text: string) => { printed.push(text); });
+  faux.setResponses(script());
+  assert.equal(await main(["run", "--provider", provider, "--model", "thinker", "--repo", repo, "--task-file", taskFile,
+    "--output", output], { registry, settings: SettingsManager.inMemory() }), 0);
+  const cli = JSON.parse(printed.at(-1)!) as { directory: string };
+
+  const resolved = async (directory: string) => JSON.parse(await readFile(join(directory, "config.resolved.json"), "utf8"));
+  const settings = await resolved(extension.artifacts);
+  assert.deepEqual(await resolved(cli.directory), settings);
+  assert.equal(settings.mode, "pi-gvs5h");
+  assert.equal(settings.thinkingLevel, "medium");
+  assert.deepEqual(settings.config.repo.protectedPaths, ["secret.txt"]);
+  assert.equal(extensionRequests.length, 6);
+  // Message timestamps and tool durations are wall-clock measurements; everything else the model sees must match.
+  const clock = new Set(["timestamp", "durationMs"]);
+  const seen = (shown: unknown[], directory: string) =>
+    JSON.parse(JSON.stringify(shown, (key, value) => clock.has(key) ? undefined : value).replaceAll(directory, "<run>"));
+  assert.deepEqual(seen(requests, cli.directory), seen(extensionRequests, extension.artifacts));
+  const first = JSON.stringify(extensionRequests[0]);
+  assert.match(first, /Project notes for Chungus/);
+  assert.match(first, /repo_read/);
+  assert.match(first, /"reasoning":"medium"/);
+  const patch = (directory: string) => readFile(join(directory, "attempts", "initial", "candidate", "change.patch"), "utf8");
+  assert.equal(await patch(cli.directory), await patch(extension.artifacts));
+  assert.match(await patch(cli.directory), /\+new/);
 });

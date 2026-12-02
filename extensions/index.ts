@@ -1,10 +1,9 @@
-import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { thinkingLevels } from "../src/config.ts";
-import { launch, locateRun } from "../src/application.ts";
+import { locateRun, startChungus } from "../src/application.ts";
 import type { RunHandle } from "../src/run.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import { cancelRun, inspectRun, readStatus } from "../src/storage/runs.ts";
@@ -440,12 +439,10 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
           "For a reference task, run /chungus --mode gvs5h-v2 --task-file FILE.", "info");
         return;
       }
-      const projectConfig = join(ctx.cwd, ".chungus.json");
       starting = true;
       try {
         const { args, task } = argumentsOf(raw);
-        const handle = await launch(args, { cwd: ctx.cwd, task, defaultMode: "pi-gvs5h",
-          defaultConfig: process.env.CHUNGUS_CONFIG ?? (existsSync(projectConfig) ? projectConfig : undefined),
+        const handle = await startChungus(args, { cwd: ctx.cwd, task,
           pi: ctx.model ? createPiSession(ctx.modelRegistry, ctx.model, ctx.thinkingLevel ?? pi.getThinkingLevel()) : undefined });
         if (shutdown) handle.cancel();
         else { recentBenchmark = undefined; recentControls = undefined; recentDiagnostic = undefined; attach(handle, ctx); }
