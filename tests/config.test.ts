@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseConfig, settingsForRole } from "../src/config.ts";
+import { baseRole, forRole, parseConfig, settingsForRole } from "../src/config.ts";
 
 test("existing policy configurations do not enable research interventions or override models", () => {
   const config = parseConfig({ maxCalls: 3 });
@@ -80,7 +80,6 @@ test("invalid or incompatible research policy options fail before inference", ()
   ]) assert.throws(() => parseConfig(config));
 });
 
-
 test("roles, replyFile and output checks parse", () => {
   const config = parseConfig({
     replyFile: "solution.py",
@@ -105,6 +104,8 @@ test("output-check fields need stdout", () => {
   assert.throws(() => parseConfig({ repo: { checks: [{ id: "a", argv: ["x"], stdin: "1" }] } }), /check.stdin requires check.stdout/);
   assert.throws(() => parseConfig({ repo: { checks: [{ id: "a", argv: ["x"], ignoreExitCode: true }] } }), /check.ignoreExitCode requires check.stdout/);
   assert.throws(() => parseConfig({ repo: { checks: [{ id: "a", argv: ["x"], stdout: 3 }] } }), /check.stdout must be a string/);
+  assert.throws(() => parseConfig({ repo: { checks: [{ id: "a", argv: ["x"], stdout: "", stdin: 1 }] } }), /check.stdin must be a string/);
+  assert.throws(() => parseConfig({ repo: { checks: [{ id: "a", argv: ["x"], stdout: "", ignoreExitCode: "yes" }] } }), /check.ignoreExitCode must be a boolean/);
 });
 
 test("roles refuse unknown fields, bad temperatures and bad names; replyFile is one checkout path", () => {
@@ -113,4 +114,37 @@ test("roles refuse unknown fields, bad temperatures and bad names; replyFile is 
   assert.throws(() => parseConfig({ roles: { "Bad Role": {} } }), /Invalid role Bad Role/);
   assert.throws(() => parseConfig({ replyFile: "../x.py" }), /replyFile must contain checkout-relative paths/);
   assert.throws(() => parseConfig({ replyFile: "" }), /replyFile must be a nonempty string/);
+  assert.throws(() => parseConfig({ replyFile: ".git/x" }), /replyFile must contain checkout-relative paths/);
+  assert.throws(() => parseConfig({ replyFile: "/x" }), /replyFile must contain checkout-relative paths/);
+  assert.throws(() => parseConfig({ models: { roles: { "Bad Role": { provider: "x", id: "y" } } } }), /Invalid model role Bad Role/);
+  assert.throws(() => parseConfig({ roles: { standard: { tools: "no" } } }), /roles.standard.tools must be a boolean/);
+  assert.throws(() => parseConfig({ roles: { standard: { systemPrompt: " " } } }), /roles.standard.systemPrompt must be a nonempty string/);
+  assert.deepEqual(parseConfig({ roles: { a: { temperature: 0 }, b: { temperature: 2 } } }).roles, { a: { temperature: 0 }, b: { temperature: 2 } });
+});
+
+test("tools are set per role, not per instance", () => {
+  assert.throws(() => parseConfig({ roles: { "worker:1": { tools: false } } }), /roles.worker:1.tools cannot be set for one instance; set roles.worker.tools/);
+  assert.throws(() => parseConfig({ roles: { "standard:repair-2": { tools: true } } }), /roles.standard:repair-2.tools cannot be set for one instance; set roles.standard.tools/);
+});
+
+test("role settings combine field by field: an instance's own fields over its role's", () => {
+  const { roles } = parseConfig({ roles: { standard: { tools: false, temperature: 0.2, systemPrompt: "Solve." }, "standard:repair-2": { temperature: null } } });
+  assert.deepEqual(settingsForRole(roles, "standard:repair-2"), { tools: false, temperature: null, systemPrompt: "Solve." });
+  assert.deepEqual(settingsForRole(roles, "standard:repair-3"), { tools: false, temperature: 0.2, systemPrompt: "Solve." });
+  assert.deepEqual(settingsForRole({ "worker:1": { temperature: 0.5 } }, "worker:1"), { temperature: 0.5 });
+  assert.equal(settingsForRole(roles, "worker:1"), undefined);
+  assert.equal(settingsForRole(undefined, "standard"), undefined);
+});
+
+test("a role key resolves to the exact role, else its base role, and only through the table's own keys", () => {
+  assert.equal(baseRole("worker:2"), "worker");
+  assert.equal(baseRole("planner"), "planner");
+  const table = { worker: "base", "worker:2": "instance" };
+  assert.equal(forRole(table, "worker:2"), "instance");
+  assert.equal(forRole(table, "worker:3"), "base");
+  assert.equal(forRole(table, "planner"), undefined);
+  assert.equal(forRole(undefined, "worker"), undefined);
+  assert.equal(forRole(table, "constructor"), undefined);
+  assert.equal(forRole(table, "constructor:1"), undefined);
+  assert.equal(settingsForRole({}, "constructor"), undefined);
 });

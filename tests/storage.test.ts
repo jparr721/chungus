@@ -22,6 +22,16 @@ test("an output path must resolve outside the repository, even through links or 
   await assert.rejects(assertOutside(join(repo, "..data"), repo, "Output must be outside"), inside, "a directory whose name starts with dots");
 });
 
+test("replies saved at the same time each get their own number and file", async t => {
+  const output = await mkdtemp(join(tmpdir(), "chungus-replies-"));
+  t.after(() => rm(output, { recursive: true, force: true }));
+  const store = await RunStore.create(output, "pi-standard", {});
+  const paths = await Promise.all(Array.from({ length: 20 }, (_, index) => store.reply(`worker:${index}`, `reply ${index}`)));
+  assert.equal(new Set(paths).size, 20);
+  assert.deepEqual((await readdir(join(store.directory, "replies"))).sort(), paths.map((path) => path.slice("replies/".length)).sort());
+  await store.finish("completed", {});
+});
+
 test("run artifacts are content-addressed: one file per distinct text, the same address on every repeat", async t => {
   const output = await mkdtemp(join(tmpdir(), "chungus-artifacts-"));
   t.after(() => rm(output, { recursive: true, force: true }));
