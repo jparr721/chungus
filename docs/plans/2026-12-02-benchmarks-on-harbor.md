@@ -1572,6 +1572,11 @@ Q4 was answered (a): grade with the paper's corrected grader.
 - Copy `patched_grader/` into `tests/evaluator/`.
 - Add a test that pins the import line `grade.py` uses to the one `rescore.py` uses. The fixture evaluator is a copy of the pinned files.
 - Until the owner's network step (approval step 3) has fetched `rescore.py`, the evaluator pins in `reference/manifest.json` are empty and `prepare` refuses (below).
+- **Upstream research (2026-12-02, GVS5H `40ec3d29`).** The paper's grading is two steps, and `grade.py` runs both:
+  - `regrade.py` re-runs the official evaluator (`codegen_metrics` on `get_evaluation_sample()`) over stored programs. `grade.py` runs that evaluator itself, so it needs no earlier "regraded" file.
+  - `patched_grader/rescore.py` then regrades only records the official grader failed, for problems with no starter code, when `qid in MISJUDGED` or the program uses `stdin.buffer`/`stdout.buffer`. It calls `regrade(qid, code, list(zip(inputs, outputs)))`.
+  - `get_evaluation_sample()` (`lcb_runner/benchmarks/code_generation.py:106-118`) gives `input_output` with the public then the private inputs and outputs, and `fn_name` = `metadata.func_name` or null. That is the `hidden.json` shape above.
+  - `rescore.py` and `checkers.py` match their sha256 pins in the manifest's `gvs5h.sha256`.
 
 `livecodebench/test.sh`:
 
