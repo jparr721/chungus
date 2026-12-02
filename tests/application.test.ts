@@ -56,6 +56,11 @@ test("chungus run starts a repository task without consent flags", async t => {
   await assert.rejects(main([...args, "--live"], host), /Unknown option '--live'/);
 });
 
+test("run is the only CLI command; any other is refused by name", async () => {
+  await assert.rejects(main(["benchmark", "--provider", "fixture", "--model", "fixture", "--manifest", "manifest.json", "--output", "runs"]),
+    { message: "Unknown command 'benchmark'; see --help" });
+});
+
 test("without --thinking the CLI uses the thinking level a new Pi session would use for that model", async t => {
   const { registry, provider } = await fixture(t);
   const thinker = registry.find(provider, "thinker")!, plain = registry.find(provider, "plain")!;

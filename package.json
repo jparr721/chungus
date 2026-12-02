@@ -11,6 +11,7 @@
   "files": [
     "dist/src",
     "dist/extensions",
+    "dist/research/round2/benchmark",
     "research/round2/benchmark/inspect_swe_rebench.py",
     "research/round2/benchmark/run_swe_rebench_controls.py",
     "research/round2/benchmark/harbor_agent.py",

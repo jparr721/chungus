@@ -55,12 +55,17 @@ class DatasetTests(unittest.TestCase):
                 self.assertEqual(livecodebench.cached_shard(cache, REPOSITORY, REVISION, SHARD, pin(payload), fetch=True),
                                  path)
                 self.assertEqual(download.call_count, 1)
-                path.write_bytes(b"modified")
+                flipped = bytearray(payload)
+                flipped[0] ^= 1
+                path.write_bytes(bytes(flipped))
                 with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
+                    livecodebench.cached_shard(cache, REPOSITORY, REVISION, SHARD, pin(payload), fetch=True)
+                path.write_bytes(payload + b"\n")
+                with self.assertRaisesRegex(ValueError, "pinned byte count"):
                     livecodebench.cached_shard(cache, REPOSITORY, REVISION, SHARD, pin(payload), fetch=True)
                 self.assertEqual(download.call_count, 1)
 
-    def test_a_download_must_have_the_pinned_byte_count(self):
+    def test_a_download_must_have_the_pinned_byte_count_and_sha256(self):
         payload = fixture_bytes()
         url = livecodebench.shard_url(REPOSITORY, REVISION, SHARD)
         self.assertEqual(url, f"{REPOSITORY}/resolve/{REVISION}/{SHARD}")
@@ -75,6 +80,11 @@ class DatasetTests(unittest.TestCase):
                 with self.subTest(name), self.assertRaisesRegex(ValueError, "pinned byte count"):
                     livecodebench.download_shard(refused, url, {**pin(payload), "bytes": count})
                 self.assertFalse(refused.exists())
+            other = hashlib.sha256(b"other bytes").hexdigest()
+            refused = Path(tmp) / "wrong-sha256.jsonl"
+            with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
+                livecodebench.download_shard(refused, url, {**pin(payload), "sha256": other})
+            self.assertFalse(refused.exists())
             self.assertEqual(sorted(path.name for path in Path(tmp).iterdir()), ["accepted.jsonl"])
 
     def test_without_fetch_a_missing_shard_is_refused(self):

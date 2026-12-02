@@ -16,7 +16,10 @@ run starts the same run as /chungus inside DIR (default: the current directory).
 Without --config it reads $CHUNGUS_CONFIG or DIR/.chungus.json; with no settings file Chungus may edit any file
 and runs no checks. Without --thinking it uses the level a new Pi session would use for the model.
 Each run writes OUTPUT/RUN_ID/ (default OUTPUT: ~/.cache/chungus/runs): events.jsonl, usage.json and
-attempts/initial/candidate/change.patch. The run's outcome, including its directory, is printed as JSON.`;
+attempts/initial/candidate/change.patch. The run's outcome, including its directory, is printed as JSON.
+
+--provider/--model is the fallback; the settings file's models.default and models.roles override it for the run
+or per role.`;
 
 /** Pi's DEFAULT_THINKING_LEVEL (core/defaults), which the package does not export. */
 const PI_DEFAULT_THINKING_LEVEL: ThinkingLevel = "medium";
@@ -41,7 +44,7 @@ export interface CliHost {
 export async function main(args: readonly string[], host: CliHost = {}): Promise<number> {
   const [command, ...rest] = args;
   if (!command || command === "--help" || rest.includes("--help")) { console.log(help); return 0; }
-  if (command !== "run") throw new Error("Unknown command; see --help");
+  if (command !== "run") throw new Error(`Unknown command '${command}'; see --help`);
   const { values } = parseArgs({ args: rest, options: {
     provider: { type: "string" }, model: { type: "string" }, thinking: { type: "string" },
     mode: { type: "string" }, config: { type: "string" }, output: { type: "string" }, repo: { type: "string" },

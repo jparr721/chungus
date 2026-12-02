@@ -1,8 +1,8 @@
 /** Shared receipt accounting for the run budget, live view and final report.
  * A missing measurement is unknown, never zero. Reasoning is part of the
  * provider's output/total accounting, not an extra token charge. */
-export const tokenMetrics = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens", "totalTokens"] as const;
-export type TokenMetric = typeof tokenMetrics[number];
+const tokenMetrics = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens", "totalTokens"] as const;
+type TokenMetric = typeof tokenMetrics[number];
 
 /** USD per million tokens, the unit of Pi's model catalog. */
 export interface PriceRates {
@@ -28,7 +28,7 @@ export function priceTokens(tokens: Readonly<Record<"inputTokens" | "outputToken
     cacheWriteTokens * rates.cacheWrite) / 1e6;
 }
 
-export function asRecord(value: unknown): Record<string, unknown> | undefined {
+function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
