@@ -269,6 +269,7 @@ async function repository(t: TestContext): Promise<{ repo: string; output: strin
 }
 
 const json = (value: unknown) => fauxAssistantMessage(JSON.stringify(value));
+const say = (text: string) => fauxAssistantMessage(text);
 const read = (id: string, path = "src/value.txt") => fauxToolCall("repo_read", { path }, { id });
 const write = (id: string, text: string) => fauxToolCall("repo_write", { path: "src/value.txt", text }, { id });
 
@@ -286,15 +287,15 @@ const modes: readonly { mode: RepositoryMode; config?: Record<string, unknown>; 
     { role: "standard:review-2", reply: toolUse(read("r1")) },
     { role: "standard:review-2", reply: fauxAssistantMessage("The change is correct") },
   ] },
+  // The paper's planning roles have no tools; its workers and finalizer have the file tools.
   { mode: "pi-gvs5h", config: { maxRounds: 1 }, script: () => [
-    { role: "planner", reply: toolUse(fauxToolCall("repo_list", {}, { id: "l1" })) },
-    { role: "planner", reply: json({ plan: "Update the value", tasks: ["Update value"] }) },
-    { role: "brainstormer", reply: toolUse(read("r1")) },
-    { role: "brainstormer", reply: json({ notes: "Only one file holds it" }) },
-    { role: "manager", reply: json({ action: "continue", next: "Update value", tasks: ["Update value"] }) },
-    { role: "worker:1", reply: toolUse(read("r2"), write("w1", "after\n")) },
-    { role: "worker:1", reply: json({ notes: "Updated", summary: "Changed the value" }) },
-    { role: "manager", reply: json({ action: "done", next: "", tasks: [] }) },
+    { role: "primary_plan", reply: say("### PLAN\nUpdate the value.\n### TASKS\n- Update value") },
+    { role: "ideation", reply: say("### NOTES\n- **Value:** only one file holds it\n### NEXT\n- Update value") },
+    { role: "primary_manage", reply: say("### STATUS\ncontinue\n### NEXT\nUpdate value\n### TASKS\n- [todo] Update value") },
+    { role: "worker:1", reply: toolUse(fauxToolCall("repo_list", {}, { id: "l1" })) },
+    { role: "worker:1", reply: toolUse(read("r1"), write("w1", "after\n")) },
+    { role: "worker:1", reply: say("### CODE\n```python\nprint(1)\n```\n### NOTES\n- **Value:** updated\n### NEXT\nnone\n### STATUS\nsolved") },
+    { role: "primary_manage", reply: say("### STATUS\ndone\n### NEXT\n\n### TASKS\n- [done] Update value") },
   ] },
   { mode: "pi-task-driven", script: () => [
     { role: "planner", reply: toolUse(fauxToolCall("repo_list", {}, { id: "l1" })) },

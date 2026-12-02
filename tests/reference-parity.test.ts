@@ -7,7 +7,7 @@ import { runReference } from "../src/reference/index.ts";
 import type { PublicSample, ReferenceCheckpoint, ReferenceReply, SampleResult } from "../src/reference/index.ts";
 import { classify, readText, runGvs5h } from "../src/reference/loop.ts";
 import type { Gvs5hReason } from "../src/reference/loop.ts";
-import { extractPython, extractSubmission, parseBullets, parseSections, sampleFeedback } from "../src/reference/parse.ts";
+import { crop, extractPython, extractSubmission, parseBullets, parseSections, sampleFeedback } from "../src/reference/parse.ts";
 import { buildCodePrompt } from "../src/reference/prompts.ts";
 
 /** The paper's in-memory solution file: a reply's CODE replaces it, and the candidate changed when the code differs. */
@@ -285,6 +285,24 @@ test("uses the upstream section, bullet, worker-code and grader extraction rules
   const response = "<think>```\nignored\n```</think>\n```python\nfirst\n```\n```Python\n last \n```";
   assert.equal(extractPython(response), "first");
   assert.equal(extractSubmission(response), " last ");
+});
+
+test("crop slices by code point like a Python slice, and a slice at either end of a large text never walks all of it", () => {
+  const python = (text: string, start: number, end?: number) => [...text].slice(start, end).join("");
+  const texts = ["", "abc", "a\u{1F600}b\u{1F601}", "\ud800x\udc00\ud83d\ude00\ud83d", "\udc00\ud800\udc00\ud800"];
+  const bounds = [-9, -4, -3, -2, -1, 0, 1, 2, 3, 4, 9];
+  for (const text of texts) for (const start of bounds) {
+    assert.equal(crop(text, start), python(text, start), JSON.stringify([text, start]));
+    for (const end of bounds) assert.equal(crop(text, start, end), python(text, start, end), JSON.stringify([text, start, end]));
+  }
+  // A check's kept output can be 16 MiB; the paper's feedback takes 400 characters from its end.
+  const large = "\u{1F600}" + "x".repeat(16 * 1024 * 1024) + "\u{1F601}".repeat(400);
+  const started = performance.now();
+  for (let round = 0; round < 20; round += 1) {
+    assert.equal(crop(large, -400), "\u{1F601}".repeat(400));
+    assert.equal(crop(large, 0, 3), "\u{1F600}xx");
+  }
+  assert.ok(performance.now() - started < 200, `20 crops of a large text took ${performance.now() - started} ms`);
 });
 
 test("cancellation raised during a role call prevents any later loop effects", async () => {

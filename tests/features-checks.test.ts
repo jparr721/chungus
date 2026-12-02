@@ -108,18 +108,7 @@ test("rollback returns to the exact version the checks passed, even when every c
   assert.equal(await value(), "value=GOOD\n# formatted\n");
 });
 
-test("rollback, pi-gvs5h: a later regression is replaced by the last candidate that passed its checks", {
-  todo: "rollback is enabled only for pi-task-driven and pi-single-budgeted (src/pi/repository.ts:155); pi-gvs5h submits the regression",
-}, async () => {
-  const run = await fixture.run("pi-gvs5h", { checks: true, maxRounds: 2, research: research({ rollback: true }) }, [
-    json({ plan: "Fix, then refactor", tasks: ["Make the check pass", "Refactor"] }), json({ notes: "Consider the value file" }),
-    json({ action: "continue", next: "Make the check pass", tasks: ["Refactor"] }), write("value=GOOD\n"), json({ notes: "", summary: "Passing" }),
-    json({ action: "continue", next: "Refactor", tasks: [] }), write("value=BAD\n"), json({ notes: "", summary: "Refactored" }),
-    json({ action: "continue", next: "Polish", tasks: [] }), json({ notes: "", summary: "Finalized" })]);
-  assert.equal(run.summary.termination, "round_limit", JSON.stringify(run.summary));
-  assert.match(run.patch, /\+value=GOOD/, "pi-gvs5h submitted the failing regression");
-});
-
+test("rollback, pi-gvs5h", { skip: "pi-gvs5h follows the paper; it has no rollback" });
 test("rollback, pi-standard", { skip: "does not apply: pi-standard produces a single candidate, so there is no earlier passing one to return to" });
 
 // --- Finalizer ---------------------------------------------------------------------------------------
@@ -136,26 +125,29 @@ test("finalizer, pi-task-driven: failing checks after every task is done get one
   assert.deepEqual(off.roles, ["planner", "worker:1"]);
 });
 
-const gvs5hRoundLimit = [json({ plan: "Fix the value", tasks: ["Update value file"] }), json({ notes: "Consider the value file" }),
-  json({ action: "continue", next: "Update value file", tasks: [] }), write("value=GOOD\n"), json({ notes: "", summary: "Changed" }),
-  json({ action: "continue", next: "Polish", tasks: [] }), json({ notes: "", summary: "Finalized" })];
+// The paper's replies: plan, ideation, one manager-assigned worker, then a manager that continues past the round limit.
+const manage = (status: "continue" | "done", next = "") => say(`### STATUS\n${status}\n### NEXT\n${next}\n### TASKS\n- [todo] Update value file`);
+const paperWorker = say("### CODE\n```python\nprint(1)\n```\n### NOTES\n- **Value:** changed\n### NEXT\nnone\n### STATUS\nsolved");
+const gvs5hRoundLimit = [say("### PLAN\nFix the value.\n### TASKS\n- Update value file"),
+  say("### NOTES\n- **Value:** consider the value file\n### NEXT\n- Update value file"),
+  manage("continue", "Update value file"), write("value=GOOD\n"), paperWorker, manage("continue", "Polish"), paperWorker];
 
 test("finalizer, pi-gvs5h: GVS5H's own finalizer runs when the manager loop ends without done, with or without checks", async () => {
   const run = await fixture.run("pi-gvs5h", { maxRounds: 1, research: research() }, gvs5hRoundLimit);
   assert.equal(run.summary.termination, "round_limit", JSON.stringify(run.summary));
-  assert.equal(run.roles.at(-1), "finalizer");
+  assert.equal(run.roles.at(-1), "finalize");
 
-  const finished = await fixture.run("pi-gvs5h", { research: research() }, [...gvs5hRoundLimit.slice(0, 5), json({ action: "done", next: "", tasks: [] })]);
+  const checked = await fixture.run("pi-gvs5h", { checks: true, maxRounds: 1, research: research() }, gvs5hRoundLimit);
+  assert.equal(checked.summary.termination, "round_limit", JSON.stringify(checked.summary));
+  assert.equal(checked.roles.at(-1), "finalize");
+
+  const finished = await fixture.run("pi-gvs5h", { research: research() }, [...gvs5hRoundLimit.slice(0, 5), manage("done")]);
   assert.equal(finished.summary.termination, "manager_done_unverified", JSON.stringify(finished.summary));
-  assert.ok(!finished.roles.includes("finalizer"), "a manager that reports done skips the finalizer");
+  assert.ok(!finished.roles.includes("finalize"), "a manager that reports done skips the finalizer");
 });
 
 test("finalizer, pi-gvs5h: scheduler.finalizer false skips the finalizer", {
-  todo: "pi-gvs5h never reads research.scheduler; its finalizer always runs when the manager loop breaks (src/pi/repository.ts:156,428)",
-}, async () => {
-  const run = await fixture.run("pi-gvs5h", { maxRounds: 1, research: research({ scheduler: { finalizer: false } }) }, gvs5hRoundLimit);
-  assert.equal(run.result.state, "completed", JSON.stringify(run.summary));
-  assert.ok(!run.roles.includes("finalizer"), `roles: ${run.roles.join(", ")}`);
+  skip: "pi-gvs5h follows the paper; its finalizer runs whenever the manager loop ends without done",
 });
 
 test("finalizer, pi-standard", { skip: "does not apply: pi-standard is one session with no finalizer; repair rounds are pi-single-budgeted" });

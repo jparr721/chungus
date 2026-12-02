@@ -58,18 +58,20 @@ test("a role without tools sees exactly its system prompt; temperature reaches t
   assert.deepEqual(receipts.map(({ requestedTemperature }) => requestedTemperature), [0.3], "every request receipt records the requested temperature");
 });
 
-test("without a temperature none is sent; a role with tools keeps the repository instructions", async (t) => {
+test("without a temperature none is sent; a role with tools sees exactly its system prompt and the project's instructions", async (t) => {
   const { faux, pi, output } = await setup(t);
   const seen: { context: Context; options: SimpleStreamOptions | undefined }[] = [];
   faux.setResponses([(context, options) => { seen.push({ context, options }); return fauxAssistantMessage("done"); }]);
   const tools = [noopTool];
   const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner(pi, context)({ role: "standard", cwd: output, prompt: "Go", instructions: [], tools, signal: context.signal }));
+    createPiRoleRunner(pi, context)({ role: "standard", cwd: output, prompt: "Go", systemPrompt: "Edit.", instructions: ["Project note."],
+      tools, signal: context.signal }));
   const outcome = await run.result;
   assert.equal(outcome.state, "completed", JSON.stringify(outcome.summary));
   assert.deepEqual(outcome.summary, { text: "done", stopReason: "stop" });
   assert.equal(seen[0]!.options && "temperature" in seen[0]!.options, false);
-  assert.match(systemText(seen[0]!.context), /Use the supplied repository tools and checkout-relative paths/);
+  // What a mode tells a role about its tools is part of the system prompt the mode gives it; the runner adds nothing.
+  assert.equal(systemText(seen[0]!.context), "Edit.\n\nProject note.");
   const { session, receipts } = await recorded(outcome.directory);
   assert.equal("temperature" in session, false, "no temperature requested, none recorded");
   assert.equal(receipts.length, 1);

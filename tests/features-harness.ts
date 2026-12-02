@@ -45,6 +45,8 @@ export interface RunOptions {
   /** The check also formats src/value.txt on every run, as a formatter does: it rewrites the file to end in "# formatted". */
   readonly checkFormats?: boolean;
   readonly maxRounds?: number;
+  /** false: the roles run on a model Pi does not mark as reasoning (thinking off). Default: one it does. */
+  readonly reasoning?: boolean;
   readonly score?: Scorer;
   /** More settings (for example roles and replyFile), spread over the fixture's own; repo merges field by field. */
   readonly settings?: Record<string, unknown>;
@@ -95,7 +97,7 @@ export async function featureFixture() {
   const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
     allowModelNetwork: false, refreshOnCreate: false });
   const cost = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 };
-  const faux = fauxProvider({ provider: CHAT, models: [{ id: "main", reasoning: true, cost }] });
+  const faux = fauxProvider({ provider: CHAT, models: [{ id: "main", reasoning: true, cost }, { id: "plain", reasoning: false, cost }] });
   runtime.registerNativeProvider(faux.provider);
   let scorer: Scorer = () => 0;
   const decisions: Decision[] = [];
@@ -111,6 +113,7 @@ export async function featureFixture() {
     } } } }));
   const registry = new ModelRegistry(runtime);
   const host = createPiSession(registry, registry.find(CHAT, "main")!, "medium");
+  const plain = createPiSession(registry, registry.find(CHAT, "plain")!, "off");
 
   const source = join(root, "source");
   await mkdir(join(source, "src"), { recursive: true });
@@ -158,7 +161,7 @@ process.exitCode = pass ? 0 : 1;
         ...(options.checkWrites ? ["--write"] : []), ...(options.checkFormats ? ["--format"] : [])] }] } : {}), ...repo as object | undefined },
       ...(options.maxRounds === undefined ? {} : { maxRounds: options.maxRounds }),
       ...(options.research === undefined ? {} : { research: options.research }), ...settings });
-    const handle = await startRepository(mode, config, { repo: source, task: TASK, pi: host });
+    const handle = await startRepository(mode, config, { repo: source, task: TASK, pi: options.reasoning === false ? plain : host });
     const result = await handle.result;
     const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).trim().split("\n")
       .map((line) => JSON.parse(line) as Event);

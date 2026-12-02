@@ -1,5 +1,5 @@
 {
-  "description": "GVS5H v2 protocol from codebase/v2-current/escalation at the commit pinned in reference/manifest.json: prompts, temperatures, limits, task strings and feedback text. tests/reference-parity.test.ts checks the limits against upstream's defaults and the text and temperatures through replayed upstream runs. It does not check feedback.crop or roles.*.writes.",
+  "description": "GVS5H v2 protocol from codebase/v2-current/escalation at the commit pinned in reference/manifest.json: prompts, temperatures, limits, task strings and feedback text. tests/reference-parity.test.ts checks the limits against upstream's defaults and the text and temperatures through replayed upstream runs. It does not check feedback.crop, feedback.failedCheck (a Chungus addition) or roles.*.writes.",
   "maxRounds": 10,
   "maxTasks": 12,
   "maxPlanChars": 4000,
@@ -75,6 +75,8 @@
   "feedback": {
     "crop": { "input": 600, "expected": 400, "got": 400 },
     "passed": "[SAMPLE TESTS: PASSED all {total} public samples -- the solution looks correct.] ",
-    "failed": "[SAMPLE TESTS: FAILED -- passed {passed}/{total}. The current solution is WRONG. First failing case: input={input} expected={expected} got={got}. Fix the bug or, if this approach keeps failing, switch to a DIFFERENT approach.] "
+    "failed": "[SAMPLE TESTS: FAILED -- passed {passed}/{total}. The current solution is WRONG. First failing case: input={input} expected={expected} got={got}. Fix the bug or, if this approach keeps failing, switch to a DIFFERENT approach.] ",
+    "failedCheck": "[CHECKS: FAILED -- passed {passed}/{total}. The current solution is WRONG. First failing check: {check}. Its output ends: {got}. Fix the bug or, if this approach keeps failing, switch to a DIFFERENT approach.] ",
+    "failedCheckNote": "failedCheck is a Chungus addition for repository checks without a stdout comparison; it is not from the paper."
   }
 }
