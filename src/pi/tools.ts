@@ -146,7 +146,7 @@ export function repositoryTools(workspace: RepositoryWorkspace, writable: boolea
       } }),
   );
   if (checkIds.length) definitions.push(defineTool({ name: "repo_check", label: "Run declared check",
-    description: `Run a configured check in isolation. IDs: ${checkIds.join(", ")}`,
+    description: `Run a configured check in the project folder. IDs: ${checkIds.join(", ")}`,
     parameters: Type.Object({ id: Type.String() }), executionMode: "sequential", async execute(_id, { id }, signal) {
       admit(); return result(JSON.stringify(await check(id, signal)));
     } }));
