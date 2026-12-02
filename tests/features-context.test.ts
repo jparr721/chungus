@@ -103,14 +103,6 @@ test("compaction mask, pi-task-driven: old large tool outputs are masked before 
   assert.ok(run.of("context_compaction").some(({ compacted }) => (compacted as string[]).length === 2));
 });
 
-test("compaction mask, pi-standard: old large tool outputs are masked", {
-  todo: "pi-standard never applies research.context: context management is limited to roles other than \"standard\" (src/pi/repository.ts:156,323)",
-}, async () => {
-  const run = await fixture.run("pi-standard", { research: masking }, [...readingSteps, say("Done")]);
-  assert.equal(run.result.state, "completed", JSON.stringify(run.summary));
-  assert.ok(isMasked(observations(run.last("standard"))[0]), "the oldest large observation reached the model unmasked");
-});
-
 test("compaction mask, pi-gvs5h: old large tool outputs are masked", { skip: "pi-gvs5h follows the paper; research.context does not apply" });
 
 test("compaction mask, pi-task-driven routed to its standard role: old large tool outputs are masked", {
@@ -189,14 +181,6 @@ test("retrieval, pi-task-driven: an earlier note that is no longer current is re
   assert.match(run.prompt("worker:3")!, /quokka findings/);
   const selection = run.of("context_selection").find(({ role }) => role === "worker:3");
   assert.ok((selection?.retrieved as string[]).length > 0);
-});
-
-test("retrieval, pi-standard: the context_retrieve tool is offered", {
-  todo: "pi-standard never applies research.context, so the retrieval tool is never offered (src/pi/repository.ts:323,340)",
-}, async () => {
-  const run = await fixture.run("pi-standard", { research: retrieving }, [...readingSteps, say("Done")]);
-  assert.equal(run.result.state, "completed", JSON.stringify(run.summary));
-  assert.ok(run.requests[0]?.tools.includes("context_retrieve"), `offered tools: ${run.requests[0]?.tools.join(", ")}`);
 });
 
 test("retrieval, pi-gvs5h: the context_retrieve tool is offered", { skip: "pi-gvs5h follows the paper; research.context does not apply" });

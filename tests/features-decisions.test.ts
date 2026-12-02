@@ -66,14 +66,6 @@ test("threshold, effort: when the best level scores below the threshold a role k
   assert.ok(run.of("reasoning_effort").every(({ fallback }) => fallback === true));
 });
 
-test("effort, pi-standard: the standard role runs at the thinking level the decision model picks", {
-  todo: "pi-standard builds no decision model and effort is limited to roles other than \"standard\" (src/pi/repository.ts:95,354)",
-}, async () => {
-  const run = await fixture.run("pi-standard", { research: adaptive, score: high }, [write("value=GOOD\n"), say("Done")]);
-  assert.equal(run.result.state, "completed", JSON.stringify(run.summary));
-  assert.deepEqual(run.levels("standard"), ["high", "high"]);
-});
-
 test("effort, pi-gvs5h: each role runs at the thinking level the decision model picks", {
   skip: "pi-gvs5h follows the paper; it builds no decision model and research.scheduler does not apply",
 });
