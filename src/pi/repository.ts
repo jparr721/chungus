@@ -134,7 +134,9 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   let baselineDigest: string | undefined;
   let evidence: readonly RepoCheckResult[] = [];
   let checkedDigest: string | undefined;
-  let lastPublicValidDigest: string | undefined;
+  /** The last candidate whose checks passed, exactly as they judged it: rollback returns to its version, even when a
+   * check then rewrote a file the role changed. */
+  let lastPublicValid: Awaited<ReturnType<typeof workspace.patch>> | undefined;
   let slotToolCalls = 0;
   let lastModelReply: { role: string; replySha256: string } | undefined;
 
@@ -193,23 +195,22 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
         ? baseline : await runChecks("candidate", candidate.digest);
       checkedDigest = candidate.digest;
     }
-    if (candidate.files.length && gateStatus(evidence) === "pass" && lastPublicValidDigest !== candidate.digest) {
-      if (rollbackEnabled) await workspace.checkpoint();
+    if (candidate.files.length && gateStatus(evidence) === "pass" && lastPublicValid?.digest !== candidate.digest) {
       await atomicWrite(join(candidateDirectory, "last-public-valid.json"), JSON.stringify({
         candidateSha256: candidate.digest, changedFiles: candidate.files,
       }, null, 2) + "\n");
-      lastPublicValidDigest = candidate.digest;
+      lastPublicValid = candidate;
       context.store.event("repository_candidate_promoted", { candidateSha256: candidate.digest });
     }
   }
 
   async function restorePublicValid(): Promise<boolean> {
-    const from = committed?.digest, target = lastPublicValidDigest;
-    if (!rollbackEnabled || !from || !target || from === target || checkedDigest !== from || gateStatus(evidence) !== "fail") return false;
+    const from = committed?.digest, target = lastPublicValid;
+    if (!rollbackEnabled || !from || !target || from === target.digest || checkedDigest !== from || gateStatus(evidence) !== "fail") return false;
     context.signal.throwIfAborted();
-    await workspace.restoreCheckpoint();
-    await checkCandidate("rollback", target);
-    context.store.event("repository_candidate_restored", { fromCandidateSha256: from, candidateSha256: target, verification: gateStatus(evidence) });
+    await workspace.restoreCheckpoint(target.version);
+    await checkCandidate("rollback", target.digest);
+    context.store.event("repository_candidate_restored", { fromCandidateSha256: from, candidateSha256: target.digest, verification: gateStatus(evidence) });
     return true;
   }
 
@@ -445,16 +446,16 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
     if (!isBudgetStop(error, context.signal)) throw error;
     const message = error instanceof Error ? error.message : "Budget exhausted";
     // All arms submit their last settled candidate. The optional rollback policy may select an earlier public-valid revision.
-    if (rollbackEnabled && lastPublicValidDigest && lastPublicValidDigest !== (partial ?? committed)?.digest) {
-      const patch = await readFile(join(candidateDirectory, "revisions", lastPublicValidDigest + ".patch"), "utf8");
-      if (sha256(patch) !== lastPublicValidDigest) throw new Error("Public-valid checkpoint hash mismatch");
+    if (rollbackEnabled && lastPublicValid && lastPublicValid.digest !== (partial ?? committed)?.digest) {
+      const patch = await readFile(join(candidateDirectory, "revisions", lastPublicValid.digest + ".patch"), "utf8");
+      if (sha256(patch) !== lastPublicValid.digest) throw new Error("Public-valid checkpoint hash mismatch");
       const last = JSON.parse(await readFile(join(candidateDirectory, "last-public-valid.json"), "utf8")) as {
         candidateSha256: string; changedFiles: string[];
       };
-      if (last.candidateSha256 !== lastPublicValidDigest) throw new Error("Public-valid checkpoint identity mismatch");
+      if (last.candidateSha256 !== lastPublicValid.digest) throw new Error("Public-valid checkpoint identity mismatch");
       await atomicWrite(join(candidateDirectory, "change.patch"), patch);
-      context.store.event("repository_checkpoint_exported", { candidateSha256: lastPublicValidDigest, reason: "budget_exhausted", historical: true });
-      throw new BudgetExhausted(message, { candidateSha256: lastPublicValidDigest, changedFiles: last.changedFiles, verification: "pass" });
+      context.store.event("repository_checkpoint_exported", { candidateSha256: lastPublicValid.digest, reason: "budget_exhausted", historical: true });
+      throw new BudgetExhausted(message, { candidateSha256: lastPublicValid.digest, changedFiles: last.changedFiles, verification: "pass" });
     }
     const candidate = partial ?? committed;
     if (candidate?.files.length) {

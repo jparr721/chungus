@@ -111,13 +111,13 @@ test("a file the repository tracks stays part of every version even when an igno
   const before = await gitDirectory(source);
   const workspace = await openRepository(await resolveRepository(source), store);
   assert.deepEqual(visible(await workspace.list()), [".gitignore", "fixtures/kept.log", "src/value.txt", "vendor/patched.js"]);
-  await workspace.checkpoint();
+  const start = await workspace.patch();
   await workspace.write("fixtures/kept.log", "edited\n");
   await workspace.remove("vendor/patched.js");
   const patch = await workspace.patch();
   assert.deepEqual(patch.files, ["fixtures/kept.log", "vendor/patched.js"]);
   assert.match(patch.text, /-tracked log\n\+edited\n/);
-  await workspace.restoreCheckpoint();
+  await workspace.restoreCheckpoint(start.version);
   assert.equal(await readFile(join(source, "vendor", "patched.js"), "utf8"), "tracked vendor file\n");
   assert.deepEqual((await workspace.patch()).files, []);
   assert.deepEqual(await gitDirectory(source), before);

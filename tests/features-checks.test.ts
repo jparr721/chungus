@@ -1,7 +1,7 @@
 // Rollback, the finalizer's repair and early stopping all act on public check results. These tests run
 // one repository check, a script in the fixture folder (no Docker): it passes when src/value.txt says GOOD.
 import assert from "node:assert/strict";
-import { readdir } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { featureFixture, json, judge, research, say, write } from "./features-harness.ts";
@@ -80,6 +80,31 @@ test("rollback: files a check writes are never part of a candidate, so they neve
   assert.deepEqual(patchFiles(single.patch), ["src/value.txt"]);
   assert.match(single.patch, /\+value=GOOD/);
   assert.deepEqual(await checkWritten(), { src: 4, reports: 4 });
+});
+
+test("rollback returns to the exact version the checks passed, even when every check run rewrites the role's file", async () => {
+  const value = () => readFile(join(fixture.source, "src", "value.txt"), "utf8");
+  const single = await fixture.run("pi-single-budgeted", { checks: true, checkFormats: true, research: research({ rollback: true }) },
+    [write("value=GOOD\n"), say("Done"), write("value=BAD\n"), say("Reviewed"), say("Nothing else to change"), say("Still nothing")]);
+  assert.equal(single.summary.termination, "single_budgeted_rolled_back", JSON.stringify(single.summary));
+  // The formatter's rewrite of the review's file is part of the next version, so the first repair sees a new candidate.
+  assert.deepEqual(single.roles, ["standard", "standard:review-2", "standard:repair-3", "standard:repair-4"]);
+  assert.equal(single.unused, 0);
+  const candidates = single.of("repository_candidate");
+  assert.deepEqual(candidates.map(({ role }) => role), ["standard", "standard:review-2", "standard:repair-3", "rollback"]);
+  assert.equal(candidates[3]!.candidateSha256, candidates[0]!.candidateSha256);
+  assert.match(single.patch, /\+value=GOOD\n/);
+  assert.doesNotMatch(single.patch, /formatted/, "the patch is the version the checks passed, before the formatter ran");
+  assert.equal(await value(), "value=GOOD\n# formatted\n", "the rollback's own check run formatted the file again");
+
+  const run = await fixture.run("pi-task-driven", { checks: true, checkFormats: true,
+    research: research({ rollback: true, scheduler: { finalizer: false } }) }, regression);
+  assert.equal(run.summary.termination, "rolled_back", JSON.stringify(run.summary));
+  assert.equal(run.summary.verification, "pass");
+  assert.equal(run.of("repository_candidate_restored").length, 1);
+  assert.match(run.patch, /\+value=GOOD\n/);
+  assert.doesNotMatch(run.patch, /formatted/);
+  assert.equal(await value(), "value=GOOD\n# formatted\n");
 });
 
 test("rollback, pi-gvs5h: a later regression is replaced by the last candidate that passed its checks", {

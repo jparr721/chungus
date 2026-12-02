@@ -36,12 +36,11 @@ export interface RepositoryWorkspace {
   list(path?: string): Promise<readonly string[]>;
   write(path: string, text: string): Promise<void>;
   remove(path: string): Promise<void>;
-  /** Record the current version. */
-  checkpoint(): Promise<void>;
-  /** Put the paths written or removed through this workspace back as the recorded version has them; nothing else changes. */
-  restoreCheckpoint(): Promise<void>;
-  /** The diff from the folder as Chungus found it to the current version. */
-  patch(): Promise<{ readonly text: string; readonly digest: string; readonly files: readonly string[] }>;
+  /** Put the paths written or removed through this workspace back as `version`, one a patch was taken from, has them;
+   * nothing else in the folder changes. */
+  restoreCheckpoint(version: string): Promise<void>;
+  /** The diff from the folder as Chungus found it to the current version, which it names so rollback can return to it. */
+  patch(): Promise<{ readonly text: string; readonly digest: string; readonly files: readonly string[]; readonly version: string }>;
 }
 
 type FileMode = "100644" | "100755";
@@ -353,26 +352,25 @@ export async function openRepository(
   await mkdir(gitDir, { mode: 0o700 });
   let record: VersionRecord;
   let latest: Snapshot | undefined;
-  let saved: string | undefined;
   /** Files committed at HEAD that an ignore rule matches. They are part of the project, so versions keep them. */
   let tracked: readonly string[] = [];
 
   async function snapshot(): Promise<Snapshot> {
     // Indexing errors (an unreadable file, a nested repository with no commit) leave that path out, as Git would.
     await record.run(["add", "--all", "--ignore-errors"], { accept: [1] });
-    let current = await recorded();
+    let folder = await recorded();
     const returning: string[] = [];
     for (const path of tracked) {
-      if (current.entries.has(path)) continue;
+      if (folder.entries.has(path)) continue;
       const found = await locate(path);
       if (found?.stat.isFile() || found?.stat.isSymbolicLink()) returning.push(path);
     }
     if (returning.length) {
       await record.run(["add", "--force", "--ignore-errors", "--pathspec-from-file=-", "--pathspec-file-nul"],
         { input: Buffer.from(returning.join("\0") + "\0"), accept: [1], literal: true });
-      current = await recorded();
+      folder = await recorded();
     }
-    return current;
+    return folder;
   }
 
   async function recorded(): Promise<Snapshot> {
@@ -629,17 +627,10 @@ export async function openRepository(
       const name = access.writable(path);
       await serial(() => removeFile(name));
     },
-    async checkpoint() {
+    async restoreCheckpoint(version) {
       await serial(async () => {
-        saved = await current();
-      });
-    },
-    async restoreCheckpoint() {
-      await serial(async () => {
-        if (!saved) throw new Error("No repository checkpoint to restore");
-        const target = saved;
         // Versions differ only in the paths in changed, so nothing else in the folder is touched.
-        const changes = await difference(await current(), target);
+        const changes = await difference(await current(), version);
         for (const change of changes) {
           access.writable(change.path);
           if ([change.from, change.to].some((mode) => mode !== ABSENT && !regularMode(mode))) throw new Error(IMMUTABLE);
@@ -650,7 +641,7 @@ export async function openRepository(
           if (!regularMode(change.to)) continue;
           await store(await place(change.path, true), await record.run(["cat-file", "blob", change.toOid]), change.to);
         }
-        if (await current() !== target) throw new Error("Rollback did not restore the recorded version");
+        if (await current() !== version) throw new Error("Rollback did not restore the recorded version");
       });
     },
     async patch() {
@@ -658,7 +649,7 @@ export async function openRepository(
         const tree = await current();
         const changes = await difference(start, tree);
         const files = changes.map(({ path }) => path).sort();
-        if (!files.length) return { text: "", digest: createHash("sha256").digest("hex"), files };
+        if (!files.length) return { text: "", digest: createHash("sha256").digest("hex"), files, version: tree };
         const binaryPaths: string[] = [];
         for (const { path, from, to, fromOid, toOid } of changes) {
           if ((regularMode(from) && await binaryBlob(fromOid)) || (regularMode(to) && await binaryBlob(toOid))) binaryPaths.push(path);
@@ -676,7 +667,7 @@ export async function openRepository(
         } finally {
           await rm(proof, { force: true });
         }
-        return { text: text(bytes), digest: createHash("sha256").update(bytes).digest("hex"), files };
+        return { text: text(bytes), digest: createHash("sha256").update(bytes).digest("hex"), files, version: tree };
       });
     },
   };
