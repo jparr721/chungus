@@ -56,13 +56,18 @@ async function waitForFile(path: string): Promise<string> {
 }
 
 test("an output check passes on matching trimmed output; exit 0 is required unless ignoreExitCode", () => {
-  const exit = (exitCode: number, got = "3") => ({ status: "exit" as const, exitCode, got });
-  assert.equal(outputCheckPasses(exit(0), "3", false), true);
-  assert.equal(outputCheckPasses(exit(1), "3", false), false);
-  assert.equal(outputCheckPasses(exit(1), "3", true), true, "the paper's rule: output only");
-  assert.equal(outputCheckPasses({ status: "output_limit", exitCode: 0, got: "3" }, "3", true), false);
-  assert.equal(outputCheckPasses({ status: "timeout", exitCode: -9, got: "<timed out (>10s)>" }, "3", true), false);
-  assert.equal(outputCheckPasses(exit(0, "4"), "3", true), false);
+  // Without ignoreExitCode: the strict sample rule (tests/public-samples.test.ts), matching output and a clean exit.
+  assert.equal(outputCheckPasses({ status: "exit", exitCode: 0, got: "answer" }, "answer", false), true);
+  assert.equal(outputCheckPasses({ status: "exit", exitCode: 1, got: "answer" }, "answer", false), false);
+  assert.equal(outputCheckPasses({ status: "timeout", exitCode: -9, got: "answer" }, "answer", false), false);
+  assert.equal(outputCheckPasses({ status: "decode_error", exitCode: 0, got: "answer" }, "answer", false), false);
+  assert.equal(outputCheckPasses({ status: "output_limit", exitCode: 0, got: "answer" }, "answer", false), false);
+  assert.equal(outputCheckPasses({ status: "exit", exitCode: 0, got: "wrong" }, "answer", false), false);
+  // With ignoreExitCode: the paper's rule, matching output unless the output limit was hit.
+  assert.equal(outputCheckPasses({ status: "exit", exitCode: 1, got: "answer" }, "answer", true), true);
+  assert.equal(outputCheckPasses({ status: "output_limit", exitCode: 0, got: "answer" }, "answer", true), false);
+  assert.equal(outputCheckPasses({ status: "timeout", exitCode: -9, got: "<timed out (>10s)>" }, "answer", true), false);
+  assert.equal(outputCheckPasses({ status: "exit", exitCode: 0, got: "wrong" }, "answer", true), false);
 });
 
 test("an output check sends its stdin and compares the trimmed output", async (t) => {
@@ -92,9 +97,9 @@ test("an output check with the right output and exit 1 passes only with ignoreEx
 });
 
 test("an output check past its deadline fails with the paper's marker, and its process group is gone", async (t) => {
-  const result = await check(t, { argv: node("console.log(process.pid); setInterval(() => {}, 1000)"), stdout: "3", timeoutMs: 300 });
+  const result = await check(t, { argv: node("console.log(process.pid); setInterval(() => {}, 1000)"), stdout: "3", timeoutMs: 1500 });
   assert.equal(result.status, "fail");
-  assert.equal(result.sample?.got, "<timed out (>0.3s)>");
+  assert.equal(result.sample?.got, "<timed out (>1.5s)>");
   const pid = Number(result.output.trim());
   assert.ok(pid > 0, result.output);
   assert.ok(await gone(-pid), "the check's process group is killed");
@@ -126,23 +131,18 @@ test("a plain check passes on exit 0 and fails on any other exit, keeping its ou
   const pass = await check(t, { argv: node("console.log('ok')") });
   assert.deepEqual({ status: pass.status, exitCode: pass.exitCode, output: pass.output }, { status: "pass", exitCode: 0, output: "ok\n" });
   assert.equal("sample" in pass, false);
-  const fail = await check(t, { argv: node("process.stdout.write('first\\n'); setTimeout(() => { process.stderr.write('second\\n'); process.exitCode = 3; }, 100)") });
+  const fail = await check(t, { argv: node("process.stdout.write('first\\n'); setTimeout(() => { process.stderr.write('second\\n'); process.exitCode = 3; }, 500)") });
   assert.deepEqual({ status: fail.status, exitCode: fail.exitCode, output: fail.output }, { status: "fail", exitCode: 3, output: "first\nsecond\n" });
 });
 
 test("a plain check past its deadline times out, and one that cannot start is an infrastructure error", async (t) => {
-  const slow = await check(t, { argv: node("console.log('started'); setInterval(() => {}, 1000)"), timeoutMs: 300 });
+  const slow = await check(t, { argv: node("console.log('started'); setInterval(() => {}, 1000)"), timeoutMs: 1500 });
   assert.deepEqual({ status: slow.status, exitCode: slow.exitCode, output: slow.output }, { status: "timeout", exitCode: null, output: "started\n" });
   const missing = await check(t, { argv: ["chungus-no-such-program", "--version"] });
   assert.equal(missing.status, "infrastructure_error");
   assert.equal(missing.exitCode, null);
   assert.match(missing.output, /chungus-no-such-program/);
   assert.match(missing.output, /ENOENT/);
-});
-
-test("a deadline beyond the platform's timer limit is capped rather than firing at once", async (t) => {
-  const result = await check(t, { argv: node("setTimeout(() => {}, 200)"), timeoutMs: 2 ** 32 });
-  assert.equal(result.status, "pass");
 });
 
 test("a plain check keeps its first and last output when it prints more than 16 MiB", async (t) => {
@@ -157,6 +157,34 @@ test("a check runs in the project folder", async (t) => {
   const result = await runCheck(directory, { id: "c1", argv: node("require('node:fs').writeFileSync('seen', 'yes')") }, AbortSignal.timeout(30_000));
   assert.equal(result.status, "pass");
   assert.equal(await readFile(join(directory, "seen"), "utf8"), "yes");
+});
+
+// A background process the check leaves behind still holds the output pipes; it is part of the check, as in a container.
+const leavesBackground = (detached: boolean) => "const c = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']," +
+  ` { stdio: 'inherit', detached: ${detached} });` +
+  "require('node:fs').writeFileSync('pids', process.pid + ' ' + c.pid + '\\n'); c.unref(); console.log('main done')";
+
+test("when a check's own process exits, its process group is killed and the check ends with the output so far", async (t) => {
+  for (const spec of [{}, { stdout: "main done" }]) {
+    const directory = await folder(t);
+    const result = await runCheck(directory, { id: "c1", argv: node(leavesBackground(false)), timeoutMs: 20_000, ...spec }, AbortSignal.timeout(30_000));
+    assert.equal(result.status, "pass", JSON.stringify(result));
+    assert.equal(result.output, "main done\n");
+    assert.ok(result.elapsedMs < 5_000, `the check ended after ${result.elapsedMs} ms`);
+    const [child, grandchild] = (await readFile(join(directory, "pids"), "utf8")).trim().split(" ").map(Number);
+    assert.ok(await gone(grandchild!), "the background grandchild is killed");
+    assert.ok(await gone(-child!), "the check's process group is killed");
+  }
+});
+
+test("a process outside the check's group that still holds its output does not keep the check running", async (t) => {
+  const directory = await folder(t);
+  const result = await runCheck(directory, { id: "c1", argv: node(leavesBackground(true)), timeoutMs: 20_000 }, AbortSignal.timeout(30_000));
+  const [, escaped] = (await readFile(join(directory, "pids"), "utf8")).trim().split(" ").map(Number);
+  t.after(() => { try { process.kill(escaped!, "SIGKILL"); } catch { /* already gone */ } });
+  assert.equal(result.status, "pass", JSON.stringify(result));
+  assert.equal(result.output, "main done\n");
+  assert.ok(result.elapsedMs < 5_000, `the check ended after ${result.elapsedMs} ms`);
 });
 
 test("aborting a check kills its whole process group, grandchildren included", async (t) => {

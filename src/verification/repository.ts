@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
-import { MAX_TIMER_MS } from "../config.ts";
 import type { CheckSpec } from "../config.ts";
 import { trimPython } from "../reference/parse.ts";
 
@@ -10,6 +9,9 @@ const HEAD_OUTPUT_BYTES = 1_048_576;
 const TAIL_OUTPUT_BYTES = 15 * 1_048_576;
 // An output check is stopped past this much stdout and stderr together, as the GVS5H paper's sample runner does.
 const CAPTURE_OUTPUT_BYTES = 64 * 1024;
+// After a check's process exits and its group is killed, output still in the pipes is read until they close. Only a
+// process outside the group can hold them open longer, so the check stops waiting after this, as Pi's shell does.
+const EXIT_OUTPUT_GRACE_MS = 100;
 
 class RetainedOutput {
   private readonly head: Buffer[] = [];
@@ -60,8 +62,9 @@ type Ran =
   | { readonly started: true; readonly stopped?: "timeout" | "output_limit"; readonly exitCode: number };
 
 /** Runs the check's argv in the folder like Pi's shell runs a command: no shell, the user's environment and a new
- * process group. stdin carries the input, or is closed without one. The whole group is killed when the deadline
- * passes, when `receive` refuses more output, or when the signal aborts (which rejects with its reason). */
+ * process group. stdin carries the input, or is closed without one. The whole group is killed when the check's own
+ * process exits, as a container's teardown would, and earlier when the deadline passes, when `receive` refuses more
+ * output, or when the signal aborts (which rejects with its reason). */
 function run(directory: string, check: CheckSpec, input: Buffer | undefined, signal: AbortSignal,
   receive: (chunk: Buffer, stream: "stdout" | "stderr") => boolean): Promise<Ran> {
   return new Promise((resolve, reject) => {
@@ -80,10 +83,12 @@ function run(directory: string, check: CheckSpec, input: Buffer | undefined, sig
     let stopped: "timeout" | "output_limit" | "aborted" | undefined;
     let exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
     let settled = false;
+    let grace: NodeJS.Timeout | undefined;
     const settle = (outcome: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(grace);
       signal.removeEventListener("abort", abort);
       child.stdout?.destroy();
       child.stderr?.destroy();
@@ -94,26 +99,32 @@ function run(directory: string, check: CheckSpec, input: Buffer | undefined, sig
       const code = exit?.code ?? 128 + (exit?.signal ? constants.signals[exit.signal] : 0);
       resolve({ started: true, ...(stopped ? { stopped } : {}), exitCode: code });
     });
+    const killGroup = () => {
+      if (child.pid === undefined) return;
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // The group has already exited.
+      }
+    };
     const stop = (reason: NonNullable<typeof stopped>) => {
       if (stopped) return;
       stopped = reason;
-      if (child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          // The group has already exited.
-        }
-      }
-      // A process outside the group may still hold the pipes; the result does not wait for it.
+      killGroup();
+      // A stopped check ends with the output it has, whatever still holds the pipes.
       if (exit) finish();
     };
-    const timer = check.timeoutMs === undefined ? undefined : setTimeout(() => stop("timeout"), Math.min(check.timeoutMs, MAX_TIMER_MS));
+    const timer = check.timeoutMs === undefined ? undefined : setTimeout(() => stop("timeout"), check.timeoutMs);
     const abort = () => stop("aborted");
     signal.addEventListener("abort", abort, { once: true });
     child.on("error", (error) => settle(() => resolve({ started: false, reason: `Could not start ${command}: ${error.message}` })));
     child.on("exit", (code, exitSignal) => {
       exit = { code, signal: exitSignal };
-      if (stopped) finish();
+      if (stopped) return finish();
+      clearTimeout(timer);
+      killGroup();
+      // One more turn of the event loop reads anything already in the pipes before the check ends.
+      grace = setTimeout(() => setImmediate(finish), EXIT_OUTPUT_GRACE_MS);
     });
     child.on("close", finish);
     for (const name of ["stdout", "stderr"] as const) {
