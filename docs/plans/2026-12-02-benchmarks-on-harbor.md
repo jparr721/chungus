@@ -917,7 +917,7 @@ class FingerprintTest(unittest.TestCase):
             self.assertNotEqual(harbor_benchmark.implementation_identity(root), before, "built data files count")
         self.assertEqual(harbor_benchmark.runner_sources(), sorted(
             p for p in harbor_benchmark.BENCHMARK.glob("*.py") if not p.name.startswith("test_")))
-        self.assertFalse((harbor_benchmark.BENCHMARK / "run_swe_rebench_controls.py").exists(), "one controls runner")
+        self.assertEqual([p.name for p in harbor_benchmark.runner_sources() if "controls" in p.name], [], "one controls runner")
 
     def test_tree_digest_has_no_size_limit(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -955,7 +955,7 @@ def implementation_identity(root):
     """Every built Chungus file, its lockfile, the runner's sources and the installed Harbor. Resume needs the same."""
     if not (root / "dist/src/cli.js").is_file():
         raise ValueError("Build Chungus first (npm run build)")
-    files = sorted(path for path in (root / "dist/src").rglob("*") if path.is_file())
+    files = sorted(path for path in (root / "dist/src").rglob("*") if path.is_file() and not path.name.startswith("."))
     entries = [[p.relative_to(root).as_posix(), file_sha256(p)] for p in files]
     entries += [[name, file_sha256(root / name)] for name in ("package.json", "bun.lock")]
     entries += [[p.relative_to(BENCHMARK).as_posix(), file_sha256(p)] for p in runner_sources()]
@@ -1001,6 +1001,8 @@ In `extensions/index.ts`, the router uses generic command words (Q7, answered (a
 `startFullBenchmark(args, ctx, { controlsOnly })`:
 - With `controlsOnly`, it asks "Run the official no-model controls?" with `${plan.tasks} tasks × 2 controls` and the note "Resume continues this run with paid trials".
 - It passes `controlsOnly` through to `startNativeHarborBenchmark`.
+- With `controlsOnly`, it resolves the selection with `{ keys: false }`. Prepare and the controls need only the model, thinking level, hosts and the key variable names, and API keys go only to the live phase. So `controls` works without a Pi login (review finding; test: `controls` with a provider that has no key starts and requests no key).
+- The run is recorded with `kind: "benchmark"`, or `"benchmark-controls"` for a controls-only run, replacing `"swe-rebench-benchmark"`.
 
 Also in `extensions/index.ts`:
 - Delete `activeControls`, `recentControls`, `startSweRebenchControls` and `SweRebenchControlHandle`, and every branch that reads them.
