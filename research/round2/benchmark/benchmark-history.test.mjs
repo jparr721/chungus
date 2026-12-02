@@ -1,29 +1,55 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { eventCosts, summarizeSlots } from "./benchmark-history.mjs";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { collectHistory, measurement, summarizeSlots } from "./benchmark-history.mjs";
 
-test("prices only observed Jev input and preserves unknown requests and map spend", () => {
-  const events = [{ type: "run_start" }];
-  function call(id, role, provider, model, usage) {
-    events.push({ type: "inference_start", id, role }, { type: "inference_end", id, provider, model, usage });
-  }
-  call("1", "system-control:build", "openai", "luna", { estimatedUsd: 1.5 });
-  call("2", "decision:file", "typesafe", "jev-latest", { inputTokens: 1e6, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 20 });
-  call("3", "decision:file", "typesafe", "jev-latest", {});
-  events.push({ type: "run_end", calls: 3 });
-  assert.deepEqual(eventCosts(events), { usd: 1.542, mapUsd: 1.5, jevUsd: 0.042, unpriced: 1, complete: false, calls: 3 });
+const usage = (costUsd, fields = {}) => ({ costUsd, costComplete: costUsd !== null, costSources: costUsd === null ? ["unpriced"] : ["catalog"],
+  unpricedCalls: costUsd === null ? 1 : 0, decisionCostUsd: 0, calls: 2, inputTokens: 100, outputTokens: 10, cacheReadTokens: 0, ...fields });
+const row = (task, setup, outcome, costUsd = 0.01, fields = {}) => ({ task, setup, attempt: 1, outcome, error: outcome === "harness error" ? "E" : null,
+  agentSec: 120, overDeclaredLimit: false, usage: usage(costUsd), ...fields });
+
+test("a trial's measurements come from the runner's own accounting, with no built-in price", () => {
+  const solved = measurement(row("a", "pi", "solved", 0.25, { usage: usage(0.25, { decisionCostUsd: 0.05 }) }));
+  assert.deepEqual([solved.grade, solved.outcome, solved.usd, solved.complete, solved.decisionUsd, solved.minutes], [1, "solved", 0.25, true, 0.05, 2]);
+  const unpriced = measurement(row("a", "pi", "model failure", null));
+  assert.deepEqual([unpriced.grade, unpriced.usd, unpriced.complete, unpriced.input], [0, null, false, 100]);
+  assert.equal(measurement(row("a", "pi", "harness error")).grade, 0, "an errored trial counts as Harbor graded it");
 });
 
-test("effective performance counts one official grade while spend retains the replaced error", () => {
-  const original = { grade: null, usd: 2, complete: true, source: "original" };
-  const retry = { grade: 1, usd: 3, complete: true, source: "retry", minutes: 5 };
-  const nativeMiss = { grade: 0, usd: 1, complete: true, source: "original", minutes: 3 };
-  const result = summarizeSlots([{ effective: retry, records: [original, retry] },
-    { effective: nativeMiss, records: [nativeMiss] }, { effective: null, records: [] }]);
-  assert.equal(result.graded, 2);
-  assert.equal(result.solved, 1);
-  assert.equal(result.gradedUsd, 4);
-  assert.equal(result.allUsd, 6);
-  assert.equal(result.minutes, 4);
-  assert.equal(result.planned, 3);
+test("each setup separates model failures from harness errors and keeps interrupted spend apart", () => {
+  const settled = [measurement(row("a", "x", "solved", 0.5)), measurement(row("b", "x", "model failure", 0.25)),
+    measurement(row("c", "x", "harness error", null))];
+  const interrupted = { ...measurement({ usage: usage(1) }, "interrupted") };
+  const result = summarizeSlots([{ effective: settled[0], records: [interrupted, settled[0]] }, { effective: settled[1], records: [settled[1]] },
+    { effective: settled[2], records: [settled[2]] }, { effective: null, records: [] }]);
+  assert.deepEqual([result.planned, result.settled, result.solved, result.modelFailures, result.harnessErrors], [4, 3, 1, 1, 1]);
+  assert.deepEqual([result.settledUsd, result.allUsd, result.partial, result.priced], [0.75, 1.75, 1, 2]);
+});
+
+test("history reads runs prepared by the runner and lists the runs it cannot read", async t => {
+  const root = await mkdtemp(join(tmpdir(), "chungus-history-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const run = join(root, "run-1");
+  await mkdir(run);
+  const setups = [{ id: "pi", agent: "pi", mode: null, settingsSha256: null }, { id: "pi-standard", agent: "chungus", mode: "pi-standard", settingsSha256: null }];
+  const tasks = ["a", "b"].map(id => ({ id, taskChecksum: "sum-" + id }));
+  await writeFile(join(run, "plan.json"), JSON.stringify({ schemaVersion: 2, version: "v1", dataset: "d", revision: "r", model: "acme/big",
+    thinking: "high", piVersion: "1.2.3", taskTimeLimits: false, attempts: 1, implementationSha256: "i", prices: {}, decisionModels: [], tasks, setups }));
+  await writeFile(join(run, "controls.json"), JSON.stringify({ a: { nop: 0, oracle: 1, eligible: true }, b: { nop: 0, oracle: 0, eligible: false } }));
+  await writeFile(join(run, "trials.json"), JSON.stringify({ trials: [row("a", "pi", "solved"), row("a", "pi-standard", "harness error", null)],
+    interrupted: [{ task: "a", setup: "pi", attempt: 1, usage: usage(0.5) }] }));
+  const old = join(root, "old");
+  await mkdir(old);
+  await writeFile(join(old, "plan.json"), JSON.stringify({ schemaVersion: 1 }));
+  const history = await collectHistory(root);
+  assert.equal(history.runs.length, 1);
+  assert.deepEqual(history.skipped, [{ directory: "old", reason: "not prepared by harbor_benchmark.py (plan schema 2)" }]);
+  const [loaded] = history.runs;
+  assert.deepEqual(loaded.setups.map(s => [s.id, s.solved, s.harnessErrors, s.allUsd]), [["pi", 1, 0, 0.51], ["pi-standard", 0, 1, 0]]);
+  assert.deepEqual(Object.keys(loaded.taskIdentities), ["a"], "only tasks whose controls pass");
+  assert.equal(history.jevUsdPerMillion, undefined);
+  const source = await readFile(new URL("./benchmark-history.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /0\.042|jev|typesafe|retr(y|ies)/i);
 });
