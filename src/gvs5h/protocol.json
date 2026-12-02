@@ -1,5 +1,5 @@
 {
-  "description": "GVS5H v2 protocol from codebase/v2-current/escalation at the commit pinned in reference/manifest.json: prompts, temperatures, limits, task strings and feedback text. tests/reference-parity.test.ts checks the limits against upstream's defaults and the text and temperatures through replayed upstream runs. It does not check feedback.crop, feedback.failedCheck (a Chungus addition) or roles.*.writes.",
+  "description": "GVS5H v2 protocol from codebase/v2-current/escalation at the commit pinned in reference/manifest.json: prompts, temperatures, limits, task strings and feedback text. tests/gvs5h-parity.test.ts checks the limits against upstream's defaults and the text and temperatures through replayed upstream runs. It does not check feedback.crop, feedback.failedCheck (a Chungus addition) or roles.*.writes.",
   "maxRounds": 10,
   "maxTasks": 12,
   "maxPlanChars": 4000,
@@ -19,7 +19,6 @@
     "notesChars": 200
   },
   "roles": {
-    "single": { "temperature": 0.2, "writes": true },
     "primary_plan": { "temperature": 0.3, "strictSections": ["PLAN", "TASKS"] },
     "ideation": { "temperature": 0.4, "strictSections": ["NOTES", "NEXT"] },
     "primary_manage": { "temperature": 0.2, "strictSections": ["STATUS", "NEXT", "TASKS"] },

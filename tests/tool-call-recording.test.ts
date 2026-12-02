@@ -9,10 +9,10 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall, InMemoryCredentialSto
 import type { AssistantMessage, FauxResponseFactory } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { parseConfig } from "../src/config.ts";
+import type { Mode } from "../src/config.ts";
 import { startRun } from "../src/run.ts";
 import type { RunOutcome } from "../src/run.ts";
 import { startRepository } from "../src/pi/repository.ts";
-import type { RepositoryMode } from "../src/pi/repository.ts";
 import { createPiRoleRunner, createPiSession, RoleSessionRecorder } from "../src/pi/session.ts";
 import type { RoleTools } from "../src/pi/session.ts";
 import { RunStore, sha256 } from "../src/storage/runs.ts";
@@ -273,7 +273,7 @@ const say = (text: string) => fauxAssistantMessage(text);
 const read = (id: string, path = "src/value.txt") => fauxToolCall("repo_read", { path }, { id });
 const write = (id: string, text: string) => fauxToolCall("repo_write", { path: "src/value.txt", text }, { id });
 
-const modes: readonly { mode: RepositoryMode; config?: Record<string, unknown>; script: () => { role: string; reply: AssistantMessage }[] }[] = [
+const modes: readonly { mode: Mode; config?: Record<string, unknown>; script: () => { role: string; reply: AssistantMessage }[] }[] = [
   { mode: "pi-standard", script: () => [
     { role: "standard", reply: toolUse(read("r1")) },
     { role: "standard", reply: toolUse(read("r2")) },

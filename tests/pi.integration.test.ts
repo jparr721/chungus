@@ -297,21 +297,4 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   const standardResult = await standardRun.result;
   assert.equal(standardResult.state, "completed", JSON.stringify(standardResult.summary));
   assert.match(await readFile(join(standardResult.directory, "attempts", "initial", "candidate", "change.patch"), "utf8"), /\+standard candidate/);
-
-  // The original GVS5H sequence must retain its completed code checkpoint after an equal call cutoff.
-  const { startReference } = await import("../src/run-reference.ts");
-  const taskFile = join(output, "reference-task.txt");
-  await writeFile(taskFile, "Print the integer one.");
-  faux.setResponses([
-    fauxAssistantMessage("### PLAN\nWrite the code\n### TASKS\n- Write solution"),
-    fauxAssistantMessage("### NOTES\nUse print\n### NEXT\n- Write solution"),
-    fauxAssistantMessage("### STATUS\ncontinue\n### NEXT\nWrite solution\n### TASKS\n- [todo] Write solution"),
-    fauxAssistantMessage("### STATUS\ndone\n### CODE\n\x60\x60\x60python\nprint(1)\n\x60\x60\x60\n### NOTES\nDone"),
-  ]);
-  const cappedReference = await startReference("gvs5h-v2", parseConfig({ output, maxCalls: 4 }), { taskFile, pi: host });
-  const referenceResult = await cappedReference.result;
-  assert.equal(referenceResult.state, "budget_exhausted", JSON.stringify(referenceResult.summary));
-  const code = await readFile(join(referenceResult.directory, "attempts", "initial", "candidate", "solution.py"), "utf8");
-  assert.equal(code, "print(1)");
-  assert.equal((referenceResult.summary as { candidateSha256: string }).candidateSha256, sha256(code));
 });

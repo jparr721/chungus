@@ -17,7 +17,6 @@ import { cutoffRequest, ideationRequest, manageRequest, planRequest, useStrictFo
 import type {
   ReferenceCheckpoint,
   ReferencePhase,
-  ReferenceReason,
   ReferenceRequest,
   ReferenceRole,
   ReferenceVerification,
@@ -25,7 +24,7 @@ import type {
   V2Ledger,
 } from "./types.ts";
 
-export type Gvs5hReason = Exclude<ReferenceReason, "single">;
+export type Gvs5hReason = "done" | "repeat" | "no_next_task" | "round_limit";
 
 export interface Gvs5hInput {
   readonly problem: string;

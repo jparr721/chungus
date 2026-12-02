@@ -5,7 +5,7 @@ import { contextArtifact, selectContext } from "../context.ts";
 import type { ContextArtifact, ContextProjection } from "../context.ts";
 import { prefers } from "../decision.ts";
 import type { DecisionRanker } from "../decision.ts";
-import { trimPython } from "../reference/parse.ts";
+import { trimPython } from "../gvs5h/parse.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
 
 type Check = Pick<RepoCheckResult, "id" | "status" | "exitCode"> & { readonly output?: string };

@@ -3,13 +3,11 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { runReference } from "../src/reference/index.ts";
-import type { ReferenceCheckpoint } from "../src/reference/index.ts";
-import { classify, readText, runGvs5h } from "../src/reference/loop.ts";
-import type { Gvs5hReason } from "../src/reference/loop.ts";
-import { crop, extractPython, extractSubmission, parseBullets, parseSections, sampleFeedback } from "../src/reference/parse.ts";
-import { buildCodePrompt } from "../src/reference/prompts.ts";
-import { oracle } from "./lcb-folder.ts";
+import { classify, readText, runGvs5h } from "../src/gvs5h/loop.ts";
+import type { Gvs5hReason } from "../src/gvs5h/loop.ts";
+import { crop, extractPython, extractSubmission, parseBullets, parseSections, sampleFeedback } from "../src/gvs5h/parse.ts";
+import type { ReferenceCheckpoint } from "../src/gvs5h/types.ts";
+import { buildCodePrompt, oracle } from "./lcb-folder.ts";
 
 /** The paper's in-memory solution file: a reply's CODE replaces it, and the candidate changed when the code differs. */
 function memoryFile() {
@@ -44,7 +42,7 @@ test("the oracle fixture was generated from the upstream commit pinned in the ma
 });
 
 test("the protocol limits are data and equal the upstream defaults", () => {
-  const protocol = readJson("../src/reference/gvs5h-v2.json") as Record<string, unknown>;
+  const protocol = readJson("../src/gvs5h/protocol.json") as Record<string, unknown>;
   assert.equal(protocol.maxRounds, oracle.defaults.MAX_ITERS);
   assert.equal(protocol.maxTasks, oracle.defaults.MAX_TASKS);
   assert.equal(protocol.maxPlanChars, oracle.defaults.MAX_PLAN_CHARS);
@@ -53,7 +51,7 @@ test("the protocol limits are data and equal the upstream defaults", () => {
 });
 
 test("an unset round budget runs the protocol's number of worker rounds", async () => {
-  const protocol = readJson("../src/reference/gvs5h-v2.json") as { maxRounds: number };
+  const protocol = readJson("../src/gvs5h/protocol.json") as { maxRounds: number };
   let assignment = 0;
   const memory = memoryFile();
   const roles: string[] = [];
@@ -98,7 +96,7 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "gvs5h-v2")) {
         assert.deepEqual({ ...request, model }, expectedRequest);
         assert.equal(reply.role, request.role);
         made += 1;
-        // Chungus ends the run on a provider failure (src/run-reference.ts throws); the paper continues with an empty reply.
+        // Chungus ends the run on a provider failure (the call port throws); the paper continues with an empty reply.
         if (reply.infraExhausted) throw new Error("provider failed");
         return { text: reply.text, finishReason: reply.finishReason ?? null };
       },
@@ -175,24 +173,6 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "gvs5h-v2")) {
     assert.deepEqual(snapshots, expectedSnapshots);
   });
 }
-
-// Task 10 deletes this test with the old gvs5h-v2 mode.
-test("gvs5h-v2 calls the verifier with the candidate and every public sample, even with no stdin ones", async () => {
-  const publicSamples = [{ testtype: "functional", input: "1", output: "1" }];
-  const replies = ["### PLAN\nP\n### TASKS\n- Write it", "### NOTES\nN\n### NEXT\n- Write it",
-    "### STATUS\ncontinue\n### NEXT\nWrite it", "### CODE\n```python\nprint(1)\n```", "### STATUS\ndone"].values();
-  const verified: unknown[] = [];
-  const phases: string[] = [];
-  const result = await runReference({ mode: "gvs5h-v2", problem: "Print one.", publicSamples }, {
-    async generate() { return { text: replies.next().value! }; },
-    async verify(code, tests) { verified.push({ code, tests }); return { ran: false }; },
-    checkpoint({ phase }) { phases.push(phase); },
-  });
-  assert.deepEqual(verified, [{ code: "print(1)", tests: publicSamples }]);
-  assert.ok(phases.includes("verify"));
-  assert.deepEqual(result.verification, { candidateRevision: 1, result: { ran: false } });
-  assert.equal(result.reason, "done");
-});
 
 // The single baseline's cases run through pi-standard, from the paper's settings file (tests/paper-parity-pi.test.ts).
 
