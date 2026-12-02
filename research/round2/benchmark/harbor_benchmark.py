@@ -367,6 +367,14 @@ def optional_text(path):
         return None
 
 
+def agent_usage(setup, logs, prices):
+    """Tokens, cost and decisions from the agent's own records in a trial's agent log folder."""
+    if setup["agent"] == "pi":
+        return trial_usage(pi_calls(optional_text(logs / "pi.txt")), prices), None
+    events = optional_text(logs / "chungus-events.jsonl")
+    return trial_usage(chungus_calls(events), prices), chungus_decisions(events) if events is not None else None
+
+
 def trial_row(output, plan, task, setup, attempt):
     config = trial_config(output, plan, task, setup, attempt)
     saved = saved_result(config)
@@ -376,12 +384,7 @@ def trial_row(output, plan, task, setup, attempt):
     if (saved.get("task_checksum"), saved.get("task_name"), (saved.get("agent_info") or {}).get("name")) != (
             task["taskChecksum"], task["taskName"], expected_agent):
         raise ValueError(f"Trial receipt does not match its frozen setup: {config.trials_dir / config.trial_name}")
-    logs = config.trials_dir / config.trial_name / "agent"
-    if setup["agent"] == "pi":
-        record, decisions = pi_calls(optional_text(logs / "pi.txt")), None
-    else:
-        events = optional_text(logs / "chungus-events.jsonl")
-        record, decisions = chungus_calls(events), chungus_decisions(events) if events is not None else None
+    usage, decisions = agent_usage(setup, config.trials_dir / config.trial_name / "agent", plan["prices"])
     agent_sec = seconds(saved.get("agent_execution"))
     limit = task.get("agentTimeoutSec")
     error = saved.get("exception_info") or {}
@@ -390,7 +393,21 @@ def trial_row(output, plan, task, setup, attempt):
             "reward": harbor_grade(saved), "error": error.get("exception_type"), "chungusState": metadata.get("state"),
             "agentSec": agent_sec, "trialSec": seconds(saved), "declaredAgentLimitSec": limit,
             "overDeclaredLimit": None if agent_sec is None or limit is None else agent_sec > limit,
-            "usage": trial_usage(record, plan["prices"]), "decisions": decisions}
+            "usage": usage, "decisions": decisions}
+
+
+def interrupted_rows(output, plan):
+    """The spend of attempts that stopped before Harbor finished them; each was archived and run again."""
+    rows = []
+    for task in plan["tasks"]:
+        for setup in plan["setups"]:
+            for attempt in range(1, plan["attempts"] + 1):
+                config = trial_config(output, plan, task, setup, attempt)
+                for archive in sorted(config.trials_dir.glob(f"{config.trial_name}.interrupted-*")):
+                    usage, _ = agent_usage(setup, archive / "agent", plan["prices"])
+                    rows.append({"task": task["id"], "setup": setup["id"], "attempt": attempt, "archive": archive.name,
+                                 "usage": usage})
+    return rows
 
 
 def require_trial_networks(count):
@@ -535,7 +552,7 @@ def merge_counts(items):
     return total
 
 
-def setup_summary(setup, rows):
+def setup_summary(setup, rows, interrupted):
     usage = [row["usage"] for row in rows]
     errors = [row["error"] or "no grade" for row in rows if row["outcome"] == "harness error"]
     complete = [u for u in usage if u["costComplete"]]
@@ -558,6 +575,8 @@ def setup_summary(setup, rows):
             "decisionCostUsd": sum(u["decisionCostUsd"] or 0 for u in usage),
             "meanAgentSec": mean(agent_sec), "maxAgentSec": max(agent_sec) if agent_sec else None,
             "overDeclaredLimit": sum(row["overDeclaredLimit"] is True for row in rows),
+            "interruptedAttempts": len(interrupted),
+            "interruptedCostUsd": sum(r["usage"]["costUsd"] for r in interrupted if r["usage"]["costUsd"] is not None),
             "decisions": merge_counts(d["byReason"] for d in decisions),
             "decisionsByPurpose": merge_counts(d["byPurpose"] for d in decisions)}
 
@@ -574,8 +593,9 @@ def comparison(rows, setup, baseline, kind):
             "costPairs": len(costs), "costRatio": sum(b for _, b in costs) / base_cost if costs and base_cost else None}
 
 
-def summarize(plan, rows):
-    setups = {setup["id"]: setup_summary(setup, [row for row in rows if row["setup"] == setup["id"]]) for setup in plan["setups"]}
+def summarize(plan, rows, interrupted=()):
+    setups = {setup["id"]: setup_summary(setup, [row for row in rows if row["setup"] == setup["id"]],
+                                         [row for row in interrupted if row["setup"] == setup["id"]]) for setup in plan["setups"]}
     comparisons = []
     standalone = [setup for setup in plan["setups"] if setup["agent"] == "pi"]
     for setup in plan["setups"]:
@@ -600,19 +620,22 @@ def fmt(value, digits=3):
 
 
 def write_report(output, plan, rows, controls):
+    interrupted = interrupted_rows(output, plan)
     summary = {"version": plan["version"], "model": plan["model"], "thinking": plan["thinking"],
                "decisionModels": plan["decisionModels"], "attempts": plan["attempts"], "taskTimeLimits": plan["taskTimeLimits"],
                "prices": plan["prices"], "phases": phases_used(output),
-               "eligibleTasks": sorted(task for task, entry in controls.items() if entry["eligible"]), **summarize(plan, rows)}
+               "eligibleTasks": sorted(task for task, entry in controls.items() if entry["eligible"]),
+               **summarize(plan, rows, interrupted)}
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    (output / "trials.json").write_text(json.dumps(rows, indent=2) + "\n")
+    (output / "trials.json").write_text(json.dumps({"trials": rows, "interrupted": interrupted}, indent=2) + "\n")
     e = html.escape
     by_setup = "".join(
         f"<tr><td>{e(sid)}</td><td>{e(s['mode'] or 'standalone Pi')}</td><td>{fmt(s['solveRate'])}</td><td>{s['solved']}</td>"
         f"<td>{s['modelFailures']}</td><td>{s['harnessErrors']}</td><td>{fmt(s['meanCostUsd'], 4)}</td>"
         f"<td>{s['costCompleteTrials']}/{s['trials']}</td><td>{e(', '.join(s['costSources']) or '–')}</td>"
         f"<td>{fmt(s['decisionCostUsd'], 4)}</td><td>{fmt(s['meanInputTokens'], 0)}</td><td>{fmt(s['meanOutputTokens'], 0)}</td>"
-        f"<td>{fmt(s['meanAgentSec'], 0)}</td><td>{fmt(s['maxAgentSec'], 0)}</td><td>{s['overDeclaredLimit']}</td></tr>"
+        f"<td>{fmt(s['meanAgentSec'], 0)}</td><td>{fmt(s['maxAgentSec'], 0)}</td><td>{s['overDeclaredLimit']}</td>"
+        f"<td>{s['interruptedAttempts']} · {fmt(s['interruptedCostUsd'], 4)}</td></tr>"
         for sid, s in summary["setups"].items())
     compare = "".join(f"<tr><td>{e(c['setup'])}</td><td>{e(c['baseline'])}</td><td>{e(c['kind'])}</td><td>{c['pairedTrials']}</td>"
                       f"<td>{fmt(c['solveRateDifference'])}</td><td>{c['costPairs']}</td><td>{fmt(c['costRatio'], 2)}</td></tr>"
@@ -633,11 +656,12 @@ td,th{{border:1px solid var(--line);padding:4px 8px;text-align:right}}td:first-c
 <p>Unsolved trials are split into model failures (Harbor graded the result 0 and recorded no error) and harness errors
 (Harbor recorded an error, or gave no grade). An errored trial counts as Harbor graded it and is not re-run.
 Each call's cost comes from the provider's bill, a price in the benchmark settings, or Pi's catalog, in that order; a call with
-none is unpriced and its tokens are still counted. Mean cost covers only trials whose every call is priced.
+none is unpriced and its tokens are still counted. Mean cost covers only trials whose every call is priced. An attempt
+interrupted before Harbor finished it is run again; its spend is shown separately.
 Price settings: {e(prices or 'none')}.</p>
 <h2>By setup</h2><table><tr><th>Setup</th><th>Mode</th><th>Solve rate</th><th>Solved</th><th>Model failures</th><th>Harness errors</th>
 <th>Mean cost $</th><th>Fully priced</th><th>Cost sources</th><th>Decision model $</th><th>Mean input tokens</th><th>Mean output tokens</th>
-<th>Mean agent s</th><th>Max agent s</th><th>Over declared limit</th></tr>{by_setup}</table>
+<th>Mean agent s</th><th>Max agent s</th><th>Over declared limit</th><th>Interrupted attempts · known $</th></tr>{by_setup}</table>
 <h2>Comparisons (same task and attempt)</h2><table><tr><th>Setup</th><th>Baseline</th><th>Kind</th><th>Pairs</th>
 <th>Solve-rate difference</th><th>Cost pairs</th><th>Cost ratio</th></tr>{compare}</table>
 <h2>Trials</h2><table><tr><th>Task</th><th>Setup</th><th>Attempt</th><th>Outcome</th><th>Error</th><th>Agent s</th>

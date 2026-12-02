@@ -71,7 +71,7 @@ def plan_fixture(root, **overrides):
         task["taskTreeSha256"] = tree_digest(root / task["package"])
     return {"schemaVersion": 2, "version": "fixture", "runNamespace": "123456789abc", "attempts": 2, "parallel": 4,
             "model": "acme/big", "thinking": "high", "keyEnv": "ACME_KEY", "decisionKeyEnv": "RANKER_KEY",
-            "allowedHosts": ["api.acme.test", "api.ranker.test"], "piVersion": "1.2.3", "taskTimeLimits": False, "prices": {},
+            "allowedHosts": ["api.acme.test", "api.ranker.test"], "decisionModels": ["ranker/small"], "piVersion": "1.2.3", "taskTimeLimits": False, "prices": {},
             "implementationSha256": "frozen", "tasks": tasks, "setups": setups, **overrides}
 
 
@@ -321,6 +321,29 @@ class ReportTest(unittest.TestCase):
                          ("model failure", 150.0, 100.0, True))
         self.assertAlmostEqual(row["usage"]["costUsd"], 120e-6)
         self.assertEqual(row["usage"]["costSources"], ["override"])
+
+    def test_the_report_keeps_the_spend_of_interrupted_attempts_apart_from_settled_trials(self):
+        pi_line = json.dumps({"type": "message_end", "message": {"role": "assistant", "provider": "acme", "model": "big",
+                              "usage": {"input": 100, "output": 10, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0.5}}}})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = plan_fixture(root)
+            write_control_fixture(root, plan)
+            task, setup = plan["tasks"][0], plan["setups"][0]
+            config = trial_config(root, plan, task, setup, 1)
+            trial = saved_trial(config, {**graded(1), "task_name": task["taskName"], "task_checksum": task["taskChecksum"],
+                                         "agent_info": {"name": "pi"}}, {"pi.txt": pi_line})
+            interrupted = trial.with_name(trial.name + ".interrupted-0123")
+            (interrupted / "agent").mkdir(parents=True)
+            (interrupted / "agent/pi.txt").write_text(pi_line)
+            summary = harbor_benchmark.write_report(root, plan, harbor_benchmark.collect(root, plan),
+                                                    json.loads((root / "controls.json").read_text()))
+            written = json.loads((root / "trials.json").read_text())
+        self.assertEqual([(r["task"], r["setup"], r["outcome"]) for r in written["trials"]], [("task-0", "pi", "solved")])
+        self.assertEqual([(r["task"], r["setup"], r["attempt"], r["usage"]["costUsd"]) for r in written["interrupted"]],
+                         [("task-0", "pi", 1, 0.5)])
+        self.assertEqual((summary["setups"]["pi"]["interruptedAttempts"], summary["setups"]["pi"]["interruptedCostUsd"]), (1, 0.5))
+        self.assertEqual(summary["setups"]["pi"]["knownCostUsd"], 0.5, "settled trials only")
 
     def test_summary_separates_harness_errors_from_model_failures_and_compares_setups(self):
         def row(task, setup, outcome, cost=0.01, agent_sec=10, over=False, sources=("catalog",)):
