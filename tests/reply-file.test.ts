@@ -72,8 +72,8 @@ test("pi-gvs5h: roles keep the paper's tools, system prompts and temperatures by
   assert.equal(set.requests[1]!.system, protocol.prompts.ideation, "other roles keep their defaults");
   assert.deepEqual(set.requests[1]!.tools, []);
   assert.equal(set.requests[1]!.temperature, protocol.roles.ideation.temperature);
-  await assert.rejects(fixture.run("pi-gvs5h", { settings: { roles: { finalize: { tools: false } } } }, []),
-    /roles.finalize.tools false needs replyFile in mode pi-gvs5h/);
+  await assert.rejects(fixture.run("pi-gvs5h", { settings: { roles: { worker: { tools: false }, finalize: { tools: false } } } }, []),
+    /roles.worker.tools false needs replyFile in mode pi-gvs5h/);
 });
 
 test("a writing role without tools and without replyFile is refused before any model call", async () => {

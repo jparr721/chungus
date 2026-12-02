@@ -68,15 +68,18 @@ function checkReplySettings(mode: RepositoryMode, config: Config, policy: RepoPo
   const withoutTools = writingRoles[mode].filter((role) => toolless(config, role));
   // Task 9 removes this line when pi-task-driven gains its tool-less reply protocol.
   if (mode === "pi-task-driven" && withoutTools.length) throw new Error(`roles.${withoutTools[0]}.tools false is not yet supported in mode ${mode}`);
-  if (withoutTools.length && !config.replyFile) throw new Error(`roles.${withoutTools[0]}.tools false needs replyFile in mode ${mode}`);
   // As in the paper, pi-gvs5h's planners see one solution, and it is what every writing role writes: the reply file when the
-  // writing roles have no tools, or the patch of their edits when they have tools.
+  // writing roles have no tools, or the patch of their edits when they have tools. A mix is refused first, so the message
+  // names the whole fix at once.
   const withTools = writingRoles[mode].filter((role) => !withoutTools.includes(role));
-  if (config.replyFile && mode === "pi-gvs5h" && withTools.length) {
-    throw new Error(`replyFile is set while ${withTools.join(" and ")} ${withTools.length > 1 ? "have" : "has"} tools. pi-gvs5h shows its ` +
-      "planners one solution: the reply file when worker and finalize have no tools (the paper's setup), or the patch of every edit " +
-      "when they have tools. Remove replyFile, or set tools: false for worker and finalize.");
+  if (mode === "pi-gvs5h" && withTools.length && (config.replyFile || withoutTools.length)) {
+    const has = (roles: readonly string[]) => `${roles.join(" and ")} ${roles.length > 1 ? "have" : "has"}`;
+    throw new Error((config.replyFile ? `replyFile is set while ${has(withTools)} tools. ` : `${has(withoutTools)} no tools while ${has(withTools)} tools. `) +
+      "pi-gvs5h shows its planners one solution: the reply file when worker and finalize have no tools (the paper's setup), or the " +
+      "patch of every edit when they have tools. " + (config.replyFile ? "Remove replyFile, or set tools: false for worker and finalize."
+        : "Set tools: false for both worker and finalize and set replyFile, or remove tools: false."));
   }
+  if (withoutTools.length && !config.replyFile) throw new Error(`roles.${withoutTools[0]}.tools false needs replyFile in mode ${mode}`);
   if (config.replyFile && mode !== "pi-gvs5h" && !withoutTools.length) {
     throw new Error(`replyFile is not used by mode ${mode} while every writing role has tools`);
   }

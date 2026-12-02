@@ -131,17 +131,22 @@ test("a replyFile that does not exist yet is shown as no solution", async () => 
 
 test("pi-gvs5h starts only in the paper's two setups: writers without tools and a replyFile, or writers with tools and none", async () => {
   const why = "pi-gvs5h shows its planners one solution: the reply file when worker and finalize have no tools (the paper's setup), " +
-    "or the patch of every edit when they have tools. Remove replyFile, or set tools: false for worker and finalize.";
+    "or the patch of every edit when they have tools.";
+  const removeReplyFile = "Remove replyFile, or set tools: false for worker and finalize.";
   const refused = [
-    [{ replyFile: "src/value.txt" }, "worker and finalize have"],
-    [{ replyFile: "src/value.txt", roles: { worker: { tools: false } } }, "finalize has"],
-    [{ replyFile: "src/value.txt", roles: { finalize: { tools: false } } }, "worker has"],
+    [{ replyFile: "src/value.txt" }, `replyFile is set while worker and finalize have tools. ${why} ${removeReplyFile}`],
+    [{ replyFile: "src/value.txt", roles: { worker: { tools: false } } }, `replyFile is set while finalize has tools. ${why} ${removeReplyFile}`],
+    [{ replyFile: "src/value.txt", roles: { finalize: { tools: false } } }, `replyFile is set while worker has tools. ${why} ${removeReplyFile}`],
+    // A mix without replyFile gets the same explanation at once, not first a request for the replyFile the mix would then refuse.
+    [{ roles: { worker: { tools: false } } }, `worker has no tools while finalize has tools. ${why} ` +
+      "Set tools: false for both worker and finalize and set replyFile, or remove tools: false."],
+    [{ roles: { finalize: { tools: false } } }, `finalize has no tools while worker has tools. ${why} ` +
+      "Set tools: false for both worker and finalize and set replyFile, or remove tools: false."],
   ] as const;
-  for (const [settings, which] of refused) {
-    await assert.rejects(fixture.run("pi-gvs5h", { settings }, []), { message: `replyFile is set while ${which} tools. ${why}` },
-      JSON.stringify(settings));
+  for (const [settings, message] of refused) {
+    await assert.rejects(fixture.run("pi-gvs5h", { settings }, []), { message }, JSON.stringify(settings));
   }
-  // Without replyFile, a writer without tools is refused by the general rule.
+  // Without replyFile, writers that all lack tools are refused by the general rule.
   await assert.rejects(fixture.run("pi-gvs5h", { settings: { roles: { worker: { tools: false }, finalize: { tools: false } } } }, []),
     /^Error: roles.worker.tools false needs replyFile in mode pi-gvs5h$/);
 });
@@ -185,10 +190,18 @@ test("the roles are shown the patch the candidate's check just took, without a s
 });
 
 test("a check that rewrites the role's file is in the solution the roles are shown next", async () => {
+  // The second worker changes nothing, but the check's rewrite after the first makes the folder a new candidate.
   const run = await fixture.run("pi-gvs5h", { checks: true, checkFormats: true },
-    [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
-  assert.match(run.last("primary_manage")!.prompt, /CURRENT SOLUTION:\n[^]*\n\+value=GOOD\n\+# formatted\n/);
+    [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("continue", "Polish"), workerReply, manage("done")]);
+  const manages = run.requests.filter(({ role }) => role === "primary_manage");
+  assert.match(manages[1]!.prompt, /CURRENT SOLUTION:\n[^]*\n\+value=GOOD\n\+# formatted\n/);
   assert.equal(run.summary.termination, "manager_done");
+  // A new candidate is a new revision even when the solution the roles are shown did not change.
+  const workers = run.of("checkpoint").filter(({ phase }) => String(phase).startsWith("worker:"));
+  assert.deepEqual(workers.map(({ phase, candidateRevision }) => [phase, candidateRevision]), [["worker:1", 1], ["worker:2", 2]]);
+  const shown = workers.map(({ hashes }) => (hashes as Record<string, string>)["solution.py"]);
+  assert.equal(shown[1], shown[0], "the shown solution is the same after both workers");
+  assert.equal(run.of("repository_candidate").length, 2);
 });
 
 test("a pi-gvs5h run has one init checkpoint, the paper loop's", async () => {
