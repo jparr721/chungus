@@ -1435,10 +1435,10 @@ git commit -m "pi-task-driven: tool-less writing roles return a program that bec
 
 ```bash
 grep -rnE 'publicSamplePolicy|bestOfN|gvs5h-v2|task-driven-raw|single-best-of-n|"single-budgeted"|"single"' \
-  research extensions src/benchmark.ts tests/benchmark*.ts tests/native-benchmark.test.ts tests/variant-settings.test.ts
+  research extensions tests/native-benchmark.test.ts tests/variant-settings.test.ts
 ```
 
-Each hit is a benchmark-side dependency listed in "Benchmark-side dependencies" below. They belong to the follow-up plan. One kind of hit is allowed: condition-id strings in `tests/benchmark-view.test.ts`, which never reach `parseMode`. If anything else prints, report it and stop.
+The benchmark plan's branch is merged into core before this task (its merge point M2). That plan's Task 3 deletes `src/benchmark.ts` and `tests/benchmark*.ts`, so the grep does not name them. Naming a missing path would make grep fail and stop the gate. Any hit is a benchmark-side dependency the follow-up plan missed ("Benchmark-side dependencies" below): report it and stop.
 
 **Step 1: Write the failing test** (append to `tests/task-driven.test.ts` next to line 45)
 
