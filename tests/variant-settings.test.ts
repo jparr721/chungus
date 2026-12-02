@@ -23,9 +23,8 @@ test("every research variant settings file loads through loadConfig with every v
     assert.deepEqual(Object.keys(raw.research.context).sort(), [...contextFields].sort(), name);
     assert.equal(typeof raw.research.rollback, "boolean", name);
     assert.ok(typeof raw.research.decision.mode === "string" && typeof raw.research.decision.threshold === "number", name);
-    // The repository, sandbox, models, budgets and System Control map come from the user's own setup.
+    // The repository, sandbox, models and budgets come from the user's own setup.
     assert.deepEqual(Object.keys(raw).sort(), ["publicSamplePolicy", "research", "singleReview"], name);
-    assert.equal(raw.research.systemControl, undefined, name);
   }
 });
 

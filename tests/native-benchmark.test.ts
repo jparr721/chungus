@@ -712,15 +712,13 @@ test("failed controls stop the paid phase and run cleanup without model credenti
   assert.deepEqual(phases, ["prepare", "controls", "cleanup"]);
 });
 
-test("the shelved map has no benchmark flags", async () => {
-  for (const flag of ["--map-builder none", "--map-variant plain", "--map-maintainer openai/luna", "--map-maintainer-thinking low",
-    "--handoff-tokens 2048", "--all-conditions"]) {
+test("the full benchmark refuses a flag it does not have and shows its usage", async () => {
+  for (const flag of ["--all-conditions", "--attempts 3"]) {
     const fake = fakePi(true, "gpt-6-luna");
     chungus(fake.pi, { startBenchmarkFull: () => { throw new Error(`${flag} must not start a benchmark`); } });
     await fake.handlers.get("chungus")!(`benchmark swe-rebench full ${flag}`, fake.ctx);
     assert.equal(fake.confirmations.length, 0);
     assert.match(fake.notifications.at(-1)!, /^Use \/chungus benchmark swe-rebench full/);
-    assert.doesNotMatch(fake.notifications.at(-1)!, /map|handoff|all-conditions/);
   }
 });
 

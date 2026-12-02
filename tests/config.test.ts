@@ -80,28 +80,3 @@ test("invalid or incompatible research policy options fail before inference", ()
   ]) assert.throws(() => parseConfig(config));
 });
 
-test("System Control validates an absolute map path and requires model-backed localization", () => {
-  const decision = { mode: "native-classifier", model: { provider: "typesafe", id: "jev" } };
-  const systemControl = { map: "/fixture/map.jsonl", localize: true, variant: "criticality",
-    maintain: { provider: "openai", id: "gpt-6-luna", thinkingLevel: "low" } };
-  assert.deepEqual(parseConfig({ research: { systemControl, decision } }).research?.systemControl, systemControl);
-  assert.deepEqual(parseConfig({ research: { systemControl: { map: systemControl.map, localize: false } } }).research?.systemControl,
-    { map: systemControl.map, localize: false });
-  assert.throws(() => parseConfig({ research: { systemControl } }), /requires.*decision/i);
-  assert.throws(() => parseConfig({ research: { decision, systemControl: { ...systemControl, map: "map.jsonl" } } }), /absolute/);
-  assert.throws(() => parseConfig({ research: { decision, systemControl: { ...systemControl, extra: false } } }), /unknown.*extra/i);
-});
-
-test("System Control starts only from a prebuilt map; a run never builds one", () => {
-  const build = { repository: "o/r", builder: "none" };
-  assert.throws(() => parseConfig({ research: { systemControl: { build, localize: false } } }), /unknown.*build/i);
-  assert.throws(() => parseConfig({ research: { systemControl: { localize: false } } }), /map/);
-});
-
-test("the joint handoff budget accepts zero and requires System Control localization", () => {
-  const decision = { mode: "native-classifier", model: { provider: "typesafe", id: "jev" } };
-  const systemControl = { map: "/fixture/map.jsonl", localize: true, handoffTokens: 0 };
-  assert.equal(parseConfig({ research: { systemControl, decision } }).research?.systemControl?.handoffTokens, 0);
-  assert.throws(() => parseConfig({ research: { decision, systemControl: { ...systemControl, handoffTokens: -1 } } }), /handoffTokens/);
-  assert.throws(() => parseConfig({ research: { decision, systemControl: { ...systemControl, localize: false } } }), /requires.*localization/i);
-});

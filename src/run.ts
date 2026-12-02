@@ -143,7 +143,7 @@ export async function startRun(
     async ledger(files, metadata) {
       const hashes: Record<string, string> = {};
       for (const [name, data] of Object.entries(files)) {
-        if (!["task.md", "plan.md", "notes.md", "tasks.json", "task-map.json", "solution.py", "answer.md"].includes(name)) {
+        if (!["task.md", "plan.md", "notes.md", "tasks.json", "solution.py", "answer.md"].includes(name)) {
           throw new Error("Unexpected ledger filename");
         }
         // Snapshots refer to immutable content, even after the live ledger is replaced.
