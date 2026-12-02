@@ -1,0 +1,42 @@
+{
+  "singleReview": true,
+  "publicSamplePolicy": "strict",
+  "research": {
+    "rollback": false,
+    "scheduler": {
+      "order": "ordered",
+      "manager": "blocked",
+      "managerRetries": 1,
+      "finalizer": true,
+      "earlyStop": false,
+      "entryRouting": false,
+      "effort": "decision",
+      "effortLevels": [
+        "off",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    "context": {
+      "selection": "full",
+      "maxChars": 1000000,
+      "compaction": "off",
+      "observationChars": 1000,
+      "recentObservations": 2,
+      "retrieve": false,
+      "retrievalLimit": 3,
+      "minScore": 0.6
+    },
+    "decision": {
+      "mode": "native-classifier",
+      "model": {
+        "provider": "typesafe",
+        "id": "jev-latest"
+      },
+      "threshold": 0.6
+    }
+  }
+}

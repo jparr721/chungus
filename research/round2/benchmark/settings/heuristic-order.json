@@ -1,0 +1,35 @@
+{
+  "singleReview": true,
+  "publicSamplePolicy": "strict",
+  "research": {
+    "rollback": false,
+    "scheduler": {
+      "order": "decision",
+      "manager": "blocked",
+      "managerRetries": 1,
+      "finalizer": true,
+      "earlyStop": false,
+      "entryRouting": false,
+      "effort": "fixed",
+      "effortLevels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    "context": {
+      "selection": "full",
+      "maxChars": 1000000,
+      "compaction": "off",
+      "observationChars": 1000,
+      "recentObservations": 2,
+      "retrieve": false,
+      "retrievalLimit": 3,
+      "minScore": 0.6
+    },
+    "decision": {
+      "mode": "heuristic",
+      "threshold": 0.6
+    }
+  }
+}
