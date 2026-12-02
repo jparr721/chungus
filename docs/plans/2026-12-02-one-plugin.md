@@ -1826,6 +1826,7 @@ The owner, 2026-12-02: when something is still unsure after reading the paper an
 8. **LiveCodeBench folders must be Git repositories** with one commit (`resolveRepository`). The follow-up builder must `git init` and commit.
 9. **Merge conflicts.** Tasks 2, 6, 7 and 9 all edit `src/pi/repository.ts`. They are sequential by design, and any other branch touching that file must rebase between waves.
 10. **Benchmark history.** The old JSON-protocol `pi-gvs5h` and the new paper `pi-gvs5h` are different arms. Results from before Task 7 are not comparable.
+11. **Dropped no-op verify checkpoints.** A problem with only functional samples now has no checks, so the paper's `{ran: false}` verify call and its checkpoint disappear (oracle case `unsupported`). The model sees no difference, but recorded ledgers differ.
 12. **Reasoning text as the reply (upstream `openai_chat`).** Upstream's OpenAI-compatible backend uses the reasoning text as the reply when the content is empty (`orchestrator.py:194-197`). Chungus takes only text blocks (`replyText`), as upstream's Anthropic backend does (`orchestrator.py:315-316`). The oracle stubs this out, and it matters only for OpenAI-compatible models that return empty content (Task 8 review).
 13. **Folding task-driven-raw into pi-task-driven: known differences** (Task 9). Behaviour is otherwise equal byte for byte in a side-by-side test. What still differs:
    - pi-task-driven's JSON parser also accepts a bare ``` fence, where run-raw.ts accepted only a `json`-tagged fence;
@@ -1833,7 +1834,6 @@ The owner, 2026-12-02: when something is still unsure after reading the paper an
    - the run no longer records `rawReplyProtocol`;
    - a program error is reported before a metadata error (only the reason text differs).
    Matching these would need a parser and routing just for this setup, which goes against one codebase. The raw settings (`configs/lcb-task-driven-raw.json`) set no temperatures, under the owner's temperature decision, and the equivalence test adds run-raw.ts's 0.3/0.2 as a user would.
-11. **Dropped no-op verify checkpoints.** A problem with only functional samples now has no checks, so the paper's `{ran: false}` verify call and its checkpoint disappear (oracle case `unsupported`). The model sees no difference, but recorded ledgers differ.
 
 ## Benchmark-side dependencies on the deleted modes (for the follow-up plan)
 
