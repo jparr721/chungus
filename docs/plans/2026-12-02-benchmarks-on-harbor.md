@@ -1668,6 +1668,17 @@ git commit -m "cleanup: drop expectedBaseCommit, whose only callers were the del
 
 ---
 
+## Owner answers (2026-12-02)
+
+- **Q1, checks inside a Harbor trial.** This was settled by an earlier owner decision: checks run "in the project folder, the same way Pi's shell runs commands. No Docker needed. In the benchmark this is the task's container." One-plugin Task 4 (rewritten) runs checks as local processes. As a result:
+  - no Docker socket is mounted and no Docker CLI is put into task images;
+  - a task's `.chungus.json` has no `sandbox`;
+  - the LiveCodeBench environment image needs Python for `solution.py`, and nothing else.
+
+  Fact 8 and Task 8 must be read with this in mind.
+- **Q2-Q8: (a), as recommended.** The owner also accepted this plan's own decisions: a budget-exhausted run that scores 0 is a model failure, schema version 3, digest-pinned images, and no caps on the dataset path.
+- **Standalone Pi on LiveCodeBench.** Still open. The owner asked whether the way the answer is taken should change.
+
 ## Open questions for the owner
 
 1. **How Chungus's output checks run inside a Harbor trial.** Checks need a container runtime (Fact 8), and a Harbor task container has none.
