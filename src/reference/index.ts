@@ -5,8 +5,6 @@ import type {
   ReferenceCheckpoint,
   ReferenceInput,
   ReferencePorts,
-  ReferenceReply,
-  ReferenceRequest,
   ReferenceResult,
   ReferenceStatusClass,
 } from "./types.ts";
@@ -38,31 +36,23 @@ export async function runReference(input: ReferenceInput, ports: ReferencePorts)
   let infraExhausted = false;
 
   if (input.mode === "single") {
-    let finishReason: string | null = null;
-    let nCalls = 0;
-    let truncatedCalls = 0;
-
-    async function generate(request: ReferenceRequest): Promise<ReferenceReply> {
-      signal.throwIfAborted();
-      const reply = await ports.generate(request, signal);
-      signal.throwIfAborted();
-      nCalls += 1;
-      finishReason = reply.finishReason ?? null;
-      if (finishReason === "length") truncatedCalls += 1;
-      if (reply.infraExhausted) infraExhausted = true;
-      return reply;
-    }
-
-    async function checkpoint(state: ReferenceCheckpoint): Promise<void> {
+    const checkpoint = async (state: ReferenceCheckpoint): Promise<void> => {
       signal.throwIfAborted();
       await ports.checkpoint?.(state);
       signal.throwIfAborted();
-    }
+    };
 
     const ledger = { "task.md": problem };
     const state = { ledger, rounds: 0, candidateRevision: 0, verification: null };
     await checkpoint({ ...state, phase: "init" });
-    const { text: raw } = await generate(singleRequest(problem));
+    signal.throwIfAborted();
+    const reply = await ports.generate(singleRequest(problem), signal);
+    signal.throwIfAborted();
+    if (reply.infraExhausted) infraExhausted = true;
+    const raw = reply.text;
+    const finishReason = reply.finishReason ?? null;
+    const nCalls = 1;
+    const truncatedCalls = finishReason === "length" ? 1 : 0;
     const submission = extractSubmission(raw);
     const candidateRevision = trimPython(submission) ? 1 : 0;
     await checkpoint({ ...state, phase: "single", candidateRevision });

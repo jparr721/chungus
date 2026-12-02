@@ -19,6 +19,7 @@ import type {
   ReferencePhase,
   ReferenceReason,
   ReferenceRequest,
+  ReferenceRole,
   ReferenceVerification,
   SampleResult,
   V2Ledger,
@@ -49,9 +50,9 @@ export interface Gvs5hPorts {
   call(request: ReferenceRequest, signal: AbortSignal): Promise<Gvs5hReply>;
   /** After a worker or finalizer reply: save `code` (the paper's CODE rule; "" when the reply had none)
    * and record the candidate. Resolves true when the candidate changed. */
-  settle(role: string, code: string, signal: AbortSignal): Promise<boolean>;
+  settle(role: ReferenceRole, code: string, signal: AbortSignal): Promise<boolean>;
   /** The current solution the roles are shown. */
-  solution(): Promise<string>;
+  solution(signal: AbortSignal): Promise<string>;
   /** Verify the current candidate. Called only when `hasChecks` and the worker wrote. */
   verify(signal: AbortSignal): Promise<SampleResult>;
   checkpoint?(checkpoint: ReferenceCheckpoint): void | Promise<void>;
@@ -154,7 +155,7 @@ export async function runGvs5h(input: Gvs5hInput, ports: Gvs5hPorts): Promise<Gv
     "plan.md": "",
     "tasks.json": "",
     "notes.md": "",
-    "solution.py": await ports.solution(),
+    "solution.py": await ports.solution(signal),
     "answer.md": "",
   };
   let rounds = 0;
@@ -187,11 +188,10 @@ export async function runGvs5h(input: Gvs5hInput, ports: Gvs5hPorts): Promise<Gv
     const code = extractPython(sections.get("CODE") ?? "") || extractPython(text);
     const changed = await ports.settle(request.role, code, signal);
     signal.throwIfAborted();
-    const solution = await ports.solution();
-    if (solution !== ledger["solution.py"]) {
-      candidateRevision += 1;
-      ledger = { ...ledger, "solution.py": solution };
-    }
+    const solution = await ports.solution(signal);
+    // A new candidate is a new revision even when the file the roles are shown did not change (an edit elsewhere).
+    if (changed || solution !== ledger["solution.py"]) candidateRevision += 1;
+    if (solution !== ledger["solution.py"]) ledger = { ...ledger, "solution.py": solution };
     const notes = sections.get("NOTES") ?? "";
     if (notes && finishReason !== "length") {
       ledger = { ...ledger, "notes.md": crop(notes, 0, protocol.maxNotesChars) + "\n" };
