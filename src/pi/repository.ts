@@ -60,7 +60,7 @@ const exactPrompts: Readonly<Record<RepositoryMode, boolean>> = {
 /** The writing roles that take turns on one solution, so they all have tools or none has: pi-gvs5h's, as in the paper, and
  * pi-task-driven's scheduled ones, as task-driven-raw ran them. pi-task-driven's routed standard role works alone. */
 const sameTools: Partial<Readonly<Record<RepositoryMode, readonly string[]>>> = {
-  "pi-gvs5h": ["worker", "finalize"], "pi-task-driven": ["worker", "finalizer"],
+  "pi-gvs5h": writingRoles["pi-gvs5h"], "pi-task-driven": ["worker", "finalizer"],
 };
 
 /** roles.<role>.tools false: the role runs without file tools. */
@@ -71,7 +71,10 @@ function toolless(config: Config, role: string): boolean {
 /** Refuse, before any model call, role tools and replyFile settings the mode cannot use, and a replyFile the
  * repository policy does not let Chungus write. Tools are set per role, never per instance, so the roles cover every instance. */
 function checkReplySettings(mode: RepositoryMode, config: Config, policy: RepoPolicy): void {
-  const withoutTools = writingRoles[mode].filter((role) => toolless(config, role));
+  // pi-task-driven's standard role runs only when entry routing can send the task to it.
+  const writers = mode === "pi-task-driven" && !config.research?.scheduler.entryRouting
+    ? writingRoles[mode].filter((role) => role !== "standard") : writingRoles[mode];
+  const withoutTools = writers.filter((role) => toolless(config, role));
   const together = sameTools[mode] ?? [];
   const withTools = together.filter((role) => !withoutTools.includes(role));
   const mixed = withTools.length > 0 && withTools.length < together.length;

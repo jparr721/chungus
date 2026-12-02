@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { featureFixture, json, say, write } from "./features-harness.ts";
+import { featureFixture, json, judge, research, say, write } from "./features-harness.ts";
 import { TOOL_LESS_WORK } from "../src/pi/task-driven.ts";
 import { protocol } from "../src/reference/protocol.ts";
 import { rawSystemPrompts } from "../src/run-raw.ts";
@@ -154,6 +154,17 @@ test("a blank program changes nothing, and cannot erase a program", async () => 
   assert.equal(erased.summary.termination, "protocol_error");
   assert.match(String((erased.summary.protocolError as { reason: string }).reason), /Invalid complete candidate program/);
   assert.match(erased.patch, /\+value=GOOD/);
+});
+
+test("pi-task-driven: replyFile for a tool-less standard role is refused unless entry routing can run that role", async () => {
+  const settings = { replyFile: "src/value.txt", roles: { standard: { tools: false } } };
+  await assert.rejects(fixture.run("pi-task-driven", { settings }, []),
+    /replyFile is not used by mode pi-task-driven while every writing role has tools/);
+  const routing = research({ scheduler: { entryRouting: true }, decision: judge });
+  const run = await fixture.run("pi-task-driven", { settings, research: routing,
+    score: (purpose, { id }) => purpose === "entry_route" && id === "standard" ? 0.9 : 0.1 }, [say("```\nvalue=GOOD\n```")]);
+  assert.equal(run.summary.termination, "routed_standard", JSON.stringify(run.summary));
+  assert.match(run.patch, /\+value=GOOD/);
 });
 
 test("pi-task-driven: worker and finalizer must agree on tools", async () => {
