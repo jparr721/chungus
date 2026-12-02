@@ -1,11 +1,9 @@
-import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { TestContext } from "node:test";
-import type { RepositoryArchive } from "../src/pi/workspace.ts";
 import { sha256 } from "../src/storage/runs.ts";
 
 /** Give this test process an empty home, so the developer's own Git configuration and global ignore file never leak in. */
@@ -65,24 +63,4 @@ export async function gitDirectory(source: string): Promise<Record<string, strin
   }
   await walk(".git");
   return entries;
-}
-
-export async function archiveBytes(archive: RepositoryArchive): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of archive.chunks()) chunks.push(chunk);
-  const bytes = Buffer.concat(chunks);
-  assert.equal(bytes.length, archive.byteLength);
-  return bytes;
-}
-
-/** What the system tar reads from an archive: `tar -tvf` with `verbose`, otherwise the sorted entry names. */
-export async function archiveListing(archive: RepositoryArchive, directory: string, verbose = false): Promise<string> {
-  const file = join(directory, `archive-${process.pid}-${Date.now()}.tar`);
-  await writeFile(file, await archiveBytes(archive));
-  try {
-    const listing = execFileSync("tar", [verbose ? "-tvf" : "-tf", file], { encoding: "utf8" });
-    return verbose ? listing : listing.split("\n").filter(Boolean).sort().join("\n");
-  } finally {
-    await rm(file, { force: true });
-  }
 }

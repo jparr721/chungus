@@ -35,6 +35,17 @@ test("pi-single-budgeted: repair sessions inherit the role's settings, and an in
   assert.match(run.patch, /\+value=GOOD/);
 });
 
+test("replyFile writes are role edits: they make each candidate and its patch, and files a check writes do not", async () => {
+  const run = await fixture.run("pi-single-budgeted", { checks: true, checkWrites: true, settings: toolless },
+    [say("```\nvalue=BAD\n```"), say("```\nvalue=GOOD\n```")]);
+  assert.deepEqual(run.roles, ["standard", "standard:repair-2"]);
+  assert.equal(run.summary.termination, "single_budgeted", JSON.stringify(run.summary));
+  assert.deepEqual(run.of("repository_candidate").map(({ changedFiles }) => changedFiles), [["src/value.txt"], ["src/value.txt"]]);
+  assert.deepEqual(run.summary.changedFiles, ["src/value.txt"]);
+  assert.match(run.patch, /^-value=BASE\n\+value=GOOD\n/m);
+  assert.equal(run.unused, 0);
+});
+
 test("without role settings a role keeps its tools, its default system prompt and no temperature", async () => {
   const run = await fixture.run("pi-standard", {}, [write("value=GOOD\n"), say("Done.")]);
   assert.ok(run.requests[0]!.tools.includes("repo_write"));
