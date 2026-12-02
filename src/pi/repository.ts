@@ -256,9 +256,15 @@ async function runRepository(mode: Mode, context: RunContext, source: Repository
     return checkRuns === runs ? candidate : undefined;
   }
 
+  /** The checks' verdict on candidate `digest` while the folder is as they judged it: no shell command has run since, since
+   * one can change what they see without changing the candidate. */
+  function verdictOn(digest: string | undefined): ReturnType<typeof gateStatus> {
+    return digest !== undefined && digest === checkedDigest && checkedShellRuns === shellRuns ? gateStatus(evidence) : "unverified";
+  }
+
   async function restorePublicValid(): Promise<boolean> {
     const from = committed?.digest, target = lastPublicValid;
-    if (!rollbackEnabled || !from || !target || from === target.digest || checkedDigest !== from || gateStatus(evidence) !== "fail") return false;
+    if (!rollbackEnabled || !from || !target || from === target.digest || verdictOn(from) !== "fail") return false;
     context.signal.throwIfAborted();
     await workspace.restoreCheckpoint(target.version);
     await checkCandidate("rollback", target.digest);
@@ -523,7 +529,7 @@ async function runRepository(mode: Mode, context: RunContext, source: Repository
       if (candidate && changedFiles.length) await atomicWrite(join(candidateDirectory, "change.patch"), candidate.text);
       return { baseCommit: source.base, candidateSha256: candidate && changedFiles.length ? candidate.digest : null,
         changedFiles, rounds, termination: "protocol_error", protocolError,
-        verification: candidate?.digest === checkedDigest ? gateStatus(evidence) : "unverified",
+        verification: verdictOn(candidate?.digest),
         status: changedFiles.length ? "incomplete" : "no_candidate",
         baseline: baseline.map(({ id, status }) => ({ id, status })) };
     }
@@ -543,7 +549,7 @@ async function runRepository(mode: Mode, context: RunContext, source: Repository
     }
     const candidate = partial ?? committed;
     if (candidate?.files.length) {
-      const verification = candidate.digest === checkedDigest ? gateStatus(evidence) : "unverified";
+      const verification = verdictOn(candidate.digest);
       await atomicWrite(join(candidateDirectory, "change.patch"), candidate.text);
       context.store.event("repository_checkpoint_exported", { candidateSha256: candidate.digest, reason: "budget_exhausted", verification });
       throw new BudgetExhausted(message, { candidateSha256: candidate.digest, changedFiles: candidate.files, verification });

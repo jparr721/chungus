@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { featureFixture, json, judge, research, say, tool, write } from "./features-harness.ts";
+import { featureFixture, json, judge, read, research, say, tool, write } from "./features-harness.ts";
 import type { Scorer } from "./features-harness.ts";
 
 const fixture = await featureFixture();
@@ -148,6 +148,18 @@ test("finalizer, chungus-gorilla: GVS5H's own finalizer runs when the manager lo
 
 test("finalizer, chungus-gorilla: scheduler.finalizer false skips the finalizer", {
   skip: "chungus-gorilla runs the paper's loop; its finalizer runs whenever the manager loop ends without done",
+});
+
+// A verdict holds for the folder it was taken on. A shell command can change the folder without changing the patch, so a
+// run a budget stops after one does not report the verdict from before it.
+test("a run stopped after a shell command reports its last verdict as unverified", async () => {
+  const run = await fixture.run("pi-single-budgeted", { checks: true,
+    settings: { repo: { allowedPaths: ["*"], maxToolCalls: 2 } } },
+    [write("value=GOOD\n"), say("Done."), tool("bash", { command: "rm check.mjs" }), read("value.txt")]);
+  assert.equal(run.result.state, "budget_exhausted", JSON.stringify(run.summary));
+  assert.equal(run.summary.verification, "unverified", JSON.stringify(run.summary));
+  assert.match(run.patch, /\+value=GOOD/);
+  assert.equal(run.unused, 0);
 });
 
 test("finalizer, pi-standard", { skip: "does not apply: pi-standard is one session with no finalizer; repair rounds are pi-single-budgeted" });
