@@ -4,6 +4,19 @@
   "revision": "2026-07-r4",
   "sourceTreeSha256": "ecb3019bc107acf1f4f95928c27e58cd9b2a681899779e1ada58abfd2dde2254",
   "verifiedOn": "2026-11-28",
+  "harborVersion": "0.27.0",
+  "languages": {
+    "go": 21,
+    "java": 21,
+    "python": 20,
+    "rust": 25,
+    "typescript": 24
+  },
+  "networkRequired": [
+    "livekit__agents-5944",
+    "mvanhorn__cli-printing-press-2002",
+    "ubugeeei-prod__vize-1508"
+  ],
   "tasks": [
     {
       "id": "ArcadeData__arcadedb-4281",

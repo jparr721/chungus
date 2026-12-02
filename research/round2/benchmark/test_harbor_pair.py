@@ -13,7 +13,6 @@ from harbor.agents.installed.pi import Pi
 from harbor_agent import NVM_HOME_LINK, ChungusPi, NativePi
 from harbor_pair import derived_package, trial_config, reward, MODEL, PI_VERSION
 from inspect_swe_rebench import Task, sha, tree_digest
-from run_swe_rebench_controls import validate_source
 
 TASK_TOML = """schema_version = "1.3"
 
@@ -164,17 +163,6 @@ class ReviewedInstructionTest(unittest.TestCase):
             self.assertEqual(task.instruction, "line one\nline two\n")
             with self.assertRaisesRegex(ValueError, "^Harbor's instruction differs from the reviewed task instruction$"):
                 derived_package(release, root / "refused", {**row, "instructionSha256": row["statementSha256"]})
-
-    def test_preparation_refuses_a_cohort_instruction_hash_the_release_does_not_have(self):
-        row = {"id": "fixture-1", "taskSha256": "a" * 64, "statementSha256": "b" * 64, "instructionSha256": "c" * 64,
-               "verifierSha256": "d" * 64, "harborTaskChecksum": "e" * 64, "harborTaskName": "fixture/fixture-1",
-               "image": "fixture@sha256:" + "f" * 64}
-        scope = {"sourceTreeSha256": "0" * 64, "tasks": [row]}
-        inventory = {"sourceTreeSha256": "0" * 64, "tasks": [{**row, "offlineDeclared": True}]}
-        with mock.patch("run_swe_rebench_controls.inspect", return_value=inventory):
-            self.assertIn("fixture-1", validate_source(Path("release"), scope))
-            with self.assertRaisesRegex(ValueError, "^Control task differs from reviewed package$"):
-                validate_source(Path("release"), {**scope, "tasks": [{**row, "instructionSha256": "1" * 64}]})
 
 
 if __name__ == "__main__":

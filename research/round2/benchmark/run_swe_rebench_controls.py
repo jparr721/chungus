@@ -1,7 +1,8 @@
 """Validate official SWE-rebench graders with nop/oracle controls only.
 
 This runner has no model, agent import, arbitrary task selection or candidate
-execution interface. The downloaded release stays immutable.
+execution interface. The downloaded release stays immutable. The cohort file and
+the release's inventory file are data; their hashes are recorded, not pinned.
 """
 import asyncio
 import json
@@ -15,29 +16,36 @@ from pathlib import Path
 
 from inspect_swe_rebench import inspect, read_regular, sha, tree_digest, Task
 
-SCOPE_SHA256 = "bde5dbaa38d029b52547a3a52e5b67e4254094c0728b3a98eb136a89c6b2c995"
 CONTROL_KINDS = (("baseline", "nop"), ("reference", "oracle"))
 PREFIX = "CHUNGUS_CONTROL "
 
 
 def load_scope(path):
-    raw = read_regular(path)
-    if sha(raw) != SCOPE_SHA256:
-        raise ValueError("The installed ordinary-engineering control cohort has changed")
-    scope = json.loads(raw)
-    if (scope["schemaVersion"] != 1 or scope["revision"] != "2026-07-r4"
-            or scope["networkMode"] != "no-network" or len(scope["tasks"]) != 24):
-        raise ValueError("Unexpected control cohort")
+    """The reviewed cohort: which release tasks run, with the hashes each must have."""
+    scope = json.loads(read_regular(Path(path)))
+    tasks = scope.get("tasks") if isinstance(scope, dict) else None
+    if (scope.get("schemaVersion") != 1 or scope.get("networkMode") != "no-network" or not isinstance(tasks, list) or not tasks
+            or not all(isinstance(scope.get(key), str) for key in ("dataset", "revision", "sourceTreeSha256"))):
+        raise ValueError("Expected a cohort with dataset, revision, sourceTreeSha256, networkMode no-network and tasks")
+    ids = [row.get("id") if isinstance(row, dict) else None for row in tasks]
+    if not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
+        raise ValueError("The cohort lists an invalid or repeated task ID")
     return scope
 
 
-def validate_source(root, scope):
-    inventory = inspect(root)
-    if inventory["sourceTreeSha256"] != scope["sourceTreeSha256"]:
-        raise ValueError("Downloaded release does not match the control cohort")
+def scope_sha256(path):
+    return sha(read_regular(Path(path)))
+
+
+def validate_source(root, scope, inventory_path=None):
+    inventory = inspect(root, inventory_path)
+    if any(inventory[key] != scope[key] for key in ("dataset", "revision", "sourceTreeSha256")):
+        raise ValueError("Downloaded release does not match the cohort's release")
     by_id = {task["id"]: task for task in inventory["tasks"]}
     for task in scope["tasks"]:
-        source = by_id[task["id"]]
+        source = by_id.get(task["id"])
+        if source is None:
+            raise ValueError(f"Cohort task {task['id']} is not in the release")
         for key in ("taskSha256", "statementSha256", "instructionSha256", "verifierSha256",
                     "harborTaskChecksum", "harborTaskName", "image"):
             if source[key] != task[key]:
@@ -83,7 +91,7 @@ def progress(done, total, identifier, kind, state):
 
 def write_index(output, scope, done, complete):
     data = {"schemaVersion": 1, "dataset": scope["dataset"], "revision": scope["revision"],
-            "sourceTreeSha256": scope["sourceTreeSha256"], "scopeSha256": SCOPE_SHA256,
+            "sourceTreeSha256": scope["sourceTreeSha256"], "scopeSha256": scope["sha256"],
             "controlReceipts": done, "complete": complete}
     temp = output / "control-index.tmp"
     temp.write_text(json.dumps(data, indent=2) + "\n")
@@ -99,12 +107,12 @@ def require_docker():
         raise RuntimeError("Docker is not accessible to the Pi process; no trials started") from exc
 
 
-async def run_controls(root, output, scope):
-    # Imports are from the pinned, installed Harbor 0.27.0 distribution.
+async def run_controls(root, output, scope, inventory_path=None):
+    # Imports are from the installed Harbor distribution the release inventory names.
     from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig
     from harbor.trial.trial import Trial
 
-    validate_source(root, scope)
+    validate_source(root, scope, inventory_path)
     require_docker()
     if output.exists() or output.is_relative_to(root):
         raise ValueError("Controls require a new output directory outside the dataset")
@@ -159,13 +167,13 @@ async def run_controls(root, output, scope):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        raise SystemExit("Usage: run_swe_rebench_controls.py DOWNLOADED_RELEASE OUTPUT COHORT")
+    if len(sys.argv) not in (4, 5):
+        raise SystemExit("Usage: run_swe_rebench_controls.py DOWNLOADED_RELEASE OUTPUT COHORT [RELEASE_INVENTORY]")
     try:
         source = Path(sys.argv[1]).resolve(strict=True)
         output = Path(sys.argv[2]).resolve()
-        scope = load_scope(Path(sys.argv[3]))
-        asyncio.run(run_controls(source, output, scope))
+        scope = {**load_scope(Path(sys.argv[3])), "sha256": scope_sha256(Path(sys.argv[3]))}
+        asyncio.run(run_controls(source, output, scope, Path(sys.argv[4]) if len(sys.argv) == 5 else None))
     except asyncio.CancelledError:
         raise SystemExit("Harbor control validation cancelled")
     except Exception as exc:

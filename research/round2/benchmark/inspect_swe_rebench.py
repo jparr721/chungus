@@ -1,7 +1,9 @@
-"""Read the pinned SWE-rebench July 2026 Harbor release without executing it.
+"""Read a downloaded Harbor release without executing it, and check it against the release's inventory file.
 
-The inventory includes identities and hashes only. The official task instruction,
-solution and private verifier contents remain in the evaluator's local package.
+The inventory file (`releaseInventory` in the benchmark settings) records the facts the release is checked
+against: dataset, revision, tree hash, the Harbor version its task checksums were taken with, its languages,
+the tasks that need network access, and each task's source publication date. The output includes identities
+and hashes only. The official task instruction, solution and private verifier contents stay in the release.
 """
 import hashlib
 import json
@@ -15,20 +17,9 @@ from pathlib import Path
 
 from harbor.models.task.task import Task
 
-DATASET = "ibragim-badertdinov/swe-rebench-07-2026"
-REVISION = "2026-07-r4"
-README_SHA256 = "29e2bdcb51fcaec955970e4161c23e5829a83213b3c0bc7603120d370e11ae7d"
-COUNT = 111
-LANGUAGES = {"go": 21, "java": 21, "python": 20, "rust": 25, "typescript": 24}
-NETWORK_REQUIRED = {
-    "ubugeeei-prod__vize-1508",
-    "livekit__agents-5944",
-    "mvanhorn__cli-printing-press-2002",
-}
 MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_TREE_BYTES = 64 * 1024 * 1024
-# Published storage allocation for each pinned July 2026 task.
-MAX_CANDIDATE_BYTES = 10 * 1024 * 1024 * 1024
+TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}")
 
 
 def sha(data):
@@ -41,26 +32,7 @@ def read_regular(path):
     return path.read_bytes()
 
 
-def candidate_digest(path):
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("Invalid frozen candidate file")
-    size = path.stat().st_size
-    if size > MAX_CANDIDATE_BYTES:
-        raise ValueError("Frozen candidate exceeds the task storage allocation")
-    digest = hashlib.sha256()
-    count = 0
-    with path.open("rb") as file:
-        for chunk in iter(lambda: file.read(1024 * 1024), b""):
-            count += len(chunk)
-            if count > size:
-                raise ValueError("Frozen candidate changed while hashing")
-            digest.update(chunk)
-    if count != size:
-        raise ValueError("Frozen candidate changed while hashing")
-    return size, digest.hexdigest()
-
-
-def tree_digest(root, *, candidate_package=False):
+def tree_digest(root):
     # Stable path+size+content hash; unlike the Harbor checksum this pins every
     # file in the downloaded tree, including the official verifier artifacts.
     if root.is_symlink() or not root.is_dir():
@@ -73,10 +45,6 @@ def tree_digest(root, *, candidate_package=False):
         if path.is_dir():
             continue
         relative = path.relative_to(root).as_posix()
-        if candidate_package and relative == "solution/candidate.patch":
-            size, digest = candidate_digest(path)
-            entries.append([relative, size, digest])
-            continue
         data = read_regular(path)
         total += len(data)
         if total > MAX_TREE_BYTES:
@@ -86,8 +54,8 @@ def tree_digest(root, *, candidate_package=False):
 
 
 def publication_date(value):
-    # The actual r4 export stores some dates as Unix milliseconds and others
-    # as ISO timestamps without a timezone. Use the source's UTC date.
+    # Some exports store dates as Unix milliseconds and others as ISO timestamps
+    # without a timezone. Use the source's UTC date.
     if type(value) is int and 10**12 <= value < 10**13:
         moment = datetime.fromtimestamp(value / 1000, tz=timezone.utc)
     elif isinstance(value, str):
@@ -95,31 +63,55 @@ def publication_date(value):
         moment = moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
     else:
         raise ValueError("Unrecognized source PR publication date")
-    day = moment.date().isoformat()
-    if not "2026-05-15" <= day <= "2026-07-01":
-        raise ValueError("PR date outside the published July cohort")
-    return day
+    return moment.date().isoformat()
 
 
-def inspect(root):
-    # Do not fetch or install anything. The operator supplies the downloaded
-    # revision, and the installed Harbor distribution supplies its own checksum.
-    if version("harbor") != "0.27.0":
-        raise ValueError("Inventory was reviewed against Harbor 0.27.0")
+def load_inventory(path):
+    """The release's inventory file: what the downloaded release must contain."""
+    inventory = json.loads(read_regular(Path(path)))
+    tasks = inventory.get("tasks") if isinstance(inventory, dict) else None
+    if (not isinstance(tasks, list) or not tasks or inventory.get("schemaVersion") != 1
+            or not all(isinstance(inventory.get(key), str) and inventory[key]
+                       for key in ("dataset", "revision", "sourceTreeSha256", "harborVersion"))
+            or not isinstance(inventory.get("networkRequired"), list)
+            or not (inventory.get("languages") is None or isinstance(inventory["languages"], dict))):
+        raise ValueError("The release inventory needs dataset, revision, sourceTreeSha256, harborVersion, "
+                         "networkRequired and tasks")
+    ids = [row.get("id") if isinstance(row, dict) else None for row in tasks]
+    if not all(isinstance(i, str) and TASK_ID.fullmatch(i) for i in ids) or len(set(ids)) != len(ids):
+        raise ValueError("The release inventory lists an invalid or repeated task ID")
+    return inventory
+
+
+def inspect(root, inventory_path=None):
+    # Do not fetch or install anything. The operator supplies the downloaded release;
+    # the installed Harbor distribution supplies its own checksum.
+    if inventory_path is None:
+        from benchmark_settings import load_settings
+        inventory_path = load_settings()["releaseInventory"]
+    inventory = load_inventory(inventory_path)
+    if version("harbor") != inventory["harborVersion"]:
+        raise ValueError(f"The release inventory was taken with Harbor {inventory['harborVersion']}; "
+                         f"Harbor {version('harbor')} is installed")
     if root.is_symlink() or not root.is_dir():
-        raise ValueError("Use the downloaded official SWE-rebench directory")
+        raise ValueError("Use the downloaded release directory")
     root = root.resolve(strict=True)
-    if sha(read_regular(root / "README.md")) != README_SHA256:
-        raise ValueError("Downloaded README does not match the reviewed r4 release")
     snapshot_digest = tree_digest(root)
+    if snapshot_digest != inventory["sourceTreeSha256"]:
+        raise ValueError("Downloaded release does not match its inventory")
     entries = sorted(path for path in root.iterdir() if path.is_dir())
-    if len(entries) != COUNT or any(path.name != "README.md" and not path.is_dir() for path in root.iterdir()):
-        raise ValueError("Expected the complete 111-task r4 export")
+    listed = {row["id"]: row for row in inventory["tasks"]}
+    if ({path.name for path in entries} != set(listed)
+            or any(path.name != "README.md" and not path.is_dir() for path in root.iterdir())):
+        raise ValueError("Downloaded task list differs from the release inventory")
+    network_required = set(inventory["networkRequired"])
+    if not network_required <= set(listed):
+        raise ValueError("The inventory names network-required tasks that are not in the release")
     tasks = []
-    languages = {key: 0 for key in LANGUAGES}
+    languages = {}
     for path in entries:
         identifier = path.name
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}", identifier):
+        if not TASK_ID.fullmatch(identifier):
             raise ValueError("Invalid official task directory identity")
         task_config = tomllib.loads(read_regular(path / "task.toml").decode("utf-8"))
         metadata = json.loads(read_regular(path / "tests/config.json"))
@@ -135,31 +127,34 @@ def inspect(root):
         if not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}", base):
             raise ValueError("Missing official base commit")
         language = metadata.get("language")
-        if language not in LANGUAGES:
-            raise ValueError("Unknown language in the r4 snapshot")
-        languages[language] += 1
-        # Only the published, pinned FROM reference is used here, never run.
+        if not isinstance(language, str) or not language:
+            raise ValueError("Missing task language")
+        languages[language] = languages.get(language, 0) + 1
+        published = publication_date(metadata.get("created_at"))
+        if published != listed[identifier].get("solutionPublished"):
+            raise ValueError(f"{identifier}: source publication date differs from the release inventory")
+        # Only the published FROM reference is read here, never run. It must be pinned by digest.
         dockerfile = read_regular(path / "environment/Dockerfile").decode("utf-8").strip()
-        image = re.fullmatch(r"FROM (docker\.io/swerebenchv2/[A-Za-z0-9_.-]+:v0\.3\.[02]@sha256:[a-f0-9]{64})", dockerfile)
+        image = re.fullmatch(r"FROM (\S+@sha256:[a-f0-9]{64})", dockerfile)
         if image is None:
-            raise ValueError("Unexpected evaluator image reference")
+            raise ValueError("Task environment image is not pinned by digest")
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
             official = Task(path)
             checksum = official.checksum
-        if official.name != "ibragim-badertdinov/" + identifier or task_config.get("task", {}).get("name") != official.name:
+        if task_config.get("task", {}).get("name") != official.name:
             raise ValueError("Harbor package name differs from inventory")
         tasks.append({
             "id": identifier,
             "repository": repo,
             "issueUrl": f"https://github.com/{repo}/issues/{issue}",
             "solutionUrl": f"https://github.com/{repo}/pull/{pull}",
-            "solutionPublished": publication_date(metadata.get("created_at")),
+            "solutionPublished": published,
             "baseCommit": base,
             "language": language,
             "difficulty": task_config.get("metadata", {}).get("difficulty"),
             "image": image.group(1),
-            "offlineDeclared": identifier not in NETWORK_REQUIRED,
+            "offlineDeclared": identifier not in network_required,
             "harborTaskName": official.name,
             "harborTaskChecksum": checksum,
             "taskSha256": tree_digest(path),
@@ -168,18 +163,19 @@ def inspect(root):
             "instructionSha256": sha(official.instruction.encode("utf-8")),
             "verifierSha256": tree_digest(path / "tests"),
         })
-    if languages != LANGUAGES or not NETWORK_REQUIRED.issubset({task["id"] for task in tasks}):
-        raise ValueError("Downloaded task set differs from the documented release")
+    if inventory.get("languages") is not None and languages != inventory["languages"]:
+        raise ValueError("Downloaded task languages differ from the release inventory")
     if tree_digest(root) != snapshot_digest:
         raise ValueError("Task package changed during inspection")
     return {
-        "schemaVersion": 1, "dataset": DATASET, "revision": REVISION,
+        "schemaVersion": 1, "dataset": inventory["dataset"], "revision": inventory["revision"],
         "harborVersion": version("harbor"), "sourceTreeSha256": snapshot_digest,
-        "languages": languages, "tasks": tasks,
+        "languages": dict(sorted(languages.items())), "tasks": tasks,
     }
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("Usage: inspect_swe_rebench.py DOWNLOADED_RELEASE")
-    print(json.dumps(inspect(Path(sys.argv[1])), ensure_ascii=True, sort_keys=True, separators=(",", ":")))
+    if len(sys.argv) not in (2, 3):
+        raise SystemExit("Usage: inspect_swe_rebench.py DOWNLOADED_RELEASE [RELEASE_INVENTORY]")
+    print(json.dumps(inspect(Path(sys.argv[1]), sys.argv[2] if len(sys.argv) == 3 else None),
+                     ensure_ascii=True, sort_keys=True, separators=(",", ":")))
