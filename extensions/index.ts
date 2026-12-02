@@ -1,6 +1,5 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { launch, locateRun } from "../src/application.ts";
@@ -145,7 +144,13 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
 
   function defaultVersion() { return "chungus-" + new Date().toISOString().replace(/[:.]/g, "-"); }
 
-  /** Every reviewed task × standalone Pi and every Chungus configuration × attempts. */
+  /** A command that takes only `[--settings FILE]` reads that benchmark settings file, or the default one in Pi's folder. */
+  function benchmarkSettings(args: string, ctx: ExtensionCommandContext) {
+    const { values } = parseArgs({ args: wordsOf(args), options: { settings: { type: "string" } }, strict: true });
+    return loadBenchmarkSettings(resolve(ctx.cwd, values.settings ?? BENCHMARK_DEFAULTS.file));
+  }
+
+  /** Every chosen task × standalone Pi and every chosen setup × attempts, all with the model selected in Pi. */
   async function startFullBenchmark(args: string, ctx: ExtensionCommandContext) {
     const chosen = selectedModel(ctx);
     if (!chosen) return;
@@ -222,12 +227,14 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
     if (/^swe-rebench full(?:\s|$)/.test(raw.trim())) return startFullBenchmark(raw.trim().slice("swe-rebench full".length), ctx);
     if (/^swe-rebench resume(?:\s|$)/.test(raw.trim())) return resumeFullBenchmark(raw.trim().slice("swe-rebench resume".length), ctx);
     if (/^swe-rebench retry-errors(?:\s|$)/.test(raw.trim())) return resumeFullBenchmark(raw.trim().slice("swe-rebench retry-errors".length), ctx, true);
-    if (raw.trim() === "swe-rebench controls") {
+    if (/^swe-rebench controls(?:\s|$)/.test(raw.trim())) {
       if (!ctx.hasUI) { ctx.ui.notify("Start Harbor controls from interactive Pi.", "warning"); return; }
       starting = true;
       try {
+        const settings = await benchmarkSettings(raw.trim().slice("swe-rebench controls".length), ctx);
         if (!await ctx.ui.confirm("Validate the official SWE-rebench graders?",
-          "24 reviewed ordinary engineering tasks × two official Harbor controls (untouched base and reference solution). " +
+          `Release: ${settings.release}\n` +
+          "Every task in the control cohort × two official Harbor controls (untouched base and reference solution). " +
           "No paid model calls. Docker may pull the pinned task images; execution is network-disabled. " +
           "The downloaded release is unchanged. These controls are not model benchmark results.") || shutdown) return;
         clearBenchmarkView(ctx.ui);
@@ -240,11 +247,13 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
           ctx.ui.setWidget("chungus-benchmark", [state.stage, "No inference. Use /chungus-cancel to stop."]);
         }
         refresh();
-        const handle = (dependencies.startControls ?? startSweRebenchControls)({ onStage(line) { state.stage = line; refresh(); } });
+        const handle = (dependencies.startControls ?? startSweRebenchControls)({ release: settings.release, runs: settings.output,
+          onStage(line) { state.stage = line; refresh(); } });
         state.directory = handle.directory;
         activeControls = handle;
         void handle.result.then(({ audit, cancelled, interrupted }) => {
-          state.stage = `${audit.validTasks}/${audit.controlTasks} tasks passed both controls; ${audit.receipts}/48 native receipts. ` +
+          const expected = audit.tasks.reduce((sum, task) => sum + task.checks.length, 0);
+          state.stage = `${audit.validTasks}/${audit.controlTasks} tasks passed both controls; ${audit.receipts}/${expected} native receipts. ` +
             (interrupted ? "Partial control run; " : "") + "No inference started.";
           if (!shutdown) ctx.ui.notify(`${state.stage}\nAudit: ${join(handle.directory, "control-audit.json")}`, cancelled || interrupted ? "warning" : "info");
         }, error => {
@@ -258,16 +267,25 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       finally { starting = false; }
       return;
     }
-    if (raw.trim() === "swe-rebench") {
+    if (raw.trim() === "swe-rebench" || raw.trim().startsWith("swe-rebench --")) {
       if (!ctx.hasUI || !ctx.model) { ctx.ui.notify("Select the study model in Pi first.", "warning"); return; }
+      const model = ctx.model;
       starting = true;
-      const dataRoot = join(homedir(), ".cache", "chungus", "benchmarks");
-      const directory = join(dataRoot, "swe-rebench-july-2026", "reviewed");
       let inspected: Awaited<ReturnType<typeof inspectSweRebenchInventory>> | undefined;
+      const summary = (inspection: NonNullable<typeof inspected>) => `Inspected ${inspection.tasks} real tasks (${inspection.offlineDeclared} declared offline-compatible, ` +
+        `${inspection.dateEligible[`${model.provider}/${model.id}`] ?? "unknown"} date-eligible for this model) in ${inspection.revision}; ` +
+        `${inspection.workspace.metadataCompatible}/${inspection.workspace.controlCandidates} control tasks pass workspace metadata checks ` +
+        `(${inspection.workspace.compatibleRepositories} distinct repositories)`;
       try {
-        inspected = await (dependencies.inspectSweRebench ?? inspectSweRebenchInventory)(join(dataRoot, "swe-rebench-07-2026"));
+        const settings = await benchmarkSettings(raw.trim().slice("swe-rebench".length), ctx);
+        inspected = await (dependencies.inspectSweRebench ?? inspectSweRebenchInventory)(settings.release);
         if (shutdown) return;
-        const result = await (dependencies.reviewSweRebench ?? reviewSweRebenchDirectory)(directory, {
+        if (settings.review === undefined) {
+          ctx.ui.notify(`SWE-rebench blocked: ${summary(inspected)}. There is no review folder in the benchmark settings (review), ` +
+            "so no cohort review or control receipts were checked. No paid attempts started.", "warning");
+          return;
+        }
+        const result = await (dependencies.reviewSweRebench ?? reviewSweRebenchDirectory)(settings.review, {
           provider: ctx.model.provider, id: ctx.model.id, thinkingLevel: ctx.thinkingLevel ?? pi.getThinkingLevel(),
         }, inspected.bytes);
         ctx.ui.notify(`SWE-rebench ${inspected.revision}: ${result.eligible.length}/${result.publishedTasks} eligible, ${result.attempts} planned attempts, nominal ${result.nominalUsd.toFixed(2)}.\n` +
@@ -276,7 +294,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
           "Readiness review only: independent evaluator integration must be verified before live execution. No paid attempts started.", "warning");
       } catch (error) {
         const reason = inspected && (error as NodeJS.ErrnoException).code === "ENOENT"
-          ? `Inspected ${inspected.tasks} real tasks (${inspected.offlineDeclared} declared offline-compatible, ${inspected.dateEligible[`${ctx.model.provider}/${ctx.model.id}`] ?? "unknown"} date-eligible for this model) in ${inspected.revision}; ${inspected.workspace.metadataCompatible}/${inspected.workspace.controlCandidates} control tasks pass workspace metadata checks (${inspected.workspace.compatibleRepositories} distinct repositories). A bound cohort review and official control receipts are still missing`
+          ? `${summary(inspected)}. A bound cohort review and official control receipts are still missing`
           : error instanceof Error ? error.message : "Review failed";
         ctx.ui.notify(`SWE-rebench blocked: ${reason}. No paid attempts started.`, "warning");
       } finally { starting = false; }

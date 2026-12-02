@@ -60,7 +60,7 @@ async function harborPython() {
     const first = (await readFile(target, "utf8")).split("\n", 1)[0] ?? "";
     const interpreter = first.startsWith("#!") ? first.slice(2).trim() : "";
     if (!isAbsolute(interpreter) || !/\/python(?:\d+(?:\.\d+)*)?$/.test(interpreter))
-      throw new Error("Cannot identify the Python environment of the installed Harbor 0.27.0 CLI");
+      throw new Error("Cannot identify the Python environment of the installed Harbor CLI");
     await access(interpreter, constants.X_OK);
     return interpreter;
   }
@@ -79,18 +79,28 @@ export async function inspectSweRebenchInventory(directory: string) {
   const { stdout } = await promisify(execFile)(python, ["-B", helper, directory], {
     env: preparationEnvironment(), timeout: 60_000, maxBuffer: 2 * 1024 * 1024, encoding: "utf8",
   });
-  const snapshot = obj(JSON.parse(stdout), "Harbor inventory");
-  if (snapshot.dataset !== "ibragim-badertdinov/swe-rebench-07-2026" || snapshot.revision !== "2026-07-r4" ||
-      snapshot.harborVersion !== "0.27.0" || !Array.isArray(snapshot.tasks) || snapshot.tasks.length !== 111 ||
+  const provenance: unknown = JSON.parse(await readFile(join(root, provenanceFile), "utf8"));
+  const snapshot = checkReleaseIdentity(JSON.parse(stdout), provenance);
+  const tasks = snapshot.tasks as unknown[];
+
+  const bound = bindSweRebenchProvenance(snapshot, provenance);
+  const workspace = bindSweRebenchWorkspaceAudit(bound.snapshot, await readFile(join(root, workspaceFile)), await readFile(join(root, scopeFile)));
+  return { bytes: Buffer.from(JSON.stringify(workspace.snapshot), "utf8"), revision: snapshot.revision as string, tasks: tasks.length,
+    workspace: workspace.summary,
+    sourceTreeSha256: snapshot.sourceTreeSha256 as string, dateEligible: bound.dateEligible,
+    offlineDeclared: tasks.filter(task => obj(task, "Harbor task").offlineDeclared === true).length };
+}
+
+/** The inspected release must be the one its shipped provenance data describes: the same dataset, revision and
+ * number of tasks, with an exact source tree digest. No Harbor version or task count is fixed in code. */
+export function checkReleaseIdentity(rawSnapshot: unknown, rawProvenance: unknown): Record<string, unknown> {
+  const snapshot = obj(rawSnapshot, "Harbor inventory"), provenance = obj(rawProvenance, "release provenance");
+  if (typeof snapshot.dataset !== "string" || snapshot.dataset !== provenance.dataset ||
+      typeof snapshot.revision !== "string" || snapshot.revision !== provenance.revision ||
+      !Array.isArray(snapshot.tasks) || !Array.isArray(provenance.tasks) || snapshot.tasks.length !== provenance.tasks.length ||
       typeof snapshot.sourceTreeSha256 !== "string" || !/^[a-f0-9]{64}$/.test(snapshot.sourceTreeSha256))
     throw new Error("Unexpected inspected SWE-rebench release identity");
-
-  const bound = bindSweRebenchProvenance(snapshot, JSON.parse(await readFile(join(root, provenanceFile), "utf8")));
-  const workspace = bindSweRebenchWorkspaceAudit(bound.snapshot, await readFile(join(root, workspaceFile)), await readFile(join(root, scopeFile)));
-  return { bytes: Buffer.from(JSON.stringify(workspace.snapshot), "utf8"), revision: snapshot.revision, tasks: snapshot.tasks.length,
-    workspace: workspace.summary,
-    sourceTreeSha256: snapshot.sourceTreeSha256, dateEligible: bound.dateEligible,
-    offlineDeclared: snapshot.tasks.filter(task => obj(task, "Harbor task").offlineDeclared === true).length };
+  return snapshot;
 }
 
 /** Pass no model keys, authentication material or arbitrary environment secrets to the preparation child. */
@@ -652,33 +662,38 @@ export async function resumeNativeHarborBenchmark(options: BenchmarkCredentials 
   return launchHarborBenchmark(directory, { ...options, resume: true });
 }
 
-/** Run only the fixed, reviewed no-model Harbor controls. No inference keys,
- * model selection or arbitrary task/agent configuration are accepted here. */
-export function startSweRebenchControls(options: { onStage: (line: string) => void }): SweRebenchControlHandle {
+/** One progress line from the controls helper, with the total the helper reports. */
+export function controlProgress(line: string): string | undefined {
+  if (!line.startsWith("CHUNGUS_CONTROL ")) return undefined;
+  try {
+    const row = obj(JSON.parse(line.slice("CHUNGUS_CONTROL ".length)), "control progress");
+    if (Number.isSafeInteger(row.done) && Number.isSafeInteger(row.total) && (row.total as number) > 0 &&
+        typeof row.task === "string" && typeof row.kind === "string" && typeof row.state === "string")
+      return textLine(`${row.done}/${row.total} · ${row.task} · ${row.kind} · ${row.state}`);
+  } catch { /* Ignore malformed or private grader output. */ }
+  return undefined;
+}
+
+/** Run only the fixed, reviewed no-model Harbor controls on the `release` from the benchmark settings, writing to a
+ * new folder in `runs`. No inference keys, model selection or arbitrary task/agent configuration are accepted here. */
+export function startSweRebenchControls(options: { release: string; runs: string; onStage: (line: string) => void }): SweRebenchControlHandle {
   const helper = "research/round2/benchmark/run_swe_rebench_controls.py";
   const scope = "research/round2/benchmark/swe-rebench-control-cohort.json";
   const root = benchmarkRoot(import.meta.dirname, [helper, scope, "research/round2/benchmark/inspect_swe_rebench.py"]);
-  const dataRoot = join(homedir(), ".cache", "chungus", "benchmarks");
-  const directory = join(dataRoot, "swe-rebench-july-2026", "controls", randomUUID());
+  const directory = join(options.runs, "controls", randomUUID());
   const controller = new AbortController();
   const result = (async () => {
     const scopeBytes = await readFile(join(root, scope));
     if (sha256(scopeBytes) !== SWEREBENCH_CONTROL_COHORT_SHA256) throw new Error("Installed control cohort changed");
     const python = await harborPython();
     controller.signal.throwIfAborted();
-    const exit = await runHelper(python, ["-B", join(root, helper), join(dataRoot, "swe-rebench-07-2026"), directory, join(root, scope)], {
+    const exit = await runHelper(python, ["-B", join(root, helper), options.release, directory, join(root, scope)], {
       cwd: root, env: preparationEnvironment(), signal: controller.signal, launchMessage: "Could not start Harbor control validation",
       // A cancelled run still audits the controls that settled.
       rejectOnAbort: false,
       onStdout(line) {
-        if (!line.startsWith("CHUNGUS_CONTROL ")) return;
-        try {
-          const row = obj(JSON.parse(line.slice("CHUNGUS_CONTROL ".length)), "control progress");
-          if (Number.isInteger(row.done) && row.total === 48 && typeof row.task === "string" &&
-              typeof row.kind === "string" && typeof row.state === "string") {
-            options.onStage(textLine(`${row.done}/48 · ${row.task} · ${row.kind} · ${row.state}`));
-          }
-        } catch { /* Ignore malformed or private grader output. */ }
+        const progress = controlProgress(line);
+        if (progress) options.onStage(progress);
       },
     }).then(({ code, stderrTail }) => {
       if (stderrTail.includes(DOCKER_UNAVAILABLE)) throw new Error("Docker is not accessible to Pi. No trials or paid calls started.");

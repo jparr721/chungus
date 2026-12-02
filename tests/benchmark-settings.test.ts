@@ -14,9 +14,9 @@ test("benchmark settings state their defaults and resolve paths next to the sett
     attempts: 3, parallel: 12 });
   assert.deepEqual([BENCHMARK_DEFAULTS.attempts, BENCHMARK_DEFAULTS.parallel], [3, 12]);
   const explicit = parseBenchmarkSettings({ release: "/data/release", output: "~/runs", setups, attempts: 1, parallel: 2,
-    tasks: ["a__b-1", "c__d-2"] }, "/bench/settings.json");
-  assert.deepEqual([explicit.release, explicit.output, explicit.attempts, explicit.parallel, explicit.tasks],
-    ["/data/release", join(homedir(), "runs"), 1, 2, ["a__b-1", "c__d-2"]]);
+    tasks: ["a__b-1", "c__d-2"], review: "reviewed" }, "/bench/settings.json");
+  assert.deepEqual([explicit.release, explicit.output, explicit.attempts, explicit.parallel, explicit.tasks, explicit.review],
+    ["/data/release", join(homedir(), "runs"), 1, 2, ["a__b-1", "c__d-2"], "/bench/reviewed"]);
 });
 
 test("benchmark settings reject missing, duplicate or invalid entries", () => {

@@ -13,7 +13,8 @@ import { keys, loadConfig, record, requiredText } from "../src/config.ts";
  *     "output": "DIR",                  where benchmark runs are written (default: "runs" next to this file)
  *     "attempts": 3,                    attempts per task and setup (default 3)
  *     "parallel": 12,                   trials at a time (default 12)
- *     "tasks": ["task-id", ...]         optional task filter (default: every task the release provides)
+ *     "tasks": ["task-id", ...],        optional task filter (default: every task the release provides)
+ *     "review": "DIR"                   optional readiness review folder (review.json and its control receipts)
  *   }
  *
  * `/chungus benchmark swe-rebench full` flags override setups, attempts, parallel, release and tasks.
@@ -36,6 +37,7 @@ export interface BenchmarkSettings {
   readonly attempts: number;
   readonly parallel: number;
   readonly tasks?: readonly string[];
+  readonly review?: string;
 }
 
 export interface BenchmarkOverrides {
@@ -74,7 +76,7 @@ function taskFilter(value: unknown): string[] {
 }
 
 export function parseBenchmarkSettings(raw: unknown, file: string): BenchmarkSettings {
-  const row = keys(raw, "benchmark settings", ["release", "output", "setups", "attempts", "parallel", "tasks"]);
+  const row = keys(raw, "benchmark settings", ["release", "output", "setups", "attempts", "parallel", "tasks", "review"]);
   const base = dirname(file);
   if (!Array.isArray(row.setups) || !row.setups.length) throw new Error("Benchmark settings need at least one entry in setups");
   const setups = row.setups.map(value => {
@@ -90,6 +92,7 @@ export function parseBenchmarkSettings(raw: unknown, file: string): BenchmarkSet
     setups, attempts: count(row.attempts ?? BENCHMARK_DEFAULTS.attempts, "attempts"),
     parallel: count(row.parallel ?? BENCHMARK_DEFAULTS.parallel, "parallel"),
     ...(row.tasks === undefined ? {} : { tasks: taskFilter(row.tasks) }),
+    ...(row.review === undefined ? {} : { review: path(row.review, "review", base) }),
   };
 }
 
