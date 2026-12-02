@@ -14,7 +14,9 @@ import { keys, loadConfig, record, requiredText } from "../src/config.ts";
  *     "attempts": 3,                    attempts per task and setup (default 3)
  *     "parallel": 12,                   trials at a time (default 12)
  *     "tasks": ["task-id", ...],        optional task filter (default: every task the release provides)
- *     "review": "DIR"                   optional readiness review folder (review.json and its control receipts)
+ *     "review": "DIR",                  optional readiness review folder (review.json and its control receipts)
+ *     "cutoffs": { "provider/model": "YYYY-MM-DD" }
+ *                                       optional known training cutoffs; the readiness review reports a model without one
  *   }
  *
  * `/chungus benchmark swe-rebench full` flags override setups, attempts, parallel, release and tasks.
@@ -38,6 +40,8 @@ export interface BenchmarkSettings {
   readonly parallel: number;
   readonly tasks?: readonly string[];
   readonly review?: string;
+  /** Known training cutoffs by "provider/model". */
+  readonly cutoffs?: Readonly<Record<string, string>>;
 }
 
 export interface BenchmarkOverrides {
@@ -75,8 +79,18 @@ function taskFilter(value: unknown): string[] {
   return tasks;
 }
 
+function cutoffTable(value: unknown): Record<string, string> {
+  return Object.fromEntries(Object.entries(record(value, "cutoffs")).map(([model, cutoff]) => {
+    if (!/^[^/\s]+\/\S+$/.test(model)) throw new Error(`cutoffs keys must be provider/model, not ${model}`);
+    const day = typeof cutoff === "string" ? cutoff : "";
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(Date.parse(day)) || new Date(day).toISOString().slice(0, 10) !== day)
+      throw new Error(`The ${model} cutoff must be a YYYY-MM-DD date`);
+    return [model, day];
+  }));
+}
+
 export function parseBenchmarkSettings(raw: unknown, file: string): BenchmarkSettings {
-  const row = keys(raw, "benchmark settings", ["release", "output", "setups", "attempts", "parallel", "tasks", "review"]);
+  const row = keys(raw, "benchmark settings", ["release", "output", "setups", "attempts", "parallel", "tasks", "review", "cutoffs"]);
   const base = dirname(file);
   if (!Array.isArray(row.setups) || !row.setups.length) throw new Error("Benchmark settings need at least one entry in setups");
   const setups = row.setups.map(value => {
@@ -93,6 +107,7 @@ export function parseBenchmarkSettings(raw: unknown, file: string): BenchmarkSet
     parallel: count(row.parallel ?? BENCHMARK_DEFAULTS.parallel, "parallel"),
     ...(row.tasks === undefined ? {} : { tasks: taskFilter(row.tasks) }),
     ...(row.review === undefined ? {} : { review: path(row.review, "review", base) }),
+    ...(row.cutoffs === undefined ? {} : { cutoffs: cutoffTable(row.cutoffs) }),
   };
 }
 

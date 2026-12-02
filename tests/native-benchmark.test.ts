@@ -10,6 +10,7 @@ import type { NativeBenchmarkHandle, SweRebenchControlHandle } from "../extensio
 import { prepare } from "../research/round2/benchmark/prepare.ts";
 import { sha256 } from "../src/storage/runs.ts";
 import { benchmarkConfig } from "../src/harbor-diagnostic.ts";
+import type { reviewSweRebenchDirectory } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 const dataset = "livecodebench/code_generation_lite:v6-smoke-sliced";
 const revision = "0fe84c3912ea0c4d4a78037083943e8f0c4dd505:test6.jsonl:bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5";
@@ -147,12 +148,13 @@ test("there is no one-task paired diagnostic command; one task runs through the 
 });
 
 test("SWE-rebench readiness reads the release and review folders from the benchmark settings and cannot dispatch inference", async t => {
-  const root = await settingsFolder(t, { review: "reviewed" });
+  const root = await settingsFolder(t, { review: "reviewed", cutoffs: { "openai/fixture-luna": "2026-05-18" } });
   const fake = fakePi(true, "fixture-luna", root);
   let reviewed = 0, inspected = "";
   chungus(fake.pi, { startBenchmark: () => { throw new Error("must not run the old benchmark"); },
-    inspectSweRebench: async release => {
+    inspectSweRebench: async (release, cutoffs) => {
       inspected = release;
+      assert.deepEqual(cutoffs, { "openai/fixture-luna": "2026-05-18" });
       return { bytes: Buffer.from("fixture"), revision: "fixture-r1", tasks: 5,
         sourceTreeSha256: "a".repeat(64), offlineDeclared: 4, dateEligible: {},
         workspace: { controlCandidates: 2, metadataCompatible: 2, incompatible: 0, unknown: 0, additionalCompatible: 0, compatibleRepositories: 1, audited: 2 } };
@@ -161,7 +163,7 @@ test("SWE-rebench readiness reads the release and review folders from the benchm
       assert.equal(directory, join(root, "reviewed"));
       assert.equal(snapshot.toString(), "fixture");
       reviewed++;
-      assert.equal(selected.id, "fixture-luna");
+      assert.deepEqual(selected, { provider: "openai", id: "fixture-luna", thinkingLevel: "medium", cutoff: "2026-05-18" });
       throw Object.assign(new Error("missing inventory"), { code: "ENOENT" });
     } });
   await fake.handlers.get("chungus")!("benchmark swe-rebench", fake.ctx);
@@ -277,6 +279,23 @@ test("control progress takes its total from the controls helper, not a fixed rec
   assert.equal(controlProgress(line({ done: 1, total: 0, task: "t", kind: "baseline", state: "settled" })), undefined);
   assert.equal(controlProgress("CHUNGUS_CONTROL not json"), undefined);
   assert.equal(controlProgress("ordinary output"), undefined);
+});
+
+test("readiness reports an unknown training cutoff instead of refusing", async t => {
+  const fake = fakePi(true, "fixture-luna", await settingsFolder(t, { review: "reviewed" }));
+  let selectedCutoff: unknown = "unset";
+  chungus(fake.pi, {
+    inspectSweRebench: async () => ({ bytes: Buffer.from("fixture"), revision: "fixture-r1", tasks: 5, sourceTreeSha256: "a".repeat(64),
+      offlineDeclared: 4, dateEligible: {}, workspace: { controlCandidates: 2, metadataCompatible: 2, incompatible: 0, unknown: 0,
+        additionalCompatible: 0, compatibleRepositories: 1, audited: 2 } }),
+    reviewSweRebench: async (_directory, selected) => {
+      selectedCutoff = selected.cutoff;
+      return { eligible: [{}], publishedTasks: 5, attempts: 8, nominalUsd: 1, blockers: [],
+        notes: ["No training cutoff is known for openai/fixture-luna."] } as unknown as Awaited<ReturnType<typeof reviewSweRebenchDirectory>>;
+    } });
+  await fake.handlers.get("chungus")!("benchmark swe-rebench", fake.ctx);
+  assert.equal(selectedCutoff, undefined);
+  assert.match(fake.notifications.at(-1)!, /1\/5 eligible[\s\S]*No training cutoff is known for openai\/fixture-luna/);
 });
 
 test("readiness reports incompatible tasks without preventing assessment of a preregistered compatible subset", async t => {

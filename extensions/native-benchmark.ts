@@ -75,7 +75,7 @@ async function harborPython() {
 }
 
 /** Read the actual downloaded release, with no Docker, network or inference. */
-export async function inspectSweRebenchInventory(directory: string) {
+export async function inspectSweRebenchInventory(directory: string, cutoffs: Readonly<Record<string, string>> = {}) {
   const relativeHelper = "research/round2/benchmark/inspect_swe_rebench.py";
   const provenanceFile = "research/round2/benchmark/swe-rebench-2026-07-r4-provenance.json";
   const scopeFile = "research/round2/benchmark/swe-rebench-control-cohort.json";
@@ -90,7 +90,7 @@ export async function inspectSweRebenchInventory(directory: string) {
   const snapshot = checkReleaseIdentity(JSON.parse(stdout), provenance);
   const tasks = snapshot.tasks as unknown[];
 
-  const bound = bindSweRebenchProvenance(snapshot, provenance);
+  const bound = bindSweRebenchProvenance(snapshot, provenance, cutoffs);
   const workspace = bindSweRebenchWorkspaceAudit(bound.snapshot, await readFile(join(root, workspaceFile)), await readFile(join(root, scopeFile)));
   return { bytes: Buffer.from(JSON.stringify(workspace.snapshot), "utf8"), revision: snapshot.revision as string, tasks: tasks.length,
     workspace: workspace.summary,

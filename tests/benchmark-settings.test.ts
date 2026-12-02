@@ -14,9 +14,9 @@ test("benchmark settings state their defaults and resolve paths next to the sett
     attempts: 3, parallel: 12 });
   assert.deepEqual([BENCHMARK_DEFAULTS.attempts, BENCHMARK_DEFAULTS.parallel], [3, 12]);
   const explicit = parseBenchmarkSettings({ release: "/data/release", output: "~/runs", setups, attempts: 1, parallel: 2,
-    tasks: ["a__b-1", "c__d-2"], review: "reviewed" }, "/bench/settings.json");
-  assert.deepEqual([explicit.release, explicit.output, explicit.attempts, explicit.parallel, explicit.tasks, explicit.review],
-    ["/data/release", join(homedir(), "runs"), 1, 2, ["a__b-1", "c__d-2"], "/bench/reviewed"]);
+    tasks: ["a__b-1", "c__d-2"], review: "reviewed", cutoffs: { "fixture-lab/coder": "2026-05-18" } }, "/bench/settings.json");
+  assert.deepEqual([explicit.release, explicit.output, explicit.attempts, explicit.parallel, explicit.tasks, explicit.review, explicit.cutoffs],
+    ["/data/release", join(homedir(), "runs"), 1, 2, ["a__b-1", "c__d-2"], "/bench/reviewed", { "fixture-lab/coder": "2026-05-18" }]);
 });
 
 test("benchmark settings reject missing, duplicate or invalid entries", () => {
@@ -32,6 +32,8 @@ test("benchmark settings reject missing, duplicate or invalid entries", () => {
     [{ release: "r", setups, tasks: ["a", "a"] }, /Duplicate task/],
     [{ release: "r", setups, tasks: [] }, /tasks/],
     [{ release: "r", setups, mapBuilder: "none" }, /mapBuilder/],
+    [{ release: "r", setups, cutoffs: { "fixture-lab/coder": "May 2026" } }, /cutoff/],
+    [{ release: "r", setups, cutoffs: { coder: "2026-05-18" } }, /provider\/model/],
   ] as const) assert.throws(() => parseBenchmarkSettings(raw, file), pattern);
 });
 

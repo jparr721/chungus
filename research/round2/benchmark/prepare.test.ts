@@ -86,7 +86,12 @@ test("primary cohort rejects pre-cutoff tasks, incomplete private suites and wea
   assert.throws(() => validatePrimaryLcbCohort(cohort, rows, audit([{ ...tasks[0]!, gradedPrivateCases: 1 }, tasks[1]!]), source), /judge coverage/);
   assert.throws(() => validatePrimaryLcbCohort(cohort, rows, audit([{ ...tasks[0]!, publicPassingWrongFailsHidden: false }, tasks[1]!]), source), /judge coverage/);
   assert.throws(() => validatePrimaryLcbCohort(cohort, rows.map(row => ({ ...row, difficulty: "easy" })), audit(tasks), source), /difficulty/);
-  assert.throws(() => validatePrimaryLcbCohort({ ...cohort, modelCutoff: "2025-01-01" }, rows, audit(tasks), source), /mismatched/);
+  // The cohort's declared model and cutoff are data: any provider, and the declared cutoff sets the date window.
+  const other = validatePrimaryLcbCohort({ ...cohort, modelProvider: "fixture-lab", modelId: "coder", modelCutoff: "2026-07-01" }, rows, audit(tasks), source);
+  assert.deepEqual([other.modelProvider, other.modelId, other.modelCutoff], ["fixture-lab", "coder", "2026-07-01"]);
+  assert.throws(() => validatePrimaryLcbCohort({ ...cohort, modelProvider: "fixture-lab", modelId: "coder", modelCutoff: "2026-08-15" },
+    rows, audit(tasks), source), /post-cutoff/);
+  assert.throws(() => validatePrimaryLcbCohort({ ...cohort, modelProvider: "" }, rows, audit(tasks), source), /modelProvider/);
 });
 
 test("prepare freezes only reviewed tasks, validated conditions and a separate grading index", async t => {

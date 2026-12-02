@@ -278,19 +278,23 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
         `(${inspection.workspace.compatibleRepositories} distinct repositories)`;
       try {
         const settings = await benchmarkSettings(raw.trim().slice("swe-rebench".length), ctx);
-        inspected = await (dependencies.inspectSweRebench ?? inspectSweRebenchInventory)(settings.release);
+        inspected = await (dependencies.inspectSweRebench ?? inspectSweRebenchInventory)(settings.release, settings.cutoffs ?? {});
         if (shutdown) return;
         if (settings.review === undefined) {
           ctx.ui.notify(`SWE-rebench blocked: ${summary(inspected)}. There is no review folder in the benchmark settings (review), ` +
             "so no cohort review or control receipts were checked. No paid attempts started.", "warning");
           return;
         }
+        // The training cutoff comes from the benchmark settings; without one the review says so.
+        const cutoff = settings.cutoffs?.[`${model.provider}/${model.id}`];
         const result = await (dependencies.reviewSweRebench ?? reviewSweRebenchDirectory)(settings.review, {
-          provider: ctx.model.provider, id: ctx.model.id, thinkingLevel: ctx.thinkingLevel ?? pi.getThinkingLevel(),
+          provider: model.provider, id: model.id, thinkingLevel: ctx.thinkingLevel ?? pi.getThinkingLevel(),
+          ...(cutoff === undefined ? {} : { cutoff }),
         }, inspected.bytes);
         ctx.ui.notify(`SWE-rebench ${inspected.revision}: ${result.eligible.length}/${result.publishedTasks} eligible, ${result.attempts} planned attempts, nominal ${result.nominalUsd.toFixed(2)}.\n` +
           `${inspected.workspace.metadataCompatible}/${inspected.workspace.controlCandidates} control tasks pass workspace metadata checks.\n` +
           (result.blockers.length ? result.blockers.join("\n") + "\n" : "") +
+          (result.notes.length ? result.notes.join("\n") + "\n" : "") +
           "Readiness review only: independent evaluator integration must be verified before live execution. No paid attempts started.", "warning");
       } catch (error) {
         const reason = inspected && (error as NodeJS.ErrnoException).code === "ENOENT"
