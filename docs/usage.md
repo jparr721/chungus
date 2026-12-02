@@ -129,7 +129,7 @@ Chungus refuses an unknown setting or a bad value. Before any model call, it als
 | `research.roleGuidance` | pi-task-driven | Additional planner/worker/manager/finalizer prompt text, e.g. concise handoff generation |
 | `maxCalls`, `maxTokens`, `maxCostUsd` | all | Optional limits; unset means none |
 | `timeoutMs`, `repo.roleTimeoutMs`, `repo.checks[].timeoutMs` | all | Optional deadlines for a run, a role session and a check. Unset means none |
-| `repo.maxToolCallsPerRole`, `repo.maxToolCallsPerSlot` | all | Optional tool-call budgets for one role session and for all of a run's roles together. Unset means none |
+| `repo.maxToolCallsPerRole`, `repo.maxToolCalls` | all | Optional tool-call budgets for one role session and for the whole run, all roles together. Unset means none |
 | `output` | all | Where runs are written. The default, `"runs"`, means `~/.cache/chungus/runs` |
 
 The roles each mode reads, for `models.roles` and `roles`:

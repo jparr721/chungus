@@ -176,7 +176,8 @@ async function runRepository(mode: Mode, context: RunContext, source: Repository
   /** The last candidate whose checks passed, exactly as they judged it: rollback returns to its version, even when a
    * check then rewrote a file the role changed. */
   let lastPublicValid: Awaited<ReturnType<typeof workspace.patch>> | undefined;
-  let slotToolCalls = 0;
+  /** Tool calls made by every role session of the run, for repo.maxToolCalls. */
+  let runToolCalls = 0;
   let lastModelReply: { role: string; replySha256: string } | undefined;
 
   async function retain(artifact: ContextArtifact, role: string, origin?: Record<string, unknown>) {
@@ -274,18 +275,18 @@ async function runRepository(mode: Mode, context: RunContext, source: Repository
     const offered = toolless(config, role) ? "none" : access;
     await context.phase(role);
     const limit = new AbortController();
-    const shared = policy.maxToolCallsPerSlot;
     const signal = AbortSignal.any([context.signal, limit.signal,
       ...(policy.roleTimeoutMs === undefined ? [] : [AbortSignal.timeout(policy.roleTimeoutMs)])]);
+    /** Tool calls made in this role session, for repo.maxToolCallsPerRole. */
     let roleToolCalls = 0;
     const useContext = role !== "standard" && contextPolicy !== undefined;
     const tools = offered === "none" ? [] : repositoryTools(workspace, offered === "write", () => {
       signal.throwIfAborted();
       // Tool calls, like model calls, are unbounded unless a budget is configured; every configured budget applies.
-      const slotExhausted = shared !== undefined && shared - slotToolCalls++ <= 0;
-      const roleExhausted = policy.maxToolCallsPerRole !== undefined && policy.maxToolCallsPerRole - roleToolCalls++ <= 0;
-      if (slotExhausted || roleExhausted) {
-        const exhausted = new BudgetExhausted(roleExhausted ? `Tool call ceiling reached for ${role}` : "Tool call ceiling reached for slot");
+      const runExhausted = policy.maxToolCalls !== undefined && runToolCalls++ >= policy.maxToolCalls;
+      const roleExhausted = policy.maxToolCallsPerRole !== undefined && roleToolCalls++ >= policy.maxToolCallsPerRole;
+      if (runExhausted || roleExhausted) {
+        const exhausted = new BudgetExhausted(roleExhausted ? `Tool call ceiling reached for ${role}` : "Tool call ceiling reached for the run");
         limit.abort(exhausted);
         throw exhausted;
       }
