@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import type { ContextPolicy } from "./context.ts";
+import { refuseUnusedSettings } from "./modes.ts";
 
 export const modes = ["pi-standard", "pi-gvs5h", "pi-task-driven", "pi-single-budgeted"] as const;
 export type Mode = typeof modes[number];
@@ -364,8 +365,11 @@ export function parseConfig(input: unknown): Config {
   };
 }
 
-export async function loadConfig(path: string | undefined): Promise<Config> {
-  return parseConfig(path ? JSON.parse(await readFile(path, "utf8")) as unknown : {});
+export async function loadConfig(path: string | undefined, mode?: Mode): Promise<Config> {
+  const settings: unknown = path ? JSON.parse(await readFile(path, "utf8")) : {};
+  const config = parseConfig(settings);
+  if (mode) refuseUnusedSettings(mode, settings);
+  return config;
 }
 
 export function parseMode(value: string | undefined): Mode {
