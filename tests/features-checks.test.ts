@@ -1,5 +1,5 @@
 // Rollback, the finalizer's repair and early stopping all act on public check results. These tests run
-// one repository check through a stand-in OCI runtime (no Docker): it passes when src/value.txt says GOOD.
+// one repository check, a script in the fixture folder (no Docker): it passes when src/value.txt says GOOD.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { featureFixture, json, judge, research, say, write } from "./features-harness.ts";

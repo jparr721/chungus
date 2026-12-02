@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { accessPolicy, openRepository, resolveRepository, WHOLE_REPOSITORY } from "../src/pi/workspace.ts";
 import { sha256, sha256File } from "../src/storage/runs.ts";
-import { archiveBytes, archiveListing, gitDirectory, gitIn, isolateHome, project } from "./workspace-fixture.ts";
+import { gitDirectory, gitIn, isolateHome, project } from "./workspace-fixture.ts";
 
 isolateHome();
 
@@ -52,7 +52,7 @@ test("Chungus edits the project folder itself and records versions in a hidden G
 });
 
 test("Chungus starts from the folder exactly as it is, whatever the user's index says", async t => {
-  const { root, source, store, git } = await project(t, { ...files, "src/hidden.txt": "committed\n", "src/assumed.txt": "committed\n" });
+  const { source, store, git } = await project(t, { ...files, "src/hidden.txt": "committed\n", "src/assumed.txt": "committed\n" });
   await writeFile(join(source, "src", "value.txt"), "staged\n");
   git("add", "--", "src/value.txt");
   await writeFile(join(source, "src", "switch.txt"), "unstaged\n");
@@ -76,7 +76,6 @@ test("Chungus starts from the folder exactly as it is, whatever the user's index
   const expected = [".gitignore", "src/assumed.txt", "src/hidden.txt", "src/switch.txt", "src/tool.bin", "src/untracked.txt",
     "src/value.txt"];
   assert.deepEqual(visible(await workspace.list()), expected, "protected paths stay out of listings");
-  assert.equal(await archiveListing(await workspace.archive(), root), [...expected, "tests/fixture.txt"].join("\n"));
 
   await workspace.write("src/hidden.txt", "chungus\n");
   await workspace.write("src/untracked.txt", "edited\n");
@@ -98,7 +97,6 @@ test("rollback restores the folder's files to the recorded version, including de
   await workspace.remove("src/switch.txt");
   await workspace.write("src/switch.txt/nested", "directory\n");
   const valid = await workspace.patch();
-  const archive = await archiveBytes(await workspace.archive());
   await workspace.checkpoint();
 
   await workspace.write("src/value.txt", "regressed\n");
@@ -113,7 +111,6 @@ test("rollback restores the folder's files to the recorded version, including de
 
   await workspace.restoreCheckpoint();
   assert.deepEqual(await workspace.patch(), valid);
-  assert.deepEqual(await archiveBytes(await workspace.archive()), archive);
   assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "valid\n");
   assert.equal(await readFile(join(source, "src", "added", "deep.txt"), "utf8"), "new\n");
   assert.equal(await readFile(join(source, "src", "switch.txt", "nested"), "utf8"), "directory\n");
@@ -178,7 +175,7 @@ test("paths that traverse, leave the folder through a symlink, or collide by cas
   assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "original\n");
 });
 
-test("symlinks, submodules and nested repositories stay immutable entries in reads, patches and archives", async t => {
+test("symlinks, submodules and nested repositories stay immutable entries in reads and patches", async t => {
   const { root, source, store, git } = await project(t, { "src/value.txt": "original\n" });
   await symlink("value.txt", join(source, "src", "link"));
   git("add", "--", "src/link");
@@ -216,11 +213,6 @@ test("symlinks, submodules and nested repositories stay immutable entries in rea
   const patchFile = join(root, "candidate.patch");
   await writeFile(patchFile, patch.text);
   git("apply", "--reverse", "--check", "--", patchFile);
-  const listing = await archiveListing(await workspace.archive(), root, true);
-  assert.match(listing, /src\/link -> value\.txt/);
-  assert.match(listing, /src\/value\.txt/);
-  assert.match(listing, /vendor\/module/);
-  assert.doesNotMatch(listing, /inner\.txt/);
   assert.deepEqual(await gitDirectory(source), before);
 });
 
@@ -257,7 +249,6 @@ test("workspace opens repositories beyond the former file-count, file-size and t
   assert.equal((await workspace.read("src/large.txt")).length, 17 * 1024 * 1024);
   await workspace.write("src/generated.txt", "b".repeat(5 * 1024 * 1024));
   assert.deepEqual((await workspace.patch()).files, ["src/generated.txt"]);
-  assert.ok((await archiveBytes(await workspace.archive())).length > 22 * 1024 * 1024);
   assert.equal(git("status", "--porcelain").trim(), "?? src/generated.txt");
 });
 

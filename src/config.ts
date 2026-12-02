@@ -158,7 +158,7 @@ function integer(value: unknown, label: string, min: number, max: number): numbe
 }
 
 // Node timers fire almost immediately for longer delays, so this is the only deadline ceiling.
-const MAX_TIMER_MS = 2_147_483_647;
+export const MAX_TIMER_MS = 2_147_483_647;
 function optionalDeadline(value: unknown, label: string): number | undefined {
   return value === undefined ? undefined : integer(value, label, 1, MAX_TIMER_MS);
 }

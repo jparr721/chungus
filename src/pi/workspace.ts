@@ -12,7 +12,7 @@ import type { RepoPolicy } from "../config.ts";
 /** An allowedPaths entry that permits writes anywhere in the repository (protected paths still apply). */
 export const WHOLE_REPOSITORY = "*";
 
-/** A streamed tar of the folder's current version, for isolated checks. */
+/** A streamed input of known length, as runOci takes it. */
 export interface RepositoryArchive {
   readonly byteLength: number;
   chunks(): AsyncIterable<Buffer>;
@@ -44,7 +44,6 @@ export interface RepositoryWorkspace {
   restoreCheckpoint(): Promise<void>;
   /** The diff from the starting version to the folder as it is now. */
   patch(): Promise<{ readonly text: string; readonly digest: string; readonly files: readonly string[] }>;
-  archive(): Promise<RepositoryArchive>;
 }
 
 type FileMode = "100644" | "100755";
@@ -295,125 +294,6 @@ async function readText(path: string): Promise<string> {
   } finally {
     await handle.close();
   }
-}
-
-/** Pulls lines and exact byte counts from a Git output stream. */
-class ByteReader {
-  private buffered: Buffer = EMPTY;
-  private readonly source: AsyncIterator<Buffer>;
-  constructor(source: AsyncIterable<Buffer>) {
-    this.source = source[Symbol.asyncIterator]();
-  }
-  private async more(): Promise<void> {
-    const next = await this.source.next();
-    if (next.done) throw new Error("Git ended an object stream early");
-    this.buffered = this.buffered.length ? Buffer.concat([this.buffered, next.value]) : next.value;
-  }
-  async line(): Promise<string> {
-    for (;;) {
-      const end = this.buffered.indexOf(0x0a);
-      if (end >= 0) {
-        const line = this.buffered.subarray(0, end).toString("latin1");
-        this.buffered = this.buffered.subarray(end + 1);
-        return line;
-      }
-      await this.more();
-    }
-  }
-  async *bytes(count: number): AsyncIterable<Buffer> {
-    while (count > 0) {
-      if (!this.buffered.length) await this.more();
-      const piece = this.buffered.subarray(0, count);
-      this.buffered = this.buffered.subarray(piece.length);
-      count -= piece.length;
-      yield piece;
-    }
-  }
-  async close(): Promise<void> {
-    await this.source.return?.();
-  }
-}
-
-/** One object's bytes from a `git cat-file --batch` stream, checked against the identity and size requested. */
-async function* batchObject(reader: ByteReader, oid: string, size: number): AsyncIterable<Buffer> {
-  if (await reader.line() !== `${oid} blob ${size}`) throw new Error("Git returned an unexpected object");
-  yield* reader.bytes(size);
-  for await (const end of reader.bytes(1)) if (end[0] !== 0x0a) throw new Error("Git returned an unexpected object");
-}
-
-function tarHeader(path: string, size: number, mode: number, type = "0", link: Buffer = EMPTY): Buffer {
-  const block = Buffer.alloc(512);
-  const octal = (value: number, digits: number) => value.toString(8).padStart(digits, "0") + "\0";
-  block.write(path, 0, 100);
-  block.write(octal(mode, 7), 100);
-  block.write(octal(0, 7), 108);
-  block.write(octal(0, 7), 116);
-  block.write(octal(size, 11), 124);
-  block.write(octal(0, 11), 136);
-  block.fill(32, 148, 156);
-  block.write(type, 156);
-  link.copy(block, 157, 0, 100);
-  block.write("ustar\0", 257);
-  block.write("00", 263);
-  block.write(octal(block.reduce((sum, byte) => sum + byte, 0), 6) + " ", 148);
-  return block;
-}
-
-function paxRecord(key: string, value: string): string {
-  const data = ` ${key}=${value}\n`;
-  const bytes = Buffer.byteLength(data);
-  let size = bytes;
-  while (size !== bytes + String(size).length) size = bytes + String(size).length;
-  return String(size) + data;
-}
-
-/** Regular files, symlinks (as links) and submodules (as empty directories, like an uninitialized clone). */
-function tarEntries(entries: ReadonlyMap<string, VersionEntry>, targets: ReadonlyMap<string, Buffer>,
-  objects: (oids: readonly string[]) => AsyncIterable<Buffer>): RepositoryArchive {
-  const rows: { name: string; entry: VersionEntry; type: string; mode: number; size: number; link: Buffer; pax?: { name: string; bytes: Buffer } }[] = [];
-  let length = 1024;
-  const padded = (n: number) => Math.ceil(n / 512) * 512;
-  for (const [index, path] of [...entries.keys()].sort().entries()) {
-    const entry = entries.get(path)!;
-    const type = entry.mode === "120000" ? "2" : entry.mode === "160000" ? "5" : "0";
-    let name = type === "5" ? path + "/" : path;
-    let link = targets.get(path) ?? EMPTY;
-    const records: string[] = [];
-    if (Buffer.byteLength(name) > 100) {
-      records.push(paxRecord("path", name));
-      name = "pax-" + index;
-    }
-    if (link.length > 100) {
-      records.push(paxRecord("linkpath", link.toString("utf8")));
-      link = EMPTY;
-    }
-    const pax = records.length ? { name: "pax-" + index, bytes: Buffer.from(records.join("")) } : undefined;
-    if (pax) length += 512 + padded(pax.bytes.length);
-    const size = regularMode(entry.mode) ? entry.size : 0;
-    length += 512 + padded(size);
-    rows.push({ name, entry, type, size, link, pax,
-      mode: entry.mode === "100755" ? 0o755 : regularMode(entry.mode) ? 0o644 : type === "2" ? 0o777 : 0o755 });
-  }
-  async function* chunks() {
-    const reader = new ByteReader(objects(rows.filter(({ entry }) => regularMode(entry.mode)).map(({ entry }) => entry.oid)));
-    try {
-      for (const { name, entry, type, mode, size, link, pax } of rows) {
-        if (pax) {
-          yield tarHeader(pax.name, pax.bytes.length, 0o644, "x");
-          yield pax.bytes;
-          yield Buffer.alloc(padded(pax.bytes.length) - pax.bytes.length);
-        }
-        yield tarHeader(name, size, mode, type, link);
-        if (!regularMode(entry.mode)) continue;
-        yield* batchObject(reader, entry.oid, size);
-        yield Buffer.alloc(padded(size) - size);
-      }
-      yield Buffer.alloc(1024);
-    } finally {
-      await reader.close();
-    }
-  }
-  return { byteLength: length, chunks };
 }
 
 /** Git for the hidden version record: its own Git directory in the run store, with the project folder as work tree.
@@ -766,26 +646,6 @@ export async function openRepository(
           await rm(proof, { force: true });
         }
         return { text: text(bytes), digest: createHash("sha256").update(bytes).digest("hex"), files };
-      });
-    },
-    async archive() {
-      return serial(async () => {
-        const { entries } = await snapshot();
-        const links = [...entries].filter(([, entry]) => entry.mode === "120000");
-        const targets = new Map<string, Buffer>();
-        if (links.length) {
-          const reader = new ByteReader(record.stream(["cat-file", "--batch"], links.map(([, { oid }]) => Buffer.from(oid + "\n"))));
-          try {
-            for (const [path, { oid, size }] of links) {
-              const bytes: Buffer[] = [];
-              for await (const piece of batchObject(reader, oid, size)) bytes.push(piece);
-              targets.set(path, Buffer.concat(bytes));
-            }
-          } finally {
-            await reader.close();
-          }
-        }
-        return tarEntries(entries, targets, (oids) => record.stream(["cat-file", "--batch"], oids.map((oid) => Buffer.from(oid + "\n"))));
       });
     },
   };

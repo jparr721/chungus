@@ -1,8 +1,8 @@
 // Shared offline fixture for the research feature tests (tests/features-*.test.ts).
 // Every model is local: a Pi faux chat provider plays the roles, a scripted native classifier plays the
-// decision model, and a stand-in OCI runtime answers repository checks. No network, Docker or credentials.
+// decision model, and the repository check is a script in the fixture folder. No network, Docker or credentials.
 import { execFileSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, mock } from "node:test";
@@ -20,7 +20,6 @@ export const KEEP = "KEEP " + "k".repeat(3000);
 export const DROP = "DROP " + "d".repeat(3000);
 const CHAT = "chungus-features-faux";
 const JUDGE = "chungus-features-judge";
-const IMAGE = `local/features@sha256:${"a".repeat(64)}`;
 
 export type Candidate = { readonly id: string; readonly text: string };
 export type Scorer = (purpose: string, candidate: Candidate, query: string) => number;
@@ -34,7 +33,7 @@ export interface Request {
 }
 export interface RunOptions {
   readonly research?: unknown;
-  /** Configure one repository check through the stand-in OCI runtime: it passes when a file says value=GOOD. */
+  /** Configure one repository check, the fixture's check.mjs: it passes when src/value.txt says value=GOOD. */
   readonly checks?: boolean;
   readonly maxRounds?: number;
   readonly score?: Scorer;
@@ -107,38 +106,18 @@ export async function featureFixture() {
   await writeFile(join(source, "src", "value.txt"), "value=BASE\n");
   await writeFile(join(source, "src", "keep.txt"), KEEP);
   await writeFile(join(source, "src", "drop.txt"), DROP);
+  // The repository check runs in the folder; the roles may edit only src, so they cannot change it.
+  await writeFile(join(source, "check.mjs"), `import { readFileSync } from "node:fs";
+const pass = readFileSync("src/value.txt", "utf8").includes("value=GOOD");
+process.stdout.write(pass ? "ok\\n" : "value is not GOOD\\n");
+process.exitCode = pass ? 0 : 1;
+`);
   const git = (...args: string[]) => execFileSync("git", ["-C", source, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args],
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
   git("init", "--template=");
-  git("add", "src");
+  git("add", "src", "check.mjs");
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture");
 
-  // A stand-in for `docker`: the check passes exactly when the streamed checkout contains value=GOOD.
-  const state = join(root, "oci");
-  await mkdir(state);
-  const ociRuntime = join(root, "runtime.mjs");
-  await writeFile(ociRuntime, `#!/usr/bin/env node
-import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-const args = process.argv.slice(2);
-const [scope, action] = args;
-const exitFile = (id) => join(${JSON.stringify(state)}, id);
-if (scope === "image") process.stdout.write(JSON.stringify({ Id: "sha256:" + "c".repeat(64), Os: "linux", Config: {} }));
-else if (action === "create") process.stdout.write(createHash("sha256").update(args[args.indexOf("--name") + 1]).digest("hex"));
-else if (action === "start") {
-  const chunks = [];
-  process.stdin.on("data", (chunk) => chunks.push(chunk));
-  process.stdin.on("end", () => {
-    const pass = Buffer.concat(chunks).includes("value=GOOD");
-    writeFileSync(exitFile(args.at(-1)), pass ? "0" : "1");
-    process.stdout.write("CHUNGUS_REPOSITORY_CHECK_STARTED\\n" + (pass ? "ok\\n" : "value is not GOOD\\n"));
-    process.exitCode = pass ? 0 : 1;
-  });
-} else if (action === "inspect") process.stdout.write(JSON.stringify({ Status: "exited", Error: "", ExitCode: Number(readFileSync(exitFile(args.at(-1)), "utf8")) }));
-else if (action !== "rm") process.exit(2);
-`);
-  await chmod(ociRuntime, 0o755);
   const output = join(root, "runs");
 
   async function run(mode: RepositoryMode, options: RunOptions, steps: readonly Step[]) {
@@ -152,8 +131,7 @@ else if (action !== "rm") process.exit(2);
     scorer = options.score ?? (() => 0);
     decisions.length = 0;
     const config = parseConfig({ output,
-      repo: { allowedPaths: ["src"], ...(options.checks ? { checks: [{ id: "unit", argv: ["fixture-check"] }] } : {}) },
-      ...(options.checks ? { sandbox: { image: IMAGE, runtime: ociRuntime } } : {}),
+      repo: { allowedPaths: ["src"], ...(options.checks ? { checks: [{ id: "unit", argv: [process.execPath, "check.mjs"] }] } : {}) },
       ...(options.maxRounds === undefined ? {} : { maxRounds: options.maxRounds }),
       ...(options.research === undefined ? {} : { research: options.research }) });
     const handle = await startRepository(mode, config, { repo: source, task: TASK, pi: host });

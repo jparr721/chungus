@@ -12,7 +12,7 @@ import type { DecisionRanker } from "../decision.ts";
 import { BudgetExhausted, isBudgetStop, startRun, UnsupportedRun } from "../run.ts";
 import type { RunContext } from "../run.ts";
 import { assertOutside, atomicWrite, defaultRepositoryOutput, sha256 } from "../storage/runs.ts";
-import { createRepositoryChecker } from "../verification/repository.ts";
+import { runCheck } from "../verification/repository.ts";
 import type { RepoCheckResult } from "../verification/repository.ts";
 import { createPiRoleRunner, sessionForRole } from "./session.ts";
 import type { PiSession, RoleSessionInput, RunRole } from "./session.ts";
@@ -22,7 +22,6 @@ import { openRepository, resolveRepository } from "./workspace.ts";
 import type { RepositorySource } from "./workspace.ts";
 
 export type RepositoryMode = Extract<Mode, `pi-${string}`>;
-type RepositoryChecker = ReturnType<typeof createRepositoryChecker>;
 
 interface RepositoryOptions {
   readonly repo: string;
@@ -58,12 +57,11 @@ function gateStatus(checks: readonly RepoCheckResult[]): "unverified" | "pass" |
 }
 
 export async function startRepository(mode: RepositoryMode, config: Config, options: RepositoryOptions) {
+  if (config.sandbox) throw new Error(`Setting sandbox is not used by mode ${mode}: repository checks run in the project folder`);
   // Without a settings file Chungus works like Pi: any file, nothing protected, no checks.
   const policy = config.repo ?? defaultRepoPolicy;
   const pi = options.pi;
   if (!options.task.trim()) throw new Error("Provide a repository task");
-  const checker = config.sandbox ? createRepositoryChecker(config.sandbox) : undefined;
-  if (policy.checks.length && !checker) throw new UnsupportedRun("Repository checks require a configured OCI sandbox");
   const source = await resolveRepository(options.repo);
   if (options.expectedBaseCommit !== undefined && source.base !== options.expectedBaseCommit) throw new Error("Repository base does not match frozen task");
   const output = await repositoryOutput(config, source.root);
@@ -74,7 +72,7 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
     try {
       const research = config.research;
       const rank = research && mode === "pi-task-driven" ? createDecisionRanker(pi, context, research.decision) : undefined;
-      return await runRepository(mode, context, source, config, policy, options.task, checker, pi,
+      return await runRepository(mode, context, source, config, policy, options.task, pi,
         createPiRoleRunner(pi, context, config.models, true), rank);
     } finally {
       await rm(join(context.store.attempt, "workspace"), { recursive: true, force: true });
@@ -83,7 +81,7 @@ export async function startRepository(mode: RepositoryMode, config: Config, opti
 }
 
 async function runRepository(mode: RepositoryMode, context: RunContext, source: RepositorySource, config: Config,
-  policy: RepoPolicy, task: string, checker: RepositoryChecker | undefined, pi: PiSession, runRole: RunRole, rank?: DecisionRanker) {
+  policy: RepoPolicy, task: string, pi: PiSession, runRole: RunRole, rank?: DecisionRanker) {
   const workspace = await openRepository(source, join(context.store.attempt, "workspace"), policy);
   const rollbackEnabled = (mode === "pi-task-driven" || mode === "pi-single-budgeted") && config.research?.rollback !== false;
   const research = mode === "pi-task-driven" ? config.research : undefined;
@@ -121,21 +119,19 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
   function ledger(phase: string) { return writeLedger(phase, { plan, notes, tasks }); }
 
   async function runChecks(label: "baseline" | "candidate", digest: string): Promise<readonly RepoCheckResult[]> {
-    if (!checker || !policy.checks.length) return [];
-    const archive = await workspace.archive();
+    if (!policy.checks.length) return [];
     const results: RepoCheckResult[] = [];
     for (const check of policy.checks) {
       context.signal.throwIfAborted();
-      results.push(await checker(archive, check, context.signal));
+      results.push(await runCheck(workspace.directory, check, context.signal));
     }
     const receipt = label === "baseline" ? "baseline.json" : (++receiptNumber + "-" + digest + ".json");
     await mkdir(receiptsDirectory, { recursive: true, mode: 0o700 });
     await atomicWrite(join(receiptsDirectory, receipt), JSON.stringify({ label, candidateDigest: digest, results }, null, 2) + "\n");
     context.store.event("repository_checks", { label, candidateDigest: digest, receipt: "verification/" + receipt,
       gates: results.map(({ id, status, exitCode, elapsedMs }) => ({ id, status, exitCode, elapsedMs })) });
-    if (results.some(({ status }) => status === "infrastructure_error")) {
-      throw new UnsupportedRun("Repository verification could not run in the configured sandbox");
-    }
+    const failed = results.find(({ status }) => status === "infrastructure_error");
+    if (failed) throw new UnsupportedRun(`Repository check ${failed.id} could not run: ${failed.output}`);
     return results;
   }
 
@@ -204,9 +200,8 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
       }
     }, policy.checks.map(({ id }) => id), async (id, cancellation) => {
       const selection = policy.checks.find((check) => check.id === id);
-      if (!selection || !checker) throw new Error("Check ID is outside the configured capability list");
-      const verdict = await checker(await workspace.archive(), selection,
-        cancellation ? AbortSignal.any([signal, cancellation]) : signal);
+      if (!selection) throw new Error("Check ID is outside the configured capability list");
+      const verdict = await runCheck(workspace.directory, selection, cancellation ? AbortSignal.any([signal, cancellation]) : signal);
       return { id: verdict.id, status: verdict.status, exitCode: verdict.exitCode };
     }, useContext && contextPolicy?.retrieve ? {
       get(id) {

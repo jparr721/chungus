@@ -4,7 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
 import { openRepository, resolveRepository } from "../src/pi/workspace.ts";
-import { archiveListing, gitDirectory, isolateHome, project, writeFiles } from "./workspace-fixture.ts";
+import { gitDirectory, isolateHome, project, writeFiles } from "./workspace-fixture.ts";
 
 // What Chungus may see follows Pi 1.7.0's own tools: read and ls show every file; find (fd --hidden) and grep
 // (rg --hidden) skip what .gitignore files, the repository's info/exclude and the user's global ignore file
@@ -27,7 +27,7 @@ async function withUserConfig(t: TestContext, files: Readonly<Record<string, str
 
 test("files Pi's find and grep skip are not listed or recorded, but stay readable as with Pi's read", async t => {
   await withUserConfig(t, { ".config/git/ignore": "*.global\n" });
-  const { root, source, store, git } = await project(t, { ".gitignore": "build/\n*.tmp\n", "src/value.txt": "original\n" });
+  const { source, store, git } = await project(t, { ".gitignore": "build/\n*.tmp\n", "src/value.txt": "original\n" });
   await writeFiles(source, { "build/out.js": "built\n", "src/scratch.tmp": "scratch\n", "excluded.dat": "excluded\n",
     "notes.global": "global\n", "src/new.txt": "untracked\n" });
   await writeFile(join(source, ".git", "info", "exclude"), "excluded.dat\n", { flag: "a" });
@@ -42,7 +42,6 @@ test("files Pi's find and grep skip are not listed or recorded, but stay readabl
   await workspace.write("src/value.txt", "edited\n");
   assert.equal(await readFile(join(source, "build", "next.js"), "utf8"), "rebuilt\n");
   assert.deepEqual((await workspace.patch()).files, ["src/value.txt"], "ignored files are never part of a version");
-  assert.equal(await archiveListing(await workspace.archive(), root), [".gitignore", "src/new.txt", "src/value.txt"].join("\n"));
   assert.deepEqual(await gitDirectory(source), before);
   assert.match(git("status", "--porcelain", "--ignored"), /!! build\//);
 });
@@ -65,7 +64,7 @@ test("the global ignore file is found where fd and ripgrep look for it", async t
 });
 
 test(".git shows up and reads as Pi's tools show it, but is never written or recorded", async t => {
-  const { root, source, store, git } = await project(t, { ".gitignore": "logs/\n", "src/value.txt": "original\n" });
+  const { source, store, git } = await project(t, { ".gitignore": "logs/\n", "src/value.txt": "original\n" });
   const before = await gitDirectory(source);
   const workspace = await openRepository(await resolveRepository(source), store);
   const metadata = (await workspace.list()).filter(path => !visible([path]).length);
@@ -80,7 +79,6 @@ test(".git shows up and reads as Pi's tools show it, but is never written or rec
   await assert.rejects(workspace.remove(".git/config"), /Git metadata/);
   await workspace.write("src/value.txt", "edited\n");
   assert.deepEqual((await workspace.patch()).files, ["src/value.txt"]);
-  assert.doesNotMatch(await archiveListing(await workspace.archive(), root), /\.git\//);
   assert.deepEqual(await gitDirectory(source), before);
   assert.equal(git("status", "--porcelain").trim(), "M src/value.txt");
 });
