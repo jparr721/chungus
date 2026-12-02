@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseConfig } from "../src/config.ts";
+import { parseConfig, settingsForRole } from "../src/config.ts";
 
 test("existing policy configurations do not enable research interventions or override models", () => {
   const config = parseConfig({ maxCalls: 3 });
@@ -80,3 +80,37 @@ test("invalid or incompatible research policy options fail before inference", ()
   ]) assert.throws(() => parseConfig(config));
 });
 
+
+test("roles, replyFile and output checks parse", () => {
+  const config = parseConfig({
+    replyFile: "solution.py",
+    roles: { standard: { tools: false, temperature: 0.2, systemPrompt: "Solve." }, "worker:1": { temperature: null } },
+    repo: { checks: [
+      { id: "sample-1", argv: ["python3", "solution.py"], stdin: "1 2\n", stdout: "3\n", ignoreExitCode: true, timeoutMs: 10_000 },
+      { id: "empty", argv: ["python3", "solution.py"], stdout: "" },
+    ] },
+  });
+  assert.equal(config.replyFile, "solution.py");
+  assert.deepEqual(config.roles, { standard: { tools: false, temperature: 0.2, systemPrompt: "Solve." }, "worker:1": { temperature: null } });
+  assert.deepEqual(config.repo?.checks, [
+    { id: "sample-1", argv: ["python3", "solution.py"], timeoutMs: 10_000, stdout: "3\n", stdin: "1 2\n", ignoreExitCode: true },
+    { id: "empty", argv: ["python3", "solution.py"], stdout: "" },
+  ]);
+  assert.deepEqual(settingsForRole(config.roles, "worker:1"), { temperature: null });
+  assert.deepEqual(settingsForRole(config.roles, "standard:repair-2"), { tools: false, temperature: 0.2, systemPrompt: "Solve." });
+  assert.equal(settingsForRole(config.roles, "planner"), undefined);
+});
+
+test("output-check fields need stdout", () => {
+  assert.throws(() => parseConfig({ repo: { checks: [{ id: "a", argv: ["x"], stdin: "1" }] } }), /check.stdin requires check.stdout/);
+  assert.throws(() => parseConfig({ repo: { checks: [{ id: "a", argv: ["x"], ignoreExitCode: true }] } }), /check.ignoreExitCode requires check.stdout/);
+  assert.throws(() => parseConfig({ repo: { checks: [{ id: "a", argv: ["x"], stdout: 3 }] } }), /check.stdout must be a string/);
+});
+
+test("roles refuse unknown fields, bad temperatures and bad names; replyFile is one checkout path", () => {
+  assert.throws(() => parseConfig({ roles: { standard: { model: "x" } } }), /Unknown roles.standard field model/);
+  assert.throws(() => parseConfig({ roles: { standard: { temperature: 3 } } }), /roles.standard.temperature must be a finite number from 0 through 2/);
+  assert.throws(() => parseConfig({ roles: { "Bad Role": {} } }), /Invalid role Bad Role/);
+  assert.throws(() => parseConfig({ replyFile: "../x.py" }), /replyFile must contain checkout-relative paths/);
+  assert.throws(() => parseConfig({ replyFile: "" }), /replyFile must be a nonempty string/);
+});
