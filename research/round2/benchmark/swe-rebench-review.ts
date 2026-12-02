@@ -9,13 +9,8 @@ export const SWEREBENCH_PUBLISHED_TASKS = 111;
 // artifacts may use that allocation rather than the metadata-file size cap.
 export const SWEREBENCH_WORKSPACE_AUDIT_SHA256 = "0005e4597e2730157a2991332c846425f5be1a347c18ab826d1d38dd2cfd23f2";
 export const SWEREBENCH_CONTROL_COHORT_SHA256 = "bde5dbaa38d029b52547a3a52e5b67e4254094c0728b3a98eb136a89c6b2c995";
-// Model identity and cutoff are research inputs, not a reasoning-level policy.
-// Only identities with independently established cutoffs may be used for
-// confirmatory claims. Additional reviewed model identities can be added here.
-const modelCutoffs: Readonly<Record<string, string>> = Object.freeze({
-  "openai/gpt-6-luna": "2026-05-18",
-  "openai/gpt-5.6-luna": "2026-02-16",
-});
+// Model identity and training cutoff are research inputs, not a reasoning-level policy. Cutoffs come from the
+// benchmark settings ("provider/model" -> date); none is built in.
 function modelIdentity(model: { provider: string; id: string }) {
   return `${model.provider}/${model.id}`;
 }
@@ -90,7 +85,7 @@ export function readHarborBinaryReward(raw: unknown, expected?: {
 
 /** Bind independently retrieved original-issue dates to the exact downloaded
  * tree. The input contains provenance only, not private tests or task prompts. */
-export function bindSweRebenchProvenance(rawSnapshot: unknown, rawProvenance: unknown) {
+export function bindSweRebenchProvenance(rawSnapshot: unknown, rawProvenance: unknown, cutoffs: Readonly<Record<string, string>> = {}) {
   const snapshot = record(rawSnapshot, "Harbor inventory");
   const provenance = record(rawProvenance, "source issue provenance");
   if (snapshot.schemaVersion !== 1 || provenance.schemaVersion !== 1 ||
@@ -118,9 +113,12 @@ export function bindSweRebenchProvenance(rawSnapshot: unknown, rawProvenance: un
     seen.add(id);
     return { ...task, issuePublished: source.issuePublished === null ? null : date(source.issuePublished, "verified issue publication") };
   });
-  const dateEligible = Object.fromEntries(Object.entries(modelCutoffs).map(([model, cutoff]) => [model,
-    tasks.filter(task => task.offlineDeclared === true && typeof task.issuePublished === "string" && task.issuePublished > cutoff &&
-      typeof task.solutionPublished === "string" && task.solutionPublished > cutoff && task.issuePublished <= task.solutionPublished).length]));
+  const dateEligible: Record<string, number> = {};
+  for (const [model, value] of Object.entries(cutoffs)) {
+    const cutoff = date(value, `${model} training cutoff`);
+    dateEligible[model] = tasks.filter(task => task.offlineDeclared === true && typeof task.issuePublished === "string" && task.issuePublished > cutoff &&
+      typeof task.solutionPublished === "string" && task.solutionPublished > cutoff && task.issuePublished <= task.solutionPublished).length;
+  }
   return { snapshot: { ...snapshot, tasks }, dateEligible };
 }
 
@@ -203,6 +201,8 @@ export function bindSweRebenchWorkspaceAudit(rawSnapshot: unknown, auditBytes: B
  * must be independently inspected before this can be used as research evidence. */
 export function validateSweRebenchReview(snapshotBytes: Buffer, reviewBytes: Buffer, selectedModel: {
   provider: string; id: string; thinkingLevel: string;
+  /** The selected model's training cutoff from the benchmark settings, when one is known. */
+  cutoff?: string;
 }) {
   const snapshot = record(JSON.parse(snapshotBytes.toString("utf8")), "SWE-rebench snapshot");
   const review = record(JSON.parse(reviewBytes.toString("utf8")), "SWE-rebench review");
@@ -219,12 +219,15 @@ export function validateSweRebenchReview(snapshotBytes: Buffer, reviewBytes: Buf
   if (snapshot.workspaceAuditSha256 !== SWEREBENCH_WORKSPACE_AUDIT_SHA256)
     throw new Error("Review must use the verified workspace audit");
   const selectedIdentity = modelIdentity(selectedModel);
-  const cutoff = modelCutoffs[selectedIdentity];
-  if (!cutoff) throw new Error(`No independently reviewed training cutoff for the selected model ${selectedIdentity}`);
+  const cutoff = selectedModel.cutoff === undefined ? undefined : date(selectedModel.cutoff, `${selectedIdentity} training cutoff`);
+  const notes: string[] = [];
+  // Without a known cutoff the review still runs; it says that no task was checked against one.
+  if (cutoff === undefined) notes.push(`No training cutoff is known for ${selectedIdentity}; add one under cutoffs in the benchmark ` +
+    "settings. Included tasks were not checked against a training cutoff.");
   requiredText(selectedModel.thinkingLevel, "selected Pi reasoning level");
   if (review.modelProvider !== selectedModel.provider || review.modelId !== selectedModel.id ||
-      review.thinkingLevel !== selectedModel.thinkingLevel || review.cutoff !== cutoff)
-    throw new Error("Review must match the exact selected Pi model, its documented cutoff, and selected reasoning level");
+      review.thinkingLevel !== selectedModel.thinkingLevel || (cutoff !== undefined && review.cutoff !== cutoff))
+    throw new Error("Review must match the exact selected Pi model, its training cutoff from the benchmark settings, and selected reasoning level");
   const reviewedBy = requiredText(review.reviewedBy, "reviewer");
   const reviewedAt = date(review.reviewedAt, "review");
   if (!Array.isArray(review.dispositions) || review.dispositions.length !== snapshot.tasks.length)
@@ -267,7 +270,7 @@ export function validateSweRebenchReview(snapshotBytes: Buffer, reviewBytes: Buf
     if (task.offlineDeclared !== true || task.issueUrl !== issueUrl || task.solutionUrl !== solutionUrl ||
         task.solutionPublished !== solutionPublished || task.issuePublished !== issuePublished)
       throw new Error("Included task does not match the inspected source metadata or declared offline support");
-    if (issuePublished <= cutoff || solutionPublished <= cutoff || solutionPublished < issuePublished ||
+    if ((cutoff !== undefined && (issuePublished <= cutoff || solutionPublished <= cutoff)) || solutionPublished < issuePublished ||
         solutionPublished < "2026-05-15" || solutionPublished > "2026-07-01" || solutionPublished > reviewedAt)
       throw new Error("Included issue/solution is outside the reviewed post-cutoff publication window");
     if (typeof task.baseCommit !== "string" || !/^[a-f0-9]{40}$/.test(task.baseCommit))
@@ -312,9 +315,9 @@ export function validateSweRebenchReview(snapshotBytes: Buffer, reviewBytes: Buf
   if (nominalUsd > approvedNominalUsd + 1e-9) blockers.push("Planned nominal spend exceeds the preregistered approval");
   if (attempts > 10_000) blockers.push("Planned study exceeds the 10,000-attempt limit");
   return { dataset: SWEREBENCH_SNAPSHOT, revision, sourceTreeSha256, snapshotSha256: snapshotHash, reviewSha256: sha256(reviewBytes),
-    selectedModel: { ...selectedModel, cutoff }, reviewedBy, reviewedAt, publishedTasks: snapshot.tasks.length,
+    selectedModel: { ...selectedModel, cutoff: cutoff ?? null }, reviewedBy, reviewedAt, publishedTasks: snapshot.tasks.length,
     eligible, excluded, modes, repetitions, budgets: { maxCalls, maxTokens, costCeilingsUsd },
-    minimumTasks, attempts, nominalUsd, approvedNominalUsd, blockers };
+    minimumTasks, attempts, nominalUsd, approvedNominalUsd, blockers, notes };
 }
 
 async function readBounded(directory: string, relative: string, maximum: number) {
@@ -327,7 +330,7 @@ async function readBounded(directory: string, relative: string, maximum: number)
 
 /** Read-only local preflight. It never imports executable grader code, installs
  * packages, downloads models/data, or starts a trial. */
-export async function reviewSweRebenchDirectory(path: string, model: { provider: string; id: string; thinkingLevel: string },
+export async function reviewSweRebenchDirectory(path: string, model: { provider: string; id: string; thinkingLevel: string; cutoff?: string },
   inspectedSnapshot: Buffer) {
   // Snapshot bytes come from the installed Harbor's read-only package
   // inspection, not a separate, hand-authored local inventory.

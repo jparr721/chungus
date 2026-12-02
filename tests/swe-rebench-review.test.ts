@@ -8,7 +8,8 @@ import { auditSweRebenchControls, bindSweRebenchProvenance, bindSweRebenchWorksp
   SWEREBENCH_SNAPSHOT, SWEREBENCH_PUBLISHED_TASKS, SWEREBENCH_WORKSPACE_AUDIT_SHA256 } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 const json = (value: unknown) => Buffer.from(JSON.stringify(value));
-const model = { provider: "openai", id: "gpt-6-luna", thinkingLevel: "medium" };
+// The selected model's training cutoff comes from the benchmark settings, for any provider.
+const model = { provider: "fixture-lab", id: "coder", thinkingLevel: "medium", cutoff: "2026-05-18" };
 function identity(index: number) {
   const harborTaskName = `fixture-${index}`;
   return { harborTaskName, harborTaskChecksum: sha256(harborTaskName) };
@@ -72,8 +73,9 @@ test("source dates bind to the inspected release, not a hand-authored review", (
     sourceTreeSha256: snapshot.sourceTreeSha256, verifiedOn: "2026-11-28",
     tasks: snapshot.tasks.map(({ id, issueUrl, solutionUrl, solutionPublished, issuePublished }, index) =>
       ({ id, issueUrl, solutionUrl, solutionPublished, issuePublished: index === 0 ? null : issuePublished })) };
-  const bound = bindSweRebenchProvenance(snapshot, provenance);
-  assert.equal(bound.dateEligible["openai/gpt-6-luna"], 110);
+  const bound = bindSweRebenchProvenance(snapshot, provenance, { "fixture-lab/coder": "2026-05-18", "fixture-lab/newer": "2026-06-05" });
+  assert.deepEqual(bound.dateEligible, { "fixture-lab/coder": 110, "fixture-lab/newer": 0 });
+  assert.deepEqual(bindSweRebenchProvenance(snapshot, provenance).dateEligible, {}, "no model cutoff is built in");
   assert.equal(bound.snapshot.tasks[0]!.issuePublished, null);
   assert.throws(() => bindSweRebenchProvenance(snapshot, { ...provenance, sourceTreeSha256: "0".repeat(64) }), /does not match/);
 });
@@ -226,5 +228,20 @@ test("review follows the selected Pi reasoning level, not a hardcoded medium set
   review.thinkingLevel = selected.thinkingLevel;
   assert.equal(validateSweRebenchReview(json(snapshot), json(review), selected).selectedModel.thinkingLevel, "high");
   assert.throws(() => validateSweRebenchReview(json(snapshot), json(review), model), /selected reasoning level/);
-  assert.throws(() => validateSweRebenchReview(json(snapshot), json(review), { ...selected, provider: "other" }), /No independently reviewed training cutoff/);
+});
+
+test("the selected model's cutoff comes from settings; an unknown cutoff is reported, not refused", () => {
+  const { snapshot, review, validate } = fixture();
+  assert.deepEqual(validate().notes, []);
+  assert.equal(validate().selectedModel.cutoff, "2026-05-18");
+  // A later cutoff from settings makes the same tasks pre-cutoff.
+  review.cutoff = "2026-06-05";
+  assert.throws(() => validateSweRebenchReview(json(snapshot), json(review), { ...model, cutoff: "2026-06-05" }), /post-cutoff/);
+  // A cutoff that differs from the one the review records is a mismatch.
+  assert.throws(() => validateSweRebenchReview(json(snapshot), json(review), model), /cutoff/);
+  const { cutoff: _cutoff, ...unknown } = model;
+  const report = validateSweRebenchReview(json(snapshot), json(review), unknown);
+  assert.equal(report.selectedModel.cutoff, null);
+  assert.equal(report.eligible.length, 2);
+  assert.match(report.notes.join("\n"), /No training cutoff is known for fixture-lab\/coder/);
 });

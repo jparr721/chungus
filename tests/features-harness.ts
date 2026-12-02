@@ -142,6 +142,8 @@ else if (action !== "rm") process.exit(2);
   const output = join(root, "runs");
 
   async function run(mode: RepositoryMode, options: RunOptions, steps: readonly Step[]) {
+    // Chungus edits the folder itself, so every case starts from the committed fixture, not the last case's edits.
+    git("checkout", "--", "."); git("clean", "-fdq");
     const recorded: Omit<Request, "role" | "prompt">[] = [];
     faux.setResponses(steps.map((step): FauxResponseFactory => (context) => {
       recorded.push({ messages: structuredClone(context.messages), tools: offeredTools(context.messages) });

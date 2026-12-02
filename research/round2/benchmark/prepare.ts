@@ -12,10 +12,6 @@ import { resolveRepository } from "../../../src/pi/workspace.ts";
 import { sha256 } from "../../../src/storage/runs.ts";
 
 type Kind = "lcb" | "swe";
-const lunaCutoffs: Readonly<Record<string, string>> = {
-  "gpt-6-luna": "2026-05-18",
-  "gpt-5.6-luna": "2026-02-16",
-};
 
 function calendarDate(value: unknown, label: string): string {
   const date = requiredText(value, label);
@@ -24,16 +20,17 @@ function calendarDate(value: unknown, label: string): string {
   return date;
 }
 
-/** Primary-study eligibility. Dates are necessary, not proof of training-set absence.
+/** Primary-study eligibility. The cohort declares its model and that model's training cutoff; the cutoff sets the
+ * task date window. Dates are necessary, not proof of training-set absence.
  * Audit bytes must originate from the independently reviewed complete grader, not
  * from model feedback. This validates the audit's binding and coverage, not its authorship.
  */
 export function validatePrimaryLcbCohort(input: unknown, rows: readonly Record<string, unknown>[], auditBytes: Buffer,
   source: { datasetRevision: string; sourceSha256: string; graderId: string }) {
   const metadata = record(input, "primary cohort");
-  if (metadata.purpose !== "primary" || metadata.modelProvider !== "openai") throw new Error("Primary cohort requires the declared Luna provider");
+  if (metadata.purpose !== "primary") throw new Error("Primary cohort requires purpose primary");
+  const modelProvider = requiredText(metadata.modelProvider, "modelProvider");
   const modelId = requiredText(metadata.modelId, "modelId"), modelCutoff = calendarDate(metadata.modelCutoff, "model cutoff");
-  if (lunaCutoffs[modelId] !== modelCutoff) throw new Error("Unknown or mismatched documented Luna training cutoff");
   const datasetAsOf = calendarDate(metadata.datasetAsOf, "dataset freeze date");
   if (datasetAsOf <= modelCutoff) throw new Error("Dataset freeze predates the selected model cutoff");
   const minimumTasks = metadata.minimumTasks;
@@ -83,7 +80,7 @@ export function validatePrimaryLcbCohort(input: unknown, rows: readonly Record<s
   if (new Set(tasks.map(task => task.vendorId)).size !== tasks.length ||
       tasks.filter(task => task.difficulty !== "easy").length / tasks.length < fraction)
     throw new Error("Primary task cohort does not meet the frozen difficulty and uniqueness rules");
-  return { purpose: "primary" as const, modelProvider: "openai", modelId, modelCutoff, datasetAsOf, minimumTasks,
+  return { purpose: "primary" as const, modelProvider, modelId, modelCutoff, datasetAsOf, minimumTasks,
     minimumMediumOrHardFraction: fraction, selectionRule, sourceUrl, judgeAuditSha256: sha256(auditBytes), tasks };
 }
 
