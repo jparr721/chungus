@@ -1619,6 +1619,13 @@ git commit -m "modes: each mode declares the settings and roles it reads and ref
 
 **Files:**
 - Modify: `docs/usage.md:90-106` (modes), `:108-153` (settings table: remove `publicSamplePolicy` at 129; add `roles`, `replyFile`, `repo.checks[].stdin/stdout/ignoreExitCode`; one `maxRounds` row with the per-mode meaning; a column or sentence saying which mode reads which setting, matching `src/modes.ts`), `:155-165` ("Run the paper scaffold" → "Run the paper's LiveCodeBench setup": a folder with the problem text and `solution.py`, `configs/paper-lcb-gvs5h.json` or `configs/paper-lcb-single.json`, per-problem output checks).
+- Modify: `docs/usage.md`, a short section "How Chungus changes your folder" (owner decisions, 2026-12-02). Also fix line 92, "Work starts from the clean `HEAD` snapshot", which is wrong. The section covers:
+  - Chungus edits the folder in place, starting from it as it is, uncommitted work included;
+  - checks run in the folder, like Pi's shell;
+  - versions, rollback and `change.patch` cover only files roles edited, gitignored ones included;
+  - a rollback restores each file as it was just before a role first edited it, so it never deletes your files or undoes what a check wrote;
+  - `change.patch` is measured from the folder as found, so it applies to your original checkout;
+  - each role's reply text is saved under the run's `replies/`.
 - Modify: `README.md` (four modes, and one line saying the paper protocol lives in `src/gvs5h/protocol.json`).
 - Modify: `SPEC.md:21-31`. Add a dated note above the table: the `single`/`gvs5h-v2` arms are now `pi-standard` and `pi-gvs5h` with settings, and parity is in `tests/gvs5h-parity.test.ts` and `tests/paper-parity-pi.test.ts`. Do not rewrite the historical spec.
 - Modify: `extensions/index.ts:390`. The help text "For a reference task, run /chungus --mode gvs5h-v2 --task-file FILE." becomes "For a programming problem, run /chungus in its folder with --config configs/paper-lcb-gvs5h.json."
@@ -1727,9 +1734,9 @@ The owner decided that checks run "in the project folder: run directly in your f
 - A version is the starting folder, plus the current content of every path a role changed through the workspace (`write`, `remove`, `replyFile`).
 - Files written by checks, or by anything else, are not part of a version. Chungus leaves them in the folder as they are.
 - What this means for each operation:
-  - `checkpoint()` records that version.
-  - `restoreCheckpoint()` restores only role-changed paths. It never touches a check's files, so it never needs the write policy for them.
-  - `patch()` is the diff from the start to that version.
+  - `patch()` returns the version and its diff; there is no separate `checkpoint()` (as built).
+  - `restoreCheckpoint(version)` restores only role-changed paths. It never touches a check's files, so it never needs the write policy for them.
+  - The diff is measured from the folder as found (see "Patch base" below).
   - The candidate digest comes from it, so a check that writes files never creates a new candidate.
 - **Edge case.** A check that rewrites a file a role edited (a formatter, say) changes that file's content, and so the next version. This is the same caveat Claude Code documents.
 - **The checkpoint is the version the checks judged.** That is the tree behind the digest taken before the checks ran, not a fresh read afterwards. Otherwise a formatter-style check makes rollback fail with "Restored candidate does not match its checkpoint" (found in the Task 4 review).
