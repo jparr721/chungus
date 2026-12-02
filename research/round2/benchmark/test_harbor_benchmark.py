@@ -104,6 +104,24 @@ def saved_trial(config, result, logs=None):
     return trial
 
 
+def fake_harbor(root, plan, receipt_for, started):
+    """A stand-in for Harbor's Trial.create. It records each trial it starts as (item, whether the trial's folder was
+    still there) and writes the receipt receipt_for(item) gives, as Harbor would."""
+    items = {trial_config(root, plan, task, setup, attempt).trial_name: (task, setup, attempt)
+             for task in plan["tasks"] for setup in plan["setups"] for attempt in range(1, plan["attempts"] + 1)}
+
+    async def create(config):
+        item = items[config.trial_name]
+        started.append((item, (config.trials_dir / config.trial_name).exists()))
+
+        async def run():
+            task, setup, _ = item
+            saved_trial(config, {**receipt_for(item), "task_name": task["taskName"], "task_checksum": task["taskChecksum"],
+                                 "agent_info": {"name": harbor_benchmark.AGENTS[setup["agent"]][1]}})
+        return SimpleNamespace(run=run)
+    return create
+
+
 def graded(reward_value, error=None, agent_sec=50):
     return {"task_name": "x", "exception_info": None if error is None else {"exception_type": error, "exception_message": "m"},
             "reward_valid": True, "verifier_result": None if reward_value is None else {"rewards": {"reward": reward_value}},
@@ -144,17 +162,24 @@ class RunTrialsTest(unittest.TestCase):
         created, finished = [], []
 
         async def create(config):
-            created.append(config)
+            created.append((config, (config.trials_dir / config.trial_name).exists()))
 
             async def run():
                 pass
             return SimpleNamespace(run=run)
 
-        configs = [(SimpleNamespace(trial_name=f"trial-{i}"), f"item-{i}") for i in range(3)]
-        with mock.patch("harbor_benchmark.Trial.create", new=create):
-            skipped = asyncio.run(run_trials(configs, 1, lambda _config, item: finished.append(item),
-                                             keep_starting=lambda: not finished))
-        self.assertEqual(created, [configs[0][0]], "only the first trial started")
+        with tempfile.TemporaryDirectory() as directory:
+            trials = Path(directory)
+            configs = [(SimpleNamespace(trials_dir=trials, trial_name=f"trial-{i}"), f"item-{i}") for i in range(3)]
+            for config, _ in configs:
+                (trials / config.trial_name / "agent").mkdir(parents=True)  # an earlier attempt that never finished
+            with mock.patch("harbor_benchmark.Trial.create", new=create):
+                skipped = asyncio.run(run_trials(configs, 1, lambda _config, item: finished.append(item),
+                                                 agent_of=lambda _item: "nop", keep_starting=lambda: not finished))
+            self.assertEqual(created, [(configs[0][0], False)], "only the first trial started, its earlier attempt moved aside")
+            self.assertEqual(len(list(trials.glob("trial-0.interrupted-*"))), 1)
+            self.assertTrue((trials / "trial-1").is_dir() and (trials / "trial-2").is_dir(),
+                            "a trial that never starts keeps its folder")
         self.assertEqual(finished, ["item-0"])
         self.assertEqual(skipped, ["item-1", "item-2"], "the later trials stay pending for resume")
 
@@ -356,8 +381,9 @@ class ReportTest(unittest.TestCase):
                                                     json.loads((root / "controls.json").read_text()))
             written = json.loads((root / "trials.json").read_text())
         self.assertEqual([(r["task"], r["setup"], r["outcome"]) for r in written["trials"]], [("task-0", "pi", "solved")])
-        self.assertEqual([(r["task"], r["setup"], r["attempt"], r["reason"], r["usage"]["costUsd"]) for r in written["archived"]],
-                         [("task-0", "pi", 1, "interrupted", 0.5), ("task-0", "pi", 1, "provider failure", 0.5)])
+        self.assertEqual([(r["task"], r["setup"], r["attempt"], r["reason"], r["outcome"], r["usage"]["costUsd"])
+                          for r in written["archived"]],
+                         [("task-0", "pi", 1, "interrupted", None, 0.5), ("task-0", "pi", 1, "provider failure", "provider failure", 0.5)])
         self.assertEqual(summary["setups"]["pi"]["rerunAttempts"], {"interrupted": 1, "provider failure": 1})
         self.assertEqual(summary["setups"]["pi"]["rerunCostUsd"], 1.0)
         self.assertEqual(summary["setups"]["pi"]["knownCostUsd"], 0.5, "settled trials only")
@@ -434,9 +460,10 @@ class ControlsAndResumeTest(unittest.TestCase):
                 return None if score is None else SimpleNamespace(
                     reward_valid=True, exception_info=None, verifier_result=SimpleNamespace(rewards={"reward": score}))
 
-            async def dispatch(configs, _parallel, done):
+            async def dispatch(configs, _parallel, done, agent_of):
                 for config, item in configs:
                     task, name = item
+                    self.assertEqual(agent_of(item), name, "a control's agent is its name")
                     if (task["id"], name) == broken and state["leave_broken"]:
                         continue
                     grades[task["id"], name] = int(name == "oracle" and task["id"] != "task-1")
@@ -495,15 +522,16 @@ class ControlsAndResumeTest(unittest.TestCase):
             (dirs[2] / "result.json").write_text('{"exception_info": {"exception_type": "CancelledError"}}')
             (dirs[3] / "result.json").write_text('{"agent_result": {"metadata": {"chungus": {"state": "provider_error"}}}}')
 
-            async def check_pending(configs, parallel, _done, **_):
-                self.assertEqual(parallel, 9)
-                self.assertEqual([item for _, item in configs], [items[3], items[1], items[2], items[4], items[5]],
-                                 "the provider-failed trial runs first, then the rest in their usual order")
-                self.assertTrue((dirs[0] / "result.json").is_file())
-                self.assertFalse(dirs[1].exists() or dirs[2].exists() or dirs[3].exists())
-                self.assertEqual(len(list(root.glob("trials/*/*.provider-failure-*/log"))), 1)
-                self.assertEqual(len(list(root.glob("trials/*/*.interrupted-*/log"))), 2)
+            pending = [items[3], items[1], items[2], items[4], items[5]]
 
+            async def check_pending(configs, parallel, *args, **kwargs):
+                self.assertEqual(parallel, 9)
+                self.assertEqual([item for _, item in configs], pending,
+                                 "the provider-failed trial runs first, then the rest in their usual order")
+                self.assertTrue(all(path.is_dir() for path in dirs), "no folder is moved aside before its own trial starts")
+                return await run_trials(configs, parallel, *args, **kwargs)
+
+            started = []
             with mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"):
                 self.assertEqual(harbor_benchmark.resume_plan(root), {"version": "fixture", "parallel": 4, "remaining": 5,
                                                                       **FROZEN_SELECTION})
@@ -511,20 +539,78 @@ class ControlsAndResumeTest(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"ACME_KEY": "a", "RANKER_KEY": "r"}), mock.patch("harbor_benchmark.require_docker"), \
                      mock.patch("harbor_benchmark.require_trial_networks"), mock.patch("harbor_benchmark.cleanup_trial_projects"), \
                      mock.patch("harbor_benchmark.collect"), mock.patch("harbor_benchmark.write_report"), \
+                     mock.patch("sys.stdout", new_callable=io.StringIO), \
+                     mock.patch("harbor_benchmark.Trial.create", new=fake_harbor(root, plan, lambda _item: graded(1), started)), \
                      mock.patch("harbor_benchmark.run_trials", side_effect=check_pending):
                     asyncio.run(harbor_benchmark.run_live(root, 9))
+            self.assertEqual(started, [(item, False) for item in pending], "each earlier attempt is moved aside as its trial starts")
+            self.assertTrue((dirs[0] / "result.json").is_file(), "a finished trial is kept")
+            self.assertEqual((dirs[0] / "result.json").read_text(), "{}")
+            self.assertEqual(len(list(root.glob("trials/*/*.provider-failure-*/log"))), 1)
+            self.assertEqual(len(list(root.glob("trials/*/*.interrupted-*/log"))), 2)
             phases = [json.loads(line) for line in (root / "phases.jsonl").read_text().splitlines()]
             self.assertEqual([(p["phase"], p["parallel"]) for p in phases], [("live", 9)])
             with mock.patch("harbor_benchmark.implementation_identity", return_value="changed"):
                 with self.assertRaisesRegex(ValueError, "implementation changed"):
                     harbor_benchmark.resume_plan(root)
 
+    def live_with_fake_harbor(self, root, plan, receipt_for, parallel):
+        """run_live with fake_harbor in place of Harbor's trials. Returns the trials started and live's error, if any."""
+        started, error = [], None
+        with mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"), \
+             mock.patch.dict(os.environ, {"ACME_KEY": "a", "RANKER_KEY": "r"}), mock.patch("harbor_benchmark.require_docker"), \
+             mock.patch("harbor_benchmark.require_trial_networks"), mock.patch("harbor_benchmark.cleanup_trial_projects"), \
+             mock.patch("sys.stdout", new_callable=io.StringIO), \
+             mock.patch("harbor_benchmark.Trial.create", new=fake_harbor(root, plan, receipt_for, started)):
+            try:
+                asyncio.run(harbor_benchmark.run_live(root, parallel))
+            except RuntimeError as stopped:
+                error = str(stopped)
+        return started, error
+
+    def test_a_trial_that_never_starts_keeps_its_provider_failure_for_the_next_resume(self):
+        # Three earlier provider failures, one trial at a time, and the first fails on the provider again.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = plan_fixture(root)
+            write_plan(root, plan)
+            write_control_fixture(root, plan)
+            items = list(work_items(root, plan, ["task-0"]))
+            failed = items[1:4]
+            self.assertEqual([(item[1]["id"], item[2]) for item in failed],
+                             [("pi-task-driven", 1), ("pi-task-driven_entry", 1), ("pi-task-driven", 2)])
+            provider = {**graded(0), "agent_result": {"metadata": {"chungus": {"state": "provider_error"}}}}
+            for task, setup, attempt in failed:
+                saved_trial(trial_config(root, plan, task, setup, attempt),
+                            {**provider, "task_name": task["taskName"], "task_checksum": task["taskChecksum"],
+                             "agent_info": {"name": "chungus"}})
+
+            started, error = self.live_with_fake_harbor(root, plan, lambda _item: provider, 1)
+            self.assertRegex(error, "failed on the model provider")
+            self.assertEqual(started, [(failed[0], False)], "only the failed trial ran, its earlier attempt moved aside")
+            for item in failed[1:]:
+                config = trial_config(root, plan, *item)
+                self.assertTrue((config.trials_dir / config.trial_name / "result.json").is_file(),
+                                "a trial that never started keeps its receipt")
+            summary = json.loads((root / "summary.json").read_text())["setups"]
+            self.assertEqual({key: summary["pi-task-driven"][key] for key in ("trials", "providerFailures", "rerunAttempts")},
+                             {"trials": 2, "providerFailures": 2, "rerunAttempts": {"provider failure": 1}})
+            self.assertEqual({key: summary["pi-task-driven_entry"][key] for key in ("trials", "providerFailures", "rerunAttempts")},
+                             {"trials": 1, "providerFailures": 1, "rerunAttempts": {}})
+
+            started, error = self.live_with_fake_harbor(root, plan, lambda _item: graded(1), 1)
+            self.assertIsNone(error)
+            self.assertEqual([item for item, _ in started], [*failed, items[0], items[4], items[5]],
+                             "the next resume runs every provider failure first")
+            self.assertFalse(any(existed for _, existed in started), "each earlier attempt is moved aside before its trial")
+
     def live_with_a_provider_failure(self, root, after_done):
         """run_live where the first finished trial failed on the provider. Returns the error, write_report and the
         keep_starting that live passed to run_trials."""
         passed = {}
 
-        async def one_trial(configs, _parallel, done, keep_starting):
+        async def one_trial(configs, _parallel, done, agent_of, keep_starting):
+            self.assertEqual([agent_of(item) for _, item in configs[:3]], ["pi", "chungus", "chungus"])
             passed["keep_starting"] = keep_starting
             self.assertTrue(keep_starting(), "trials start until one fails on the provider")
             done(*configs[0])

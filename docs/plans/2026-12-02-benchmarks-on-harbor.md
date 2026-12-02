@@ -2034,6 +2034,7 @@ The body of this plan follows every decision below.
 9. **The task image's contents.** Chungus, standalone Pi and the sample checks all depend on what `images.task` contains (Task 8). An image without `git`, `curl` or `stdbuf` fails at agent install, and the trials are harness failures. Approval step 1 checks the pinned image before any trial.
 10. **History.** `benchmark-history.mjs` skips schema-2 runs. The published 2026-12-01 pages stay in `snapshots/`.
 11. **Old run folders cannot be resumed.** The fingerprint now covers every built file, and the plan schema is 3.
+12. **Standalone Pi: a non-retryable error on its last allowed retry counts as a provider failure.** Pi 1.7.0 emits the same `auto_retry_end {success: false, attempt: maxRetries}` when retries run out and when the last retry fails with a 400, a 401 or a context overflow (`pi-coding-agent/dist/core/agent-session.js:1613-1630`). Only the error text differs, and telling the two apart would copy Pi's classifier (`pi-ai/dist/utils/retry.js:254`, `isRetryableAssistantError`) into the runner. So the runner does not, and resume runs that rare trial again.
 
 ## Steps that cost money or need Docker (each needs the owner's approval)
 

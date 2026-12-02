@@ -40,7 +40,8 @@ def chungus_state(saved):
 
 
 def pi_provider_failure(log):
-    """True when standalone Pi's last reply was a provider error and its retries for it were all spent."""
+    """True when standalone Pi's last reply was a provider error and its retries for it were all spent. A
+    non-retryable error on the last allowed retry looks the same in Pi's events (the plan's Risks, item 12)."""
     spent = failed = False
     limit = None
     for event in json_lines(log):

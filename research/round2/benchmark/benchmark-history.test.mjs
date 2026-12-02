@@ -43,19 +43,24 @@ test("history reads runs prepared by the runner and lists the runs it cannot rea
   await writeFile(join(run, "controls.json"), JSON.stringify({ a: { nop: 0, oracle: 1, eligible: true }, b: { nop: 0, oracle: 0, eligible: false } }));
   await writeFile(join(run, "trials.json"), JSON.stringify({ trials: [row("a", "pi", "solved"), row("a", "pi-standard", "harness failure", null)],
     archived: [{ task: "a", setup: "pi", attempt: 1, reason: "interrupted", usage: usage(0.5) },
-      { task: "a", setup: "pi", attempt: 1, reason: "provider failure", usage: usage(0.25) }] }));
+      { task: "a", setup: "pi", attempt: 1, reason: "provider failure", outcome: "provider failure", usage: usage(0.25) }] }));
   const old = join(root, "old");
   await mkdir(old);
   await writeFile(join(old, "plan.json"), JSON.stringify({ schemaVersion: 2 }));
+  const older = join(root, "older");
+  await mkdir(older);
+  await writeFile(join(older, "plan.json"), JSON.stringify({ schemaVersion: 1 }));
   const history = await collectHistory(root);
   assert.equal(history.runs.length, 1);
-  assert.deepEqual(history.skipped, [{ directory: "old",
-    reason: "prepared before failures were classified three ways (plan schema 2); see snapshots/2026-12-01" }]);
+  assert.deepEqual(history.skipped, [
+    { directory: "old", reason: "prepared before failures were classified three ways (plan schema 2); see snapshots/2026-12-01" },
+    { directory: "older", reason: "prepared before failures were classified three ways (plan schema 1); see snapshots/2026-12-01" }]);
   const [loaded] = history.runs;
   assert.deepEqual(loaded.setups.map(s => [s.id, s.solved, s.harnessFailures, s.providerFailures, s.allUsd]),
     [["pi", 1, 0, 0, 0.76], ["pi-standard", 0, 1, 0, 0]]);
   const slot = loaded.slots.find(s => s.task === "a" && s.setup === "pi");
-  assert.deepEqual(slot.records.map(r => r.source), ["interrupted", "provider failure", "final"], "each attempt run again keeps its reason");
+  assert.deepEqual(slot.records.map(r => [r.source, r.outcome]), [["interrupted", null], ["provider failure", "provider failure"],
+    ["final", "solved"]], "each attempt run again keeps its reason and outcome");
   assert.deepEqual(Object.keys(loaded.taskIdentities), ["a"], "only tasks whose controls pass");
   assert.equal(history.jevUsdPerMillion, undefined);
   const source = await readFile(new URL("./benchmark-history.mjs", import.meta.url), "utf8");

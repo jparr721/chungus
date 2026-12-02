@@ -141,7 +141,7 @@ function show(){
    const mark=matches.length===1?(o==="solved"?"✓":o==="model failure"?"×":o==="harness failure"?"!":o==="provider failure"?"?":"…"):wins+"/"+settled.length;
    return '<button type="button" class="'+(wins?"yes":"")+'" data-t="'+ti+'" data-c="'+ci+'" aria-label="'+esc(t+" "+label(c.id)+" "+mark)+'">'+mark+'</button>';})]));
  by("matrix").onclick=e=>{const el=e.target.closest("[data-t]");if(!el)return;const t=Object.keys(r.taskIdentities)[+el.dataset.t],c=cs[+el.dataset.c].id;
-   const a=groups.get(JSON.stringify([t,c]));by("detail").textContent=t+" · "+label(c)+" · "+a.map(s=>"Attempt "+s.attempt+" — "+(s.records.map(v=>v.source+" "+(v.outcome??"not finished")+(v.error?" ("+v.error+")":"")+" "+money(v.usd,!v.complete)).join(", ")||"not finished")).join(" / ");};
+   const a=groups.get(JSON.stringify([t,c]));by("detail").textContent=t+" · "+label(c)+" · "+a.map(s=>"Attempt "+s.attempt+" — "+(s.records.map(v=>v.source+(v.outcome===v.source?"":" "+(v.outcome??"not finished"))+(v.error?" ("+v.error+")":"")+" "+money(v.usd,!v.complete)).join(", ")||"not finished")).join(" / ");};
  by("detail").textContent="";matchedHistory();
 }
 function exportCsv(){

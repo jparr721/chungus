@@ -81,7 +81,8 @@ export async function collectHistory(root) {
     if (!text) continue;
     const plan = JSON.parse(text);
     if (plan.schemaVersion !== 3) {
-      skipped.push({ directory: dir.name, reason: "prepared before failures were classified three ways (plan schema 2); see snapshots/2026-12-01" });
+      skipped.push({ directory: dir.name,
+        reason: `prepared before failures were classified three ways (plan schema ${plan.schemaVersion}); see snapshots/2026-12-01` });
     } else runs.push(await loadRun(path, root, plan));
   }
   if (!runs.length) throw new Error("No benchmark runs prepared by harbor_benchmark.py in " + root);

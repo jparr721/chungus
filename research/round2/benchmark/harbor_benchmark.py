@@ -403,7 +403,9 @@ def archived_rows(output, plan):
                 for reason, suffix in ARCHIVES.items():
                     for archive in sorted(config.trials_dir.glob(f"{config.trial_name}.{suffix}-*")):
                         usage, _ = agent_usage(setup, archive / "agent", plan["prices"])
+                        # An interrupted attempt never finished; a provider failure is the outcome it was moved aside for.
                         rows.append({"task": task["id"], "setup": setup["id"], "attempt": attempt, "reason": reason,
+                                     "outcome": "provider failure" if reason == "provider failure" else None,
                                      "archive": archive.name, "usage": usage})
     return rows
 
@@ -458,9 +460,9 @@ class TrialsNotRun(RuntimeError):
     """Harbor could not run some trials; the settled ones are kept."""
 
 
-async def run_trials(configs, parallel, on_done, keep_starting=lambda: True):
-    """Run each (config, item) through Harbor, `parallel` at a time. Returns the items never started because
-    keep_starting() turned false; they stay pending for resume."""
+async def run_trials(configs, parallel, on_done, agent_of, keep_starting=lambda: True):
+    """Run each (config, item) through Harbor, `parallel` at a time; agent_of(item) names the item's agent. Returns
+    the items never started because keep_starting() turned false; they stay pending for resume."""
     gate = asyncio.Semaphore(parallel)
     failures, skipped = [], []
 
@@ -470,6 +472,8 @@ async def run_trials(configs, parallel, on_done, keep_starting=lambda: True):
                 skipped.append(item)
                 return
             try:
+                # Move an earlier attempt aside only now: a trial that never starts keeps its receipt.
+                archive_pending_attempt(config, agent_of(item))
                 trial = await Trial.create(config)
                 await trial.run()
             except Exception as error:
@@ -504,9 +508,7 @@ async def run_controls(output, parallel):
         print(f"control {task['id']} {name}: {'no valid grade' if grade is None else f'reward {grade}'}", flush=True)
     cleanup_trial_projects(plan)
     require_trial_networks(min(parallel, len(pending)))
-    for config, (_, name) in pending:
-        archive_pending_attempt(config, name)
-    await run_trials(pending, parallel, done)
+    await run_trials(pending, parallel, done, agent_of=lambda item: item[1])
     ungraded = [f"{task} {name}" for (task, name), grade in grades.items() if grade is None]
     if ungraded:
         raise RuntimeError(f"{len(ungraded)} control(s) have no valid grade. First: {ungraded[0]}. "
@@ -770,11 +772,10 @@ async def run_live(output, parallel):
     cleanup_trial_projects(plan)
     require_trial_networks(min(parallel, len(pending)))
     record_phase(output, "live", parallel)
-    for config, (_, setup, _) in pending:
-        archive_pending_attempt(config, setup["agent"])
     not_run = None
     try:
-        await run_trials(pending, parallel, done, keep_starting=lambda: not provider_failures)
+        await run_trials(pending, parallel, done, agent_of=lambda item: item[1]["agent"],
+                         keep_starting=lambda: not provider_failures)
     except TrialsNotRun as error:
         not_run = str(error)
     finally:
