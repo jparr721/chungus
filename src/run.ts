@@ -42,7 +42,7 @@ export interface RunHandle {
   cancel(): void;
 }
 
-/** Await the acknowledged run and propagate benchmark cancellation to it. */
+/** Await the acknowledged run and propagate cancellation to it. */
 export async function waitForRun(start: RunHandle | Promise<RunHandle>, signal: AbortSignal): Promise<RunOutcome> {
   const handle = await start;
   const cancel = () => handle.cancel();
