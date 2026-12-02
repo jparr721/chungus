@@ -1435,8 +1435,11 @@ git commit -m "pi-task-driven: tool-less writing roles return a program that bec
 
 ```bash
 grep -rnE 'publicSamplePolicy|bestOfN|gvs5h-v2|task-driven-raw|single-best-of-n|"single-budgeted"|"single"' \
-  research extensions tests/native-benchmark.test.ts tests/variant-settings.test.ts
+  research extensions tests/native-benchmark.test.ts tests/variant-settings.test.ts \
+  | grep -v 'extensions/index.ts:.*For a reference task, run /chungus --mode gvs5h-v2 --task-file FILE'
 ```
+
+The one line left out is the help text that Task 12 rewrites; the benchmark plan expects it to be the only hit.
 
 The benchmark plan's branch is merged into core before this task (its merge point M2). That plan's Task 3 deletes `src/benchmark.ts` and `tests/benchmark*.ts`, so the grep does not name them. Naming a missing path would make grep fail and stop the gate. Any hit is a benchmark-side dependency the follow-up plan missed ("Benchmark-side dependencies" below): report it and stop.
 
@@ -1628,7 +1631,7 @@ git commit -m "modes: each mode declares the settings and roles it reads and ref
   - each role's reply text is saved under the run's `replies/`.
 - Modify: `README.md` (four modes, and one line saying the paper protocol lives in `src/gvs5h/protocol.json`).
 - Modify: `SPEC.md:21-31`. Add a dated note above the table: the `single`/`gvs5h-v2` arms are now `pi-standard` and `pi-gvs5h` with settings, and parity is in `tests/gvs5h-parity.test.ts` and `tests/paper-parity-pi.test.ts`. Do not rewrite the historical spec.
-- Modify: `extensions/index.ts:390`. The help text "For a reference task, run /chungus --mode gvs5h-v2 --task-file FILE." becomes "For a programming problem, run /chungus in its folder with --config configs/paper-lcb-gvs5h.json."
+- Modify: `extensions/index.ts` (the `/chungus` help with no arguments). The help text "For a reference task, run /chungus --mode gvs5h-v2 --task-file FILE." becomes "For a programming problem, run /chungus in its folder with --config configs/paper-lcb-gvs5h.json."
 
 **Step 1:** Write the doc changes.
 
@@ -1841,7 +1844,7 @@ The owner, 2026-12-02: when something is still unsure after reading the paper an
 ## Benchmark-side dependencies on the deleted modes (for the follow-up plan)
 
 - `extensions/native-benchmark.ts:23` has `expectedModes = ["single", "single-budgeted", "gvs5h-v2", "task-driven-raw"]`. The LCB smoke launches `launch` (import at `:11`) with `--mode condition.mode`.
-- `extensions/index.ts:390` has help text naming `gvs5h-v2` (Task 12 rewrites the text only).
+- `extensions/index.ts` has help text naming `gvs5h-v2` (line 390 at `6ddb343`; Task 12 rewrites the text only, and the Task 10 gate leaves it out).
 - `src/benchmark.ts`:
   - `:157` uses `parseMode` for condition modes;
   - `:164-165` splits raw and repository conditions on `mode.startsWith("pi-")`;
