@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, fauxAssistantMessage, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { Context, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { parseConfig } from "../src/config.ts";
 import { startRun } from "../src/run.ts";
 import { createPiRoleRunner, createPiSession } from "../src/pi/session.ts";
-import type { RoleSessionInput, RoleTools } from "../src/pi/session.ts";
+import type { PiSession, RoleSessionInput, RoleTools } from "../src/pi/session.ts";
 
 async function setup(t: TestContext) {
   const provider = "role-runner-fixture";
@@ -95,4 +95,92 @@ test("a reply that never settled is a transport failure, never a budget stop", a
   assert.equal(outcome.state, "infra_error", JSON.stringify(outcome.summary));
   const { receipts } = await recorded(outcome.directory);
   assert.deepEqual(receipts.map(({ transportFailure }) => transportFailure), [true]);
+});
+
+/** The run folder's saved replies, by path relative to the run directory. */
+async function savedReplies(directory: string): Promise<Record<string, string>> {
+  const names = await readdir(join(directory, "replies")).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  return Object.fromEntries(await Promise.all(names.map(async (name) =>
+    [`replies/${name}`, await readFile(join(directory, "replies", name), "utf8")] as const)));
+}
+
+test("a role's reply is saved untrimmed in the run folder under a file-safe name, and its receipt points at it", async (t) => {
+  const { faux, pi, output } = await setup(t);
+  faux.setResponses([fauxAssistantMessage("  partial\n", { stopReason: "length" })]);
+  const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
+    createPiRoleRunner(pi, context)({ role: "standard:repair-2", cwd: output, prompt: "Go", instructions: [], tools: [], signal: context.signal }));
+  const outcome = await run.result;
+  assert.equal(outcome.state, "completed", JSON.stringify(outcome.summary));
+  const { receipts } = await recorded(outcome.directory);
+  assert.deepEqual(receipts.map(({ replyPath }) => replyPath), ["replies/000001-standard%3Arepair-2.txt"]);
+  assert.deepEqual(await savedReplies(outcome.directory), { "replies/000001-standard%3Arepair-2.txt": "  partial\n" });
+});
+
+test("a reply that did not settle is saved too when it has text", async (t) => {
+  const { faux, pi, output } = await setup(t);
+  faux.setResponses([fauxAssistantMessage("not yet", { stopReason: "deferred" })]);
+  const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
+    createPiRoleRunner(pi, context)({ role: "standard", cwd: output, prompt: "Go", instructions: [], tools: [], signal: context.signal }));
+  const outcome = await run.result;
+  assert.equal(outcome.state, "infra_error", JSON.stringify(outcome.summary));
+  const { receipts } = await recorded(outcome.directory);
+  assert.deepEqual(receipts.map(({ replyPath, transportFailure }) => ({ replyPath, transportFailure })),
+    [{ replyPath: "replies/000001-standard.txt", transportFailure: true }]);
+  assert.deepEqual(await savedReplies(outcome.directory), { "replies/000001-standard.txt": "not yet" });
+});
+
+test("a request cancelled mid-reply still saves the text it got", async (t) => {
+  const { pi, output } = await setup(t);
+  let handle: { cancel(): void } | undefined;
+  let started!: () => void;
+  const runStarted = new Promise<void>((resolve) => { started = resolve; });
+  // The provider has sent "half" when the run is cancelled; it then ends the reply as aborted, as pi-ai does.
+  const stream: PiSession["stream"] = (model) => {
+    const events = createAssistantMessageEventStream();
+    void runStarted.then(() => {
+      handle!.cancel();
+      const partial = { ...fauxAssistantMessage("half"), api: model.api, provider: model.provider, model: model.id,
+        stopReason: "aborted" as const, errorMessage: "Request was aborted" };
+      events.push({ type: "error", reason: "aborted", error: partial });
+      events.end(partial);
+    });
+    return events;
+  };
+  const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
+    createPiRoleRunner({ ...pi, stream }, context)({ role: "standard", cwd: output, prompt: "Go", instructions: [], tools: [], signal: context.signal }));
+  handle = run;
+  started();
+  const outcome = await run.result;
+  assert.equal(outcome.state, "cancelled", JSON.stringify(outcome.summary));
+  assert.deepEqual(await savedReplies(outcome.directory), { "replies/000001-standard.txt": "half" });
+});
+
+test("a reply without text creates no file and its receipt has no replyPath", async (t) => {
+  const { faux, pi, output } = await setup(t);
+  faux.setResponses([fauxAssistantMessage("")]);
+  const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
+    createPiRoleRunner(pi, context)({ role: "standard", cwd: output, prompt: "Go", instructions: [], tools: [], signal: context.signal }));
+  const outcome = await run.result;
+  assert.equal(outcome.state, "completed", JSON.stringify(outcome.summary));
+  assert.deepEqual(outcome.summary, { text: "", stopReason: "stop" });
+  const { receipts } = await recorded(outcome.directory);
+  assert.equal(receipts.length, 1);
+  assert.equal("replyPath" in receipts[0]!, false);
+  assert.deepEqual(await savedReplies(outcome.directory), {});
+});
+
+test("a reply that cannot be saved fails the run with a plain message", async (t) => {
+  const { faux, pi, output } = await setup(t);
+  faux.setResponses([fauxAssistantMessage("answer")]);
+  const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) => {
+    // A file where the replies folder belongs: saving any reply must fail.
+    await writeFile(join(context.store.directory, "replies"), "");
+    return createPiRoleRunner(pi, context)({ role: "standard", cwd: output, prompt: "Go", instructions: [], tools: [], signal: context.signal });
+  });
+  const outcome = await run.result;
+  assert.equal(outcome.state, "infra_error", JSON.stringify(outcome.summary));
+  assert.match(String((outcome.summary as { reason: string }).reason), /^Could not save the standard reply to replies\/000001-standard\.txt: /);
 });
