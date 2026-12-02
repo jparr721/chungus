@@ -85,3 +85,19 @@ test("search supports regular expressions and reports invalid patterns", async (
   assert.deepEqual(matches(await run({ text: "needful", path: "src/file3.ts" })), ["src/file3.ts:4: return needle + needful;"]);
   await assert.rejects(run({ text: "(", regex: true }), /Invalid regular expression/);
 });
+
+// A backtracking engine needs about 2^30 steps for this pattern on this line, and blocks the process while it runs, so
+// no timeout or cancellation can stop it. ripgrep's engine, which Pi's own grep uses, runs in linear time.
+test("a regular expression search runs in linear time, so no pattern can hang the run", async (t) => {
+  const run = (await repositoryFixture(t, { "long.txt": "a".repeat(30) + "!\n" })).tool("repo_search");
+  const started = performance.now();
+  const output = await run({ text: "(a+)+$", regex: true, path: "src/long.txt" });
+  assert.ok(performance.now() - started < 2000, "the search backtracked");
+  assert.deepEqual(matches(output), []);
+});
+
+test("regular expressions use ripgrep's syntax: backreferences and lookaround are refused, as ripgrep refuses them", async (t) => {
+  const run = await searchTool(t);
+  await assert.rejects(run({ text: "(e)\\1", regex: true }), /Invalid regular expression/);
+  await assert.rejects(run({ text: "need(?=le)", regex: true }), /Invalid regular expression/);
+});

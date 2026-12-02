@@ -1,4 +1,5 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { RE2JS } from "re2js";
 import { Type } from "typebox";
 import type { TSchema } from "typebox";
 import type { RoleTools } from "./session.ts";
@@ -23,6 +24,15 @@ function result(text: string) {
 
 function nextOffset(end: number, total: number): number | "none" {
   return end < total ? end : "none";
+}
+
+/** A search pattern, compiled by RE2, the engine family ripgrep uses and so Pi's own grep: it runs in time linear in the
+ * line, so no pattern can block the process the way a backtracking engine can. Its syntax is ripgrep's, which has no
+ * backreferences or lookaround. */
+function compileSearch(text: string) {
+  try { return RE2JS.compile(text); } catch (error) {
+    throw new Error(`Invalid regular expression: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 function defineTool<T extends TSchema>(tool: AgentTool<T>): AgentTool<T> {
@@ -71,16 +81,16 @@ export function repositoryTools(workspace: RepositoryWorkspace, writable: boolea
         return result(`${header}\n${characters.slice(start, end).join("")}`);
       } }),
     defineTool({ name: "repo_search", label: "Search files",
-      description: "Find every line matching literal text (or a JavaScript regular expression when regex is true) in all permitted files. Results are path:line: text. Supply the next offset to continue a long result.",
+      description: "Find every line matching literal text (or a regular expression in ripgrep's syntax when regex is true) in all permitted files. Results are path:line: text. Supply the next offset to continue a long result.",
       parameters: Type.Object({
         text: Type.String({ minLength: 1 }), path: Type.Optional(Type.String()),
-        regex: Type.Optional(Type.Boolean({ description: "Treat text as a JavaScript regular expression" })),
+        regex: Type.Optional(Type.Boolean({ description: "Treat text as a regular expression in ripgrep's syntax (RE2: no backreferences or lookaround)" })),
         offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Zero-based index of the first match to return" })),
       }),
       executionMode: "sequential", async execute(_id, input) {
         admit();
-        const pattern = input.regex ? new RegExp(input.text, "u") : undefined;
-        const matches = pattern ? (line: string) => pattern.test(line) : (line: string) => line.includes(input.text);
+        const pattern = input.regex ? compileSearch(input.text) : undefined;
+        const matches = pattern ? (line: string) => pattern.matcher(line).find() : (line: string) => line.includes(input.text);
         const files = await workspace.list(input.path);
         const start = input.offset ?? 0;
         const found: string[] = [];
