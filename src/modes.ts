@@ -6,7 +6,7 @@ const shared = ["repo.*", "output", "models.default.*", "models.roles.*", "roles
   "maxCalls", "timeoutMs", "maxCostUsd", "maxTokens"];
 
 /** The settings each mode reads. Anything else in a settings file stops Chungus before it starts. */
-export const modeSettings: Readonly<Record<Mode, readonly string[]>> = {
+const modeSettings: Readonly<Record<Mode, readonly string[]>> = {
   "pi-standard": [...shared, "replyFile"],
   "pi-single-budgeted": [...shared, "replyFile", "maxRounds", "singleReview", "research.rollback"],
   "pi-gvs5h": [...shared, "replyFile", "maxRounds"],

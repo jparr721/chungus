@@ -15,7 +15,7 @@ export interface PriceRates {
 /** Where a receipt's cost comes from: the provider's own bill, a price given in settings, or Pi's model
  * catalog. A model whose catalog lists no price (zero or missing) and has no price in settings is never
  * treated as free: its tokens are recorded and its cost is unknown. */
-export const priceSources = ["provider", "settings", "catalog", "catalog lists no price"] as const;
+const priceSources = ["provider", "settings", "catalog", "catalog lists no price"] as const;
 export type PriceSource = typeof priceSources[number];
 
 /** Each token category at its rate. Unknown (null) if any category was not measured: a price is applied
