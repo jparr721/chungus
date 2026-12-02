@@ -27,7 +27,8 @@ class DefaultsTest(unittest.TestCase):
         self.assertEqual(settings["releaseInventory"], str(here / "swe-rebench-2026-07-r4-provenance.json"))
         self.assertEqual(settings["release"], str(Path.home() / ".cache/chungus/benchmarks/swe-rebench-07-2026"))
         self.assertEqual(settings["runs"], str(Path.home() / ".cache/chungus/benchmarks/swe-rebench-runs"))
-        self.assertEqual((settings["review"], settings["cutoffs"]), (None, {}))
+        self.assertEqual(settings["cutoffs"], {})
+        self.assertNotIn("review", settings, "the readiness review has no folder setting")
         self.assertEqual(settings["setups"], [
             {"id": "pi", "agent": "pi"}, {"mode": "pi-standard"}, {"mode": "pi-gvs5h"}, {"mode": "pi-task-driven"},
             {"mode": "pi-single-budgeted"}, {"settingsFolder": str(here / "settings"), "modes": ["pi-task-driven"]}])
@@ -50,13 +51,13 @@ class DefaultsTest(unittest.TestCase):
             root = Path(directory).resolve()
             own = write(root / "mine/benchmark.json", {"attempts": 1, "parallel": 2, "tasks": ["a"],
                                                        "cohort": "cohort.json", "taskTimeLimits": True, "runs": "runs",
-                                                       "review": "reviewed", "cutoffs": {"acme/coder": "2026-05-18"}})
+                                                       "cutoffs": {"acme/coder": "2026-05-18"}})
             settings = load_settings(own)
         defaults = load_settings()
         self.assertEqual((settings["attempts"], settings["parallel"], settings["tasks"], settings["taskTimeLimits"]),
                          (1, 2, ["a"], True))
         self.assertEqual(settings["cohort"], str(root / "mine/cohort.json"))
-        self.assertEqual((settings["runs"], settings["review"]), (str(root / "mine/runs"), str(root / "mine/reviewed")))
+        self.assertEqual(settings["runs"], str(root / "mine/runs"))
         self.assertEqual(settings["cutoffs"], {"acme/coder": "2026-05-18"})
         self.assertEqual(settings["setups"], defaults["setups"])
         self.assertEqual(settings["file"], str(own))
@@ -69,7 +70,7 @@ class DefaultsTest(unittest.TestCase):
                  ({"prices": {"acme/ranker": {"input": 1, "output": 2}}}, "cacheRead"),
                  ({"prices": {"ranker": {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1}}}, "provider/id"),
                  ({"prices": {"acme/ranker": {"input": -1, "output": 1, "cacheRead": 1, "cacheWrite": 1}}}, "price"),
-                 ({"runs": ""}, "runs"), ({"review": 3}, "review"), ({"cutoffs": []}, "cutoffs"),
+                 ({"runs": ""}, "runs"), ({"review": "reviewed"}, "Unknown benchmark setting review"), ({"cutoffs": []}, "cutoffs"),
                  ({"cutoffs": {"coder": "2026-05-18"}}, "provider/id"), ({"cutoffs": {"acme/coder": "May 2026"}}, "cutoff"),
                  ({"cutoffs": {"acme/coder": "2026-02-30"}}, "cutoff")]
         with tempfile.TemporaryDirectory() as directory:

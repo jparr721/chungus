@@ -14,8 +14,11 @@ Phases:
   resume   --output DIR                         what a live run would still do, and the frozen selection; changes nothing
   report   --output DIR                         rewrite summary.json, trials.json and report.html
   cleanup  --output DIR                         remove this run's leftover Docker containers and networks
+  review   --model PROVIDER/ID [--settings FILE] [--output DIR]
+           readiness from data only: the release against its inventory and cohort, publication dates against the
+           model's training cutoff in the settings, and a prepared run's controls; nothing is written
 
-Preparation and the controls make no model calls. Live trials run only on tasks whose controls pass (the
+Preparation, the review and the controls make no model calls. Live trials run only on tasks whose controls pass (the
 untouched task scores 0 and its reference solution scores 1), and only with --confirm-live. A trial Harbor
 finished is final unless it failed on the model provider; resume runs those again. After a provider failure, live
 starts no further trials. Keys are read by name from the environment of the live phase and are never written anywhere.
@@ -52,7 +55,7 @@ import swe_rebench
 
 ROOT = Path(__file__).resolve().parents[3]
 BENCHMARK = ROOT / "research/round2/benchmark"
-PHASES = ("setups", "prepare", "controls", "live", "resume", "report", "cleanup")
+PHASES = ("setups", "prepare", "controls", "live", "resume", "report", "cleanup", "review")
 # Each benchmark kind's module. The runner reads a kind only through these four functions:
 #   cohort_ids(settings) -> the cohort's task IDs in order, after the settings' `tasks` filter (unknown IDs refused);
 #   load(settings, fetch) -> {"dataset", "revision", "rows", ...}: the checked source. Every row has an `id`, the task
@@ -134,13 +137,11 @@ def check_selection(model, thinking, allowed_hosts, key_env, decision_key_env, d
 
 def describe_setups(settings_path=None):
     """What a settings file would run, without preparing anything. The Pi commands read every benchmark setting they
-    use from this: model hosts from the decision models, the release, where runs go, and the readiness review's
-    folder and training cutoffs."""
+    use from this: model hosts from the decision models, the release, and where runs go."""
     settings = load_settings(settings_path)
     setups = resolve_setups(settings)
     tasks = SOURCES[settings["benchmark"]].cohort_ids(settings)
     return {"benchmark": settings["benchmark"], "settings": settings["file"], "release": settings["release"], "runs": settings["runs"],
-            "review": settings["review"], "cutoffs": settings["cutoffs"],
             "setups": [{key: setup[key] for key in ("id", "agent", "mode", "settings", "decisionModel", "decisionMode")}
                        for setup in setups],
             "decisionModels": sorted({s["decisionModel"] for s in setups if s["decisionModel"]}),
@@ -719,6 +720,30 @@ def resume_plan(output):
     return {**result, "remaining": sum(1 for _ in work_items(output, plan, eligible))}
 
 
+def review(settings_path, model, output=None):
+    """Readiness from data only: the release matches its inventory and cohort (the same check prepare makes), which
+    cohort tasks were published after the model's training cutoff in the settings, and how a prepared run's controls
+    graded. Makes no model calls, downloads nothing and writes nothing."""
+    settings = load_settings(settings_path)
+    source = SOURCES[settings["benchmark"]]
+    found = source.load(settings, fetch=False)
+    cutoff = settings["cutoffs"].get(model)
+    dates = source.published(found)
+    after = sorted(task for task, days in dates.items() if cutoff is not None and days and min(days) > cutoff)
+    result = {"benchmark": settings["benchmark"], "settings": settings["file"], "dataset": found["dataset"],
+              "revision": found["revision"], "tasks": len(found["rows"]), "model": model, "cutoff": cutoff,
+              "afterCutoff": None if cutoff is None else len(after),
+              "notAfterCutoff": None if cutoff is None else sorted(set(dates) - set(after)), "notes": []}
+    if cutoff is None:
+        result["notes"].append(f"No training cutoff for {model} in the benchmark settings (cutoffs); "
+                               "no task was checked against one.")
+    if output is not None:
+        plan = load_plan(output)
+        controls = read_controls(output, plan)
+        result["controls"] = {"tasks": len(controls), "eligible": sum(entry["eligible"] for entry in controls.values())}
+    return result
+
+
 def require_keys(plan):
     names = [plan["keyEnv"]]
     if any(setup["decisionModel"] for setup in plan["setups"]):
@@ -826,6 +851,10 @@ def parser():
             phase.add_argument("--confirm-live", action="store_true", help="Explicitly approve paid model calls")
     for name in ("resume", "report", "cleanup"):
         phases.add_parser(name).add_argument("--output", required=True, type=Path)
+    review_phase = phases.add_parser("review", help="Readiness from data only; no model calls, nothing written")
+    review_phase.add_argument("--settings", type=Path, help="Benchmark settings file (default: harbor-benchmark.json)")
+    review_phase.add_argument("--model", required=True, help="provider/id, whose training cutoff the settings may give")
+    review_phase.add_argument("--output", type=Path, help="A prepared run whose controls to report")
     return parser
 
 
@@ -843,6 +872,10 @@ def run_phase(arguments, args):
         warnings.simplefilter("ignore", DeprecationWarning)
         if args.phase == "setups":
             print(json.dumps(describe_setups(args.settings)), flush=True)
+            return
+        if args.phase == "review":
+            print(json.dumps(review(args.settings, args.model, None if args.output is None else args.output.resolve())),
+                  flush=True)
             return
         output = args.output.resolve()
         if args.phase == "prepare":

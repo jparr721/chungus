@@ -765,6 +765,46 @@ class ControlsAndResumeTest(unittest.TestCase):
                                   **FROZEN_SELECTION})
 
 
+class ReviewTest(unittest.TestCase):
+    def test_review_reads_cutoffs_and_dates_from_data_and_never_refuses_a_missing_cutoff(self):
+        fetched = []
+        source = SimpleNamespace(load=lambda settings, fetch: fetched.append(fetch) or {"dataset": "d", "revision": "r",
+                                                                                        "rows": [{"id": "a"}, {"id": "b"}]},
+                                 published=lambda found: {"a": ["2026-05-20", "2026-05-21"], "b": ["2026-05-01"]})
+        settings = {"benchmark": "fixture", "cutoffs": {"acme/big": "2026-05-10"}, "file": "s.json"}
+        with mock.patch.dict(harbor_benchmark.SOURCES, {"fixture": source}), \
+             mock.patch("harbor_benchmark.load_settings", return_value=settings):
+            known = harbor_benchmark.review(None, "acme/big")
+            unknown = harbor_benchmark.review(None, "acme/other")
+        self.assertEqual(fetched, [False, False], "the review downloads nothing")
+        self.assertEqual((known["tasks"], known["afterCutoff"], known["notAfterCutoff"]), (2, 1, ["b"]))
+        self.assertEqual((known["benchmark"], known["dataset"], known["revision"], known["cutoff"], known["notes"]),
+                         ("fixture", "d", "r", "2026-05-10", []))
+        self.assertIsNone(unknown["afterCutoff"])
+        self.assertRegex(unknown["notes"][0], "No training cutoff for acme/other")
+        self.assertNotIn("controls", known)
+
+    def test_review_of_a_prepared_run_reports_how_its_controls_graded(self):
+        source = SimpleNamespace(load=lambda settings, fetch: {"dataset": "d", "revision": "r",
+                                                               "rows": [{"id": f"task-{i}"} for i in range(3)]},
+                                 published=lambda found: {f"task-{i}": ["2026-05-20"] for i in range(3)})
+        settings = {"benchmark": "fixture", "cutoffs": {}, "file": "s.json"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            plan = plan_fixture(root)
+            write_plan(root, plan)
+            write_control_fixture(root, plan)
+            argv = ["harbor_benchmark.py", "review", "--settings", "s.json", "--model", "acme/big", "--output", str(root)]
+            with mock.patch.dict(harbor_benchmark.SOURCES, {"fixture": source}), \
+                 mock.patch("harbor_benchmark.load_settings", return_value=settings) as load, \
+                 mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"), \
+                 mock.patch("sys.argv", argv), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                harbor_benchmark.main()
+        reviewed = json.loads(out.getvalue())
+        self.assertEqual(load.call_args.args, (Path("s.json"),))
+        self.assertEqual((reviewed["model"], reviewed["tasks"], reviewed["controls"]), ("acme/big", 3, {"tasks": 3, "eligible": 1}))
+
+
 class CommandLineTest(unittest.TestCase):
     def test_setups_lists_what_a_settings_file_would_run_without_preparing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -776,7 +816,7 @@ class CommandLineTest(unittest.TestCase):
                 "decision": {"mode": "chat-json", "model": {"provider": "ranker", "id": "small"}}}}))
             settings = root / "bench.json"
             settings.write_text(json.dumps({"cohort": "cohort.json", "attempts": 1, "tasks": ["b"], "release": "release",
-                                            "runs": "runs", "review": "reviewed", "cutoffs": {"acme/big": "2026-05-18"},
+                                            "runs": "runs", "cutoffs": {"acme/big": "2026-05-18"},
                                             "setups": [{"agent": "pi"}, {"mode": "pi-gvs5h", "settings": "s.json"}]}))
             with mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
                  mock.patch("sys.argv", ["harbor_benchmark.py", "setups", "--settings", str(settings)]):
@@ -788,10 +828,10 @@ class CommandLineTest(unittest.TestCase):
         self.assertEqual([(s["decisionModel"], s["decisionMode"]) for s in described["setups"]],
                          [(None, None), ("ranker/small", "chat-json")])
         self.assertEqual((described["decisionModels"], described["tasks"], described["trials"]), (["ranker/small"], 1, 2))
-        # What the Pi commands read: where runs go, the release, and the readiness review's folder and cutoffs.
-        self.assertEqual((described["settings"], described["release"], described["runs"], described["review"]),
-                         (str(settings), str(root / "release"), str(root / "runs"), str(root / "reviewed")))
-        self.assertEqual(described["cutoffs"], {"acme/big": "2026-05-18"})
+        # What the Pi commands read: where runs go and the release. The review phase reads the cutoffs itself.
+        self.assertEqual((described["settings"], described["release"], described["runs"]),
+                         (str(settings), str(root / "release"), str(root / "runs")))
+        self.assertEqual({"review", "cutoffs"} & described.keys(), set())
 
     def test_a_refused_choice_is_one_line_on_stderr_with_exit_status_1(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -7,16 +7,15 @@ import test from "node:test";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import chungus from "../extensions/index.ts";
-import { benchmarkDescription, benchmarkSettingsFile, checkReleaseIdentity, decisionModelsOf, describeHarborBenchmark,
-  frozenKeys, harborPython, harborRunner, latestHarborRun, preparationEnvironment, resolveHarborSelection, selectionArgs,
-  runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
+import { benchmarkDescription, benchmarkReview, benchmarkSettingsFile, decisionModelsOf, describeHarborBenchmark,
+  frozenKeys, harborPython, harborRunner, latestHarborRun, preparationEnvironment, resolveHarborSelection, reviewHarborBenchmark,
+  selectionArgs, runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
 import type { BenchmarkDescription, HarborBenchmarkResume } from "../extensions/native-benchmark.ts";
-import type { reviewSweRebenchDirectory } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
 /** What the runner's `setups` phase reports for a fixture settings file. */
 function described(changes: Partial<BenchmarkDescription> = {}): BenchmarkDescription {
-  return { benchmark: "swe-rebench", settings: "/fixture/settings.json", release: "/fixture/release", runs: "/fixture/runs", review: null, cutoffs: {},
+  return { benchmark: "swe-rebench", settings: "/fixture/settings.json", release: "/fixture/release", runs: "/fixture/runs",
     setups: [{ id: "pi", decisionModel: null }, { id: "pi-standard", decisionModel: null }], tasks: 2, attempts: 3, parallel: 4, trials: 12,
     ...changes };
 }
@@ -106,82 +105,46 @@ test("there is no one-task paired diagnostic command; one task runs through the 
     "Use /chungus benchmark full|controls|resume|review [--settings FILE]. The settings file says which benchmark runs.");
 });
 
-test("SWE-rebench readiness reads the release, review folder and cutoffs from the runner and cannot dispatch inference", async t => {
+test("the review runs the runner's data-only review with the model selected in Pi and starts nothing", async t => {
   const root = await settingsFolder(t);
-  const fake = fakePi(true, "fixture-luna", root);
-  let reviewed = 0, inspected = "";
-  const asked: (string | undefined)[] = [];
-  chungus(fake.pi, { describeBenchmark: async settings => { asked.push(settings);
-      return described({ release: join(root, "release"), review: join(root, "reviewed"), cutoffs: { "openai/fixture-luna": "2026-05-18" } }); },
-    inspectSweRebench: async (release, cutoffs) => {
-      inspected = release;
-      assert.deepEqual(cutoffs, { "openai/fixture-luna": "2026-05-18" });
-      return { bytes: Buffer.from("fixture"), revision: "fixture-r1", tasks: 5,
-        sourceTreeSha256: "a".repeat(64), offlineDeclared: 4, dateEligible: {},
-        workspace: { controlCandidates: 2, metadataCompatible: 2, incompatible: 0, unknown: 0, additionalCompatible: 0, compatibleRepositories: 1, audited: 2 } };
-    },
-    reviewSweRebench: async (directory, selected, snapshot) => {
-      assert.equal(directory, join(root, "reviewed"));
-      assert.equal(snapshot.toString(), "fixture");
-      reviewed++;
-      assert.deepEqual(selected, { provider: "openai", id: "fixture-luna", thinkingLevel: "medium", cutoff: "2026-05-18" });
-      throw Object.assign(new Error("missing inventory"), { code: "ENOENT" });
+  const keyRequests: string[] = [];
+  const fake = fakePi(true, "fixture-luna", root, "openai", keyRequests);
+  const asked: unknown[][] = [];
+  const refuse = () => { throw new Error("the review must not start or describe a benchmark"); };
+  const cutoff = { cutoff: "2026-05-10", afterCutoff: 20, notAfterCutoff: ["a", "b", "c", "d"], notes: [] };
+  const unknown = { cutoff: null, afterCutoff: null, notAfterCutoff: null,
+    notes: ["No training cutoff for openai/fixture-luna in the benchmark settings (cutoffs); no task was checked against one."] };
+  const replies = [cutoff, unknown, { ...cutoff, controls: { tasks: 24, eligible: 18 } }];
+  chungus(fake.pi, { describeBenchmark: refuse, startBenchmarkFull: refuse, startBenchmarkResume: refuse,
+    reviewBenchmark: async (settings, model, output) => {
+      asked.push([settings, model, output]);
+      return { benchmark: "swe-rebench", settings: settings ?? "defaults", dataset: "fixture/dataset", revision: "fixture-r1", tasks: 24,
+        model, ...replies[asked.length - 1]! };
     } });
-  await fake.handlers.get("chungus")!("benchmark swe-rebench", fake.ctx);
-  assert.deepEqual(asked, [join(root, ".chungus-benchmark.json")]);
-  assert.equal(inspected, join(root, "release"));
-  assert.equal(reviewed, 1);
-  assert.equal(fake.confirmations.length, 0);
-  assert.match(fake.notifications.at(-1)!, /Inspected 5 real tasks .* in fixture-r1.*No paid attempts started/);
-
-  const unset = fakePi(true, "fixture-luna", await settingsFolder(t));
-  chungus(unset.pi, { describeBenchmark: async () => described(), inspectSweRebench: async () => ({ bytes: Buffer.from("fixture"), revision: "fixture-r1", tasks: 5,
-      sourceTreeSha256: "a".repeat(64), offlineDeclared: 4, dateEligible: {},
-      workspace: { controlCandidates: 2, metadataCompatible: 2, incompatible: 0, unknown: 0, additionalCompatible: 0, compatibleRepositories: 1, audited: 2 } }),
-    reviewSweRebench: async () => { throw new Error("no review folder is set"); } });
-  await unset.handlers.get("chungus")!("benchmark swe-rebench", unset.ctx);
-  assert.match(unset.notifications.at(-1)!, /no review folder in the benchmark settings.*No paid attempts started/i);
+  for (const command of ["benchmark review", "benchmark review --settings other.json", "benchmark review runs/one"])
+    await fake.handlers.get("chungus")!(command, fake.ctx);
+  assert.deepEqual(asked, [[join(root, ".chungus-benchmark.json"), "openai/fixture-luna", undefined],
+    [join(root, "other.json"), "openai/fixture-luna", undefined],
+    [join(root, ".chungus-benchmark.json"), "openai/fixture-luna", join(root, "runs/one")]]);
+  assert.deepEqual(fake.notifications, [
+    "swe-rebench fixture-r1: 24 tasks; 20/24 published after openai/fixture-luna's cutoff 2026-05-10\nNo model calls were made.",
+    "swe-rebench fixture-r1: 24 tasks\nNo training cutoff for openai/fixture-luna in the benchmark settings (cutoffs); " +
+      "no task was checked against one.\nNo model calls were made.",
+    "swe-rebench fixture-r1: 24 tasks; 20/24 published after openai/fixture-luna's cutoff 2026-05-10\ncontrols: 18/24 pass\n" +
+      "No model calls were made."]);
+  assert.deepEqual([fake.confirmations.length, fake.entries.length, keyRequests], [0, 0, []], "no phase ran and no key was fetched");
 });
 
-test("the inspected release must match its own provenance data, not a fixed Harbor version or task count", () => {
-  const provenance = { dataset: "fixture/dataset", revision: "fixture-r1", tasks: [{ id: "a" }, { id: "b" }] };
-  const snapshot = { dataset: "fixture/dataset", revision: "fixture-r1", harborVersion: "9.9.9", sourceTreeSha256: "a".repeat(64),
-    tasks: [{ id: "a" }, { id: "b" }] };
-  assert.doesNotThrow(() => checkReleaseIdentity(snapshot, provenance));
-  for (const changed of [{ dataset: "other" }, { revision: "fixture-r2" }, { tasks: [{ id: "a" }] }, { sourceTreeSha256: "short" }])
-    assert.throws(() => checkReleaseIdentity({ ...snapshot, ...changed }, provenance), /release identity/);
-});
-
-test("readiness reports an unknown training cutoff instead of refusing", async t => {
-  const fake = fakePi(true, "fixture-luna", await settingsFolder(t));
-  let selectedCutoff: unknown = "unset";
-  chungus(fake.pi, { describeBenchmark: async () => described({ review: "/fixture/reviewed" }),
-    inspectSweRebench: async () => ({ bytes: Buffer.from("fixture"), revision: "fixture-r1", tasks: 5, sourceTreeSha256: "a".repeat(64),
-      offlineDeclared: 4, dateEligible: {}, workspace: { controlCandidates: 2, metadataCompatible: 2, incompatible: 0, unknown: 0,
-        additionalCompatible: 0, compatibleRepositories: 1, audited: 2 } }),
-    reviewSweRebench: async (_directory, selected) => {
-      selectedCutoff = selected.cutoff;
-      return { eligible: [{}], publishedTasks: 5, attempts: 8, nominalUsd: 1, blockers: [],
-        notes: ["No training cutoff is known for openai/fixture-luna."] } as unknown as Awaited<ReturnType<typeof reviewSweRebenchDirectory>>;
-    } });
-  await fake.handlers.get("chungus")!("benchmark swe-rebench", fake.ctx);
-  assert.equal(selectedCutoff, undefined);
-  assert.match(fake.notifications.at(-1)!, /1\/5 eligible[\s\S]*No training cutoff is known for openai\/fixture-luna/);
-});
-
-test("readiness reports incompatible tasks without preventing assessment of a preregistered compatible subset", async t => {
-  const fake = fakePi(true, "fixture-luna", await settingsFolder(t));
-  let reviews = 0;
-  chungus(fake.pi, { describeBenchmark: async () => described({ review: "/fixture/reviewed" }),
-    reviewSweRebench: async () => { reviews++; throw Object.assign(new Error("no review"), { code: "ENOENT" }); },
-    inspectSweRebench: async () => ({ bytes: Buffer.from("fixture"), revision: "2026-07-r4", tasks: 111,
-      sourceTreeSha256: "a".repeat(64), offlineDeclared: 108, dateEligible: { "openai/gpt-6-luna": 74 },
-      workspace: { controlCandidates: 24, metadataCompatible: 3, incompatible: 21, unknown: 0, additionalCompatible: 1, compatibleRepositories: 3, audited: 30 } }),
-  });
-  await fake.handlers.get("chungus")!("benchmark swe-rebench", fake.ctx);
-  assert.equal(reviews, 1);
-  assert.match(fake.notifications.at(-1)!, /3\/24 control tasks/);
-  assert.equal(fake.confirmations.length, 0);
+test("the runner's review reply is checked before it is shown", () => {
+  const reply = { benchmark: "swe-rebench", settings: "/s.json", dataset: "d", revision: "r", tasks: 3, model: "acme/big",
+    cutoff: "2026-05-10", afterCutoff: 2, notAfterCutoff: ["c"], notes: [] };
+  assert.deepEqual(benchmarkReview(JSON.stringify(reply)), reply);
+  const unknown = { ...reply, cutoff: null, afterCutoff: null, notAfterCutoff: null, notes: ["No training cutoff"], controls: { tasks: 3, eligible: 0 } };
+  assert.deepEqual(benchmarkReview(JSON.stringify(unknown)), unknown);
+  for (const changed of [{ benchmark: "" }, { revision: undefined }, { tasks: 0 }, { model: "big" }, { notes: "none" }, { notes: [1] },
+    { afterCutoff: 4 }, { cutoff: null }, { controls: { tasks: 3 } }, { controls: { tasks: 3, eligible: 4 } }])
+    assert.throws(() => benchmarkReview(JSON.stringify({ ...reply, ...changed })), /did not report a review/, JSON.stringify(changed));
+  assert.throws(() => benchmarkReview("warning: not json"), /did not report a review/);
 });
 
 test("the benchmark runs the model and thinking level selected in Pi and fetches only the keys it needs", async () => {
@@ -653,16 +616,15 @@ test("a command uses --settings FILE, else the default settings file in Pi's fol
 });
 
 test("the runner's setups reply is checked before anything starts, and decision models are listed once", () => {
-  const reply = { benchmark: "swe-rebench", settings: "/s.json", release: "/release", runs: "/runs", review: null, cutoffs: { "acme/big": "2026-05-18" },
+  const reply = { benchmark: "swe-rebench", settings: "/s.json", release: "/release", runs: "/runs",
     setups: [{ id: "pi", agent: "pi", mode: null, settings: null, decisionModel: null, decisionMode: null },
       { id: "a", agent: "chungus", mode: "pi-task-driven", settings: "/a.json", decisionModel: "ns/acme/ranker", decisionMode: "native-classifier" },
       { id: "b", agent: "chungus", mode: "pi-standard", settings: "/a.json", decisionModel: "ns/acme/ranker", decisionMode: "native-classifier" }],
     decisionModels: ["ns/acme/ranker"], tasks: 2, attempts: 3, parallel: 4, trials: 18 };
   const description = benchmarkDescription(JSON.stringify(reply));
-  assert.deepEqual([description.benchmark, description.runs, description.review, description.cutoffs, description.setups.map(setup => setup.id)],
-    ["swe-rebench", "/runs", null, { "acme/big": "2026-05-18" }, ["pi", "a", "b"]]);
+  assert.deepEqual([description.benchmark, description.runs, description.setups.map(setup => setup.id)], ["swe-rebench", "/runs", ["pi", "a", "b"]]);
   assert.deepEqual(decisionModelsOf(description), [{ mode: "native-classifier", provider: "ns", id: "acme/ranker" }]);
-  for (const changed of [{ benchmark: "" }, { benchmark: undefined }, { runs: "" }, { review: 3 }, { cutoffs: [] }, { cutoffs: { big: "2026-05-18" } }, { trials: 17 }, { setups: [] },
+  for (const changed of [{ benchmark: "" }, { benchmark: undefined }, { runs: "" }, { trials: 17 }, { setups: [] },
     { setups: [{ id: "x", decisionModel: "acme/ranker", decisionMode: null }] }, { setups: [{ id: "x", decisionModel: null, decisionMode: "chat-json" }] },
     { tasks: 0 }, { conditions: 3, setups: undefined }])
     assert.throws(() => benchmarkDescription(JSON.stringify({ ...reply, ...changed })), /did not describe the benchmark settings/, JSON.stringify(changed));
@@ -682,12 +644,11 @@ test("contract: the real runner's setups reply is what the extension reads", asy
   await writeFile(join(root, "cohort.json"), json({ schemaVersion: 1, dataset: "d", revision: "r", sourceTreeSha256: "0".repeat(64),
     networkMode: "no-network", tasks: [{ id: "a" }, { id: "b" }] }));
   await writeFile(join(root, "ranked.json"), json({ research: { decision: { mode: "native-classifier", model: { provider: "acme", id: "ranker" } } } }));
-  await writeFile(join(root, "bench.json"), json({ cohort: "cohort.json", release: "release", runs: "runs", review: "reviewed",
+  await writeFile(join(root, "bench.json"), json({ cohort: "cohort.json", release: "release", runs: "runs",
     cutoffs: { "acme/big": "2026-05-18" }, attempts: 2, parallel: 5,
     setups: [{ id: "pi", agent: "pi" }, { mode: "pi-task-driven", settings: "ranked.json" }] }));
   const description = await describeHarborBenchmark(join(root, "bench.json"));
   assert.deepEqual(description, { benchmark: "swe-rebench", settings: join(root, "bench.json"), release: join(root, "release"), runs: join(root, "runs"),
-    review: join(root, "reviewed"), cutoffs: { "acme/big": "2026-05-18" },
     setups: [{ id: "pi", decisionModel: null }, { id: "pi-task-driven_ranked", decisionModel: { mode: "native-classifier", provider: "acme", id: "ranker" } }],
     tasks: 2, attempts: 2, parallel: 5, trials: 8 });
   const defaults = await describeHarborBenchmark();
@@ -695,6 +656,17 @@ test("contract: the real runner's setups reply is what the extension reads", asy
   assert.ok(defaults.setups.some(setup => setup.id === "pi"));
   await writeFile(join(root, "old.json"), json({ output: "runs" }));
   await assert.rejects(describeHarborBenchmark(join(root, "old.json")), /^Error: The benchmark settings were refused: Unknown benchmark setting output$/);
+});
+
+test("contract: the real runner reviews with the arguments the extension sends, and reports a problem in one line", async t => {
+  if (!await installedHarbor(t)) return;
+  const root = await settingsFolder(t);
+  const release = { schemaVersion: 1, dataset: "d", revision: "r", sourceTreeSha256: "0".repeat(64), tasks: [{ id: "a" }] };
+  await writeFile(join(root, "cohort.json"), json({ ...release, networkMode: "no-network" }));
+  await writeFile(join(root, "inventory.json"), json({ ...release, harborVersion: "0.0.0-fixture", networkRequired: [] }));
+  await writeFile(join(root, "bench.json"), json({ cohort: "cohort.json", releaseInventory: "inventory.json", release: "release" }));
+  await assert.rejects(reviewHarborBenchmark(join(root, "bench.json"), "acme/big", join(root, "run")),
+    /^Error: The benchmark review failed: The release inventory was taken with Harbor 0\.0\.0-fixture; Harbor \S+ is installed$/);
 });
 
 test("contract: the real runner's argument parser accepts every command the extension sends", async t => {
