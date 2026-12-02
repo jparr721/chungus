@@ -129,8 +129,13 @@ export function sampleFeedback(result: SampleResult): string {
   if (!result.ran) return "";
   const total = String(result.total);
   if (result.passed === result.total) return fill(protocol.feedback.passed, { total });
+  const passed = String(result.passed);
+  // A repository check that compares no output has no case to show: Chungus's own line names the check and its output's end.
+  if (result.fail?.check !== undefined) {
+    return fill(protocol.feedback.failedCheck, { passed, total, check: result.fail.check, got: result.fail.got });
+  }
   return fill(protocol.feedback.failed, {
-    passed: String(result.passed),
+    passed,
     total,
     input: pythonRepr(result.fail?.input ?? ""),
     expected: pythonRepr(result.fail?.expected ?? ""),

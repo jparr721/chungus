@@ -75,7 +75,9 @@ test("Chungus starts from the folder exactly as it is, whatever the user's index
   assert.equal(await workspace.read("src/hidden.txt"), "hidden edit\n");
   assert.equal(await workspace.read("src/assumed.txt"), "assumed edit\n");
   assert.equal(await workspace.read("src/untracked.txt"), "untracked\n");
-  await assert.rejects(workspace.read("src/deleted.txt"), /does not exist/);
+  await assert.rejects(workspace.read("src/deleted.txt"), { message: "Repository file does not exist", code: "ENOENT" });
+  await assert.rejects(workspace.read("src"), (error: NodeJS.ErrnoException) => /does not exist/.test(error.message) && error.code === undefined,
+    "a directory is there, so it is not ENOENT");
   const expected = [".gitignore", "src/assumed.txt", "src/hidden.txt", "src/switch.txt", "src/tool.bin", "src/untracked.txt",
     "src/value.txt"];
   assert.deepEqual(visible(await workspace.list()), expected, "protected paths stay out of listings");

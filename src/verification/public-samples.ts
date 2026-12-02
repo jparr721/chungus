@@ -1,4 +1,5 @@
-import { trimPython } from "../reference/parse.ts";
+import { crop, trimPython } from "../reference/parse.ts";
+import { protocol } from "../reference/protocol.ts";
 import type { PublicSample, SampleResult } from "../reference/types.ts";
 import { OciInfrastructureError, runOci, type OciOptions } from "./oci.ts";
 import { pythonSampleWorker } from "./python-sample-worker.ts";
@@ -17,16 +18,6 @@ interface WorkerResponse {
 export type PublicSampleCase = Omit<WorkerResponse, "got"> & { passed: boolean };
 type RanSamples = Extract<SampleResult, { ran: true }>;
 export type PublicSampleVerification = { ran: false } | (RanSamples & { cases: PublicSampleCase[] });
-
-function prefix(value: string, length: number): string {
-  let result = "";
-  for (const character of value) {
-    if (length === 0) break;
-    result += character;
-    length -= 1;
-  }
-  return result;
-}
 
 function createFrame(code: string, input: string): Buffer {
   const body = Buffer.from(JSON.stringify({ code, input }), "utf8");
@@ -98,7 +89,10 @@ export function createPublicSampleVerifier(options: OciOptions, policy: "referen
       const matches = sampleMatches(evidence, got, expected, policy);
       cases.push({ ...evidence, passed: matches });
       if (matches) passed += 1;
-      else if (fail === null) fail = { input: prefix(sample.input, 600), expected: prefix(expected, 400), got: prefix(got, 400) };
+      else if (fail === null) {
+        const limit = protocol.feedback.crop;
+        fail = { input: crop(sample.input, 0, limit.input), expected: crop(expected, 0, limit.expected), got: crop(got, 0, limit.got) };
+      }
     }
     return { ran: true, passed, total: samples.length, fail, cases };
   };

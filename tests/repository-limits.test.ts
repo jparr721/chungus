@@ -6,18 +6,9 @@ import test from "node:test";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { parseConfig } from "../src/config.ts";
-import { ModelProtocolError } from "../src/model-protocol.ts";
-import { parseGvs5hTasks, startRepository } from "../src/pi/repository.ts";
+import { startRepository } from "../src/pi/repository.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import { git } from "../src/pi/workspace.ts";
-
-test("GVS5H-shaped repository planning keeps the first twelve tasks, like the reference, instead of failing", () => {
-  const tasks = Array.from({ length: 15 }, (_, i) => `task ${i} ${"x".repeat(600)}`);
-  const parsed = parseGvs5hTasks({ tasks });
-  assert.equal(parsed.length, 12);
-  assert.equal(parsed[0], tasks[0], "the reference has no per-task length cap");
-  assert.throws(() => parseGvs5hTasks({ tasks: ["ok", " "] }), ModelProtocolError);
-});
 
 test("without a settings file Chungus may edit any file, protects nothing and runs no checks", async t => {
   t.mock.method(globalThis, "fetch", async () => { throw new Error("Network is disabled for repository fixtures"); });

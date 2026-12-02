@@ -22,12 +22,6 @@ const readingSteps = [read("keep.txt"), read("drop.txt"), read("value.txt"), wri
 const oneTask = json({ plan: "Fix the value", tasks: [{ id: "value", description: "Update value file", dependsOn: [] }] });
 const readingWorker = [oneTask, ...readingSteps, json({ status: "done", notes: "", summary: "Changed value file" })];
 const isMasked = (text: string | undefined) => text?.startsWith("[Observation masked") ?? false;
-/** GVS5H: planner, brainstormer, one manager-assigned worker, then the manager reports done. */
-const gvs5h = (worker: readonly Step[], brainstorm = "Consider the value file") => [
-  json({ plan: "Fix the value", tasks: ["Update value file"] }), json({ notes: brainstorm }),
-  json({ action: "continue", next: "Update value file", tasks: ["Update value file"] }),
-  ...worker, json({ notes: "Worker notes", summary: "Changed value file" }),
-  json({ action: "done", next: "", tasks: [] })];
 const masking = research({ context: { compaction: "mask" } });
 const retrieving = research({ context: { selection: "heuristic", compaction: "mask", retrieve: true } });
 
@@ -60,15 +54,7 @@ test("context selection full, pi-task-driven: every note is handed over, but in 
   assert.ok(full.of("context_artifact").length > 0, "selection full still archives every tool output and handoff");
 });
 
-test("context selection heuristic, pi-gvs5h: a note unrelated to the work is not handed to the worker", {
-  todo: "pi-gvs5h never reads research.context (src/pi/repository.ts:156); its prompts always carry the full notes (modelContext, src/pi/repository.ts:389)",
-}, async () => {
-  const run = await fixture.run("pi-gvs5h", { research: research({ context: { selection: "heuristic" } }) },
-    gvs5h([write("value=GOOD\n")], "quokka quokka"));
-  assert.equal(run.result.state, "completed", JSON.stringify(run.summary));
-  assert.ok(run.of("context_selection").length > 0, "no context_selection event: selection never ran");
-  assert.doesNotMatch(run.prompt("worker:1")!, /quokka/);
-});
+test("context selection heuristic, pi-gvs5h: a note unrelated to the work is not handed to the worker", { skip: "pi-gvs5h follows the paper; research.context does not apply" });
 
 test("context selection, pi-standard", { skip: "does not apply: pi-standard is one role with no handoff, so there is nothing to select" });
 
@@ -125,13 +111,7 @@ test("compaction mask, pi-standard: old large tool outputs are masked", {
   assert.ok(isMasked(observations(run.last("standard"))[0]), "the oldest large observation reached the model unmasked");
 });
 
-test("compaction mask, pi-gvs5h: old large tool outputs are masked", {
-  todo: "pi-gvs5h never reads research.context (src/pi/repository.ts:156)",
-}, async () => {
-  const run = await fixture.run("pi-gvs5h", { research: masking }, gvs5h(readingSteps));
-  assert.equal(run.result.state, "completed", JSON.stringify(run.summary));
-  assert.ok(isMasked(observations(run.last("worker:1"))[0]), "the oldest large observation reached the model unmasked");
-});
+test("compaction mask, pi-gvs5h: old large tool outputs are masked", { skip: "pi-gvs5h follows the paper; research.context does not apply" });
 
 test("compaction mask, pi-task-driven routed to its standard role: old large tool outputs are masked", {
   todo: "entry routing's standard role skips context management and effort (role !== \"standard\", src/pi/repository.ts:323,354)",
@@ -219,11 +199,4 @@ test("retrieval, pi-standard: the context_retrieve tool is offered", {
   assert.ok(run.requests[0]?.tools.includes("context_retrieve"), `offered tools: ${run.requests[0]?.tools.join(", ")}`);
 });
 
-test("retrieval, pi-gvs5h: the context_retrieve tool is offered", {
-  todo: "pi-gvs5h never reads research.context, so the retrieval tool is never offered (src/pi/repository.ts:156,340)",
-}, async () => {
-  const run = await fixture.run("pi-gvs5h", { research: retrieving }, gvs5h(readingSteps));
-  assert.equal(run.result.state, "completed", JSON.stringify(run.summary));
-  const worker = run.requests.find(({ role }) => role === "worker:1");
-  assert.ok(worker?.tools.includes("context_retrieve"), `offered tools: ${worker?.tools.join(", ")}`);
-});
+test("retrieval, pi-gvs5h: the context_retrieve tool is offered", { skip: "pi-gvs5h follows the paper; research.context does not apply" });

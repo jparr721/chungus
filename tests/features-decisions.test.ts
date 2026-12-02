@@ -11,9 +11,6 @@ const fixture = await featureFixture();
 
 const oneTask = json({ plan: "Fix the value", tasks: [{ id: "value", description: "Update value file", dependsOn: [] }] });
 const taskDriven = [oneTask, write("value=GOOD\n"), json({ status: "done", notes: "", summary: "Changed value file" })];
-const gvs5h = [json({ plan: "Fix the value", tasks: ["Update value file"] }), json({ notes: "Consider the value file" }),
-  json({ action: "continue", next: "Update value file", tasks: ["Update value file"] }),
-  write("value=GOOD\n"), json({ notes: "Worker notes", summary: "Changed value file" }), json({ action: "done", next: "", tasks: [] })];
 const heuristic = { mode: "heuristic", threshold: 0.6 };
 const prefer = (purpose: string, winner: string, score = 0.9): Scorer =>
   (asked, { id }) => asked !== purpose ? 0 : id === winner ? score : 0.1;
@@ -78,11 +75,7 @@ test("effort, pi-standard: the standard role runs at the thinking level the deci
 });
 
 test("effort, pi-gvs5h: each role runs at the thinking level the decision model picks", {
-  todo: "pi-gvs5h builds no decision model and never reads research.scheduler (src/pi/repository.ts:95,156)",
-}, async () => {
-  const run = await fixture.run("pi-gvs5h", { research: adaptive, score: high }, gvs5h);
-  assert.equal(run.result.state, "completed", JSON.stringify(run.summary));
-  assert.deepEqual(run.levels("worker:1"), ["high", "high"]);
+  skip: "pi-gvs5h follows the paper; it builds no decision model and research.scheduler does not apply",
 });
 
 test("effort with decision.mode heuristic: some role's thinking level is chosen", {

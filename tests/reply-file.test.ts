@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { featureFixture, json, say, write } from "./features-harness.ts";
+import { featureFixture, say, write } from "./features-harness.ts";
 import { protocol } from "../src/reference/protocol.ts";
 
 const fixture = await featureFixture();
@@ -53,27 +53,27 @@ test("without role settings a role keeps its tools, its default system prompt an
   assert.equal(run.requests[0]!.temperature, undefined);
 });
 
-test("pi-gvs5h: roles keep the mode's tools and system prompt by default, and role settings replace them", async () => {
-  const steps = [json({ plan: "Set it", tasks: ["Set value=GOOD"] }), json({ notes: "One file." }),
-    json({ action: "continue", next: "Set value=GOOD", tasks: ["Set value=GOOD"] }), write("value=GOOD\n"),
-    json({ notes: "Set.", summary: "Set value=GOOD" }), json({ action: "done", next: "", tasks: [] })];
-  const host = /^You are a Chungus repository role\. /;
-  const readOnly = ["repo_list", "repo_read", "repo_search"];
-  const run = await fixture.run("pi-gvs5h", {}, steps);
+test("pi-gvs5h: roles keep the paper's tools, system prompts and temperatures by default, and role settings replace them", async () => {
+  const steps = [say("### PLAN\nSet it.\n### TASKS\n- Set value=GOOD"), say("### NOTES\n- **Value:** one file\n### NEXT\n- Set value=GOOD"),
+    say("### STATUS\ncontinue\n### NEXT\nSet value=GOOD\n### TASKS\n- [todo] Set value=GOOD"), write("value=GOOD\n"),
+    say("### CODE\n```python\nprint(1)\n```\n### NOTES\n- **Value:** set\n### NEXT\nnone\n### STATUS\nsolved"),
+    say("### STATUS\ndone\n### NEXT\n\n### TASKS\n- [done] Set value=GOOD")];
+  const run = await fixture.run("pi-gvs5h", { reasoning: false }, steps);
   assert.equal(run.summary.termination, "manager_done_unverified", JSON.stringify(run.summary));
-  assert.equal(run.requests[0]!.role, "planner");
-  assert.match(run.requests[0]!.system, host);
-  assert.deepEqual(run.requests[0]!.tools, readOnly);
-  assert.equal(run.requests[0]!.temperature, undefined);
-  const set = await fixture.run("pi-gvs5h", { settings: { roles: { planner: { tools: false, systemPrompt: "Plan.", temperature: 0.7 } } } }, steps);
+  assert.equal(run.requests[0]!.role, "primary_plan");
+  assert.equal(run.requests[0]!.system, protocol.prompts.plan);
+  assert.deepEqual(run.requests[0]!.tools, []);
+  assert.equal(run.requests[0]!.temperature, protocol.roles.primary_plan.temperature);
+  const set = await fixture.run("pi-gvs5h", { reasoning: false, settings: { roles: { primary_plan: { systemPrompt: "Plan.", temperature: 0.7 } } } }, steps);
   assert.equal(set.summary.termination, "manager_done_unverified", JSON.stringify(set.summary));
-  assert.deepEqual(set.requests[0]!.tools, []);
   assert.equal(set.requests[0]!.system, "Plan.");
   assert.equal(set.requests[0]!.temperature, 0.7);
-  assert.equal(set.requests[1]!.role, "brainstormer");
-  assert.match(set.requests[1]!.system, host, "other roles keep their defaults");
-  assert.deepEqual(set.requests[1]!.tools, readOnly);
-  assert.equal(set.requests[1]!.temperature, undefined);
+  assert.equal(set.requests[1]!.role, "ideation");
+  assert.equal(set.requests[1]!.system, protocol.prompts.ideation, "other roles keep their defaults");
+  assert.deepEqual(set.requests[1]!.tools, []);
+  assert.equal(set.requests[1]!.temperature, protocol.roles.ideation.temperature);
+  await assert.rejects(fixture.run("pi-gvs5h", { settings: { roles: { finalize: { tools: false } } } }, []),
+    /roles.finalize.tools false needs replyFile in mode pi-gvs5h/);
 });
 
 test("a writing role without tools and without replyFile is refused before any model call", async () => {

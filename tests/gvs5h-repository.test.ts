@@ -1,0 +1,161 @@
+// pi-gvs5h runs the paper's loop (src/reference/loop.ts) on a repository: the paper's roles, prompts, reply format,
+// temperatures and verifier, plus only the workers' file tools and the repository's own checks.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import test from "node:test";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { featureFixture, json, say, TASK, tool, write } from "./features-harness.ts";
+import { fill, protocol } from "../src/reference/protocol.ts";
+
+const fixture = await featureFixture();
+const plan = say("### PLAN\nSet the value.\n### TASKS\n- Set value=GOOD");
+const ideas = say("### NOTES\n- **Value:** one file holds it\n### NEXT\n- Write value=GOOD");
+const manage = (status: "continue" | "done", next = "Set value=GOOD") =>
+  say(`### STATUS\n${status}\n### NEXT\n${status === "done" ? "" : next}\n### TASKS\n- [${status === "done" ? "done" : "todo"}] Set value=GOOD`);
+const workerReply = say("### CODE\n```python\nprint(1)\n```\n### NOTES\n- **Value:** set\n### NEXT\nnone\n### STATUS\nsolved");
+const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const workerSystem = fill(protocol.prompts.worker, { solver: protocol.prompts.solver });
+/** An output check on src/value.txt: it reads `stdin` and prints the file, which must say value=GOOD. */
+const outputCheck = (stdin: string) => ({ repo: { checks: [{ id: "out", stdin, stdout: "value=GOOD\n",
+  argv: [process.execPath, "-e", "require('node:fs').readFileSync(0); process.stdout.write(require('node:fs').readFileSync('src/value.txt', 'utf8'))"] }] } });
+
+test("pi-gvs5h runs the paper's roles: advisors without tools at the paper's temperatures, workers with file tools", async () => {
+  const run = await fixture.run("pi-gvs5h", { reasoning: false },
+    [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
+  assert.deepEqual(run.roles, ["primary_plan", "ideation", "primary_manage", "worker:1", "primary_manage"]);
+  assert.deepEqual(run.requests.map(({ tools }) => tools.length > 0), [false, false, false, true, true, false]);
+  assert.deepEqual(run.requests.map(({ temperature }) => temperature), [0.3, 0.4, 0.2, 0.2, 0.2, 0.2]);
+  assert.equal(run.requests[0]!.system, protocol.prompts.plan);
+  assert.equal(run.requests[1]!.system, protocol.prompts.ideation);
+  assert.equal(run.requests[2]!.system, protocol.prompts.manage);
+  assert.ok(run.requests[3]!.system.startsWith(workerSystem), run.requests[3]!.system);
+  assert.equal(run.requests[0]!.prompt, TASK, "the problem is the task as given");
+  assert.match(run.prompt("worker:1")!, /\n\nYOUR TASK: Complete this task: Set value=GOOD$/);
+  assert.equal(run.summary.termination, "manager_done_unverified");
+  assert.equal(run.summary.rounds, 1);
+  assert.match(run.patch, /\+value=GOOD/);
+  // Without replyFile the roles are shown the candidate patch.
+  assert.match(run.last("primary_manage")!.prompt, /CURRENT SOLUTION:\ndiff --git a\/src\/value.txt b\/src\/value.txt\n/);
+  assert.equal(run.unused, 0);
+});
+
+test("on a model Pi marks as reasoning the paper's default temperatures are left out, and the run record says so", async () => {
+  const run = await fixture.run("pi-gvs5h", { settings: { roles: { ideation: { temperature: 0.4 } } } },
+    [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
+  assert.deepEqual(run.requests.map(({ temperature }) => temperature), [undefined, 0.4, undefined, undefined, undefined, undefined],
+    "a role's own temperature setting is always sent");
+  const sessions = run.of("role_session_start");
+  assert.deepEqual(sessions.map(({ role, temperature, temperatureLeftOut }) => [role, temperature, temperatureLeftOut]), [
+    ["primary_plan", undefined, "reasoning model"],
+    ["ideation", 0.4, undefined],
+    ["primary_manage", undefined, "reasoning model"],
+    ["worker:1", undefined, "reasoning model"],
+    ["primary_manage", undefined, "reasoning model"],
+  ]);
+  // On a model Pi does not mark as reasoning nothing is left out.
+  const plain = await fixture.run("pi-gvs5h", { reasoning: false },
+    [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
+  assert.ok(plain.of("role_session_start").every((event) => !("temperatureLeftOut" in event)));
+});
+
+test("a failing check overrides the manager's done", async () => {
+  const run = await fixture.run("pi-gvs5h", { checks: true }, [plan, ideas, manage("continue"), write("value=BAD\n"), workerReply,
+    manage("done"), write("value=GOOD\n"), workerReply, manage("done")]);
+  assert.deepEqual(run.roles.filter((role) => role.startsWith("worker:")), ["worker:1", "worker:2"]);
+  assert.match(run.prompt("primary_manage") ?? "", /LATEST WORKER RESULT: ideation complete/);
+  const manages = run.requests.filter(({ role }) => role === "primary_manage");
+  // A failed plain check (no stdout comparison) shows its id and the end of its output.
+  assert.match(manages[1]!.prompt, new RegExp("LATEST WORKER RESULT: " + escape(fill(protocol.feedback.failedCheck,
+    { passed: "0", total: "1", check: "unit", got: "value is not GOOD\n" }))));
+  assert.match(run.prompt("worker:2")!, new RegExp("YOUR TASK: " + escape(fill(protocol.tasks.assigned, { task: protocol.tasks.repair })) + "$"));
+  assert.match(run.last("primary_manage")?.prompt ?? "", /\[SAMPLE TESTS: PASSED all 1 public samples/);
+  assert.equal(run.summary.termination, "manager_done");
+  assert.equal(run.summary.verification, "pass");
+});
+
+test("a failing output check shows the paper's failing case, cropped by the protocol's limits", async () => {
+  const stdin = "x".repeat(protocol.feedback.crop.input + 100);
+  const run = await fixture.run("pi-gvs5h", { settings: outputCheck(stdin) }, [plan, ideas, manage("continue"),
+    write("value=BAD\n"), workerReply, manage("done"), write("value=GOOD\n"), workerReply, manage("done")]);
+  const manages = run.requests.filter(({ role }) => role === "primary_manage");
+  const failed = fill(protocol.feedback.failed, { passed: "0", total: "1",
+    input: `'${"x".repeat(protocol.feedback.crop.input)}'`, expected: "'value=GOOD'", got: "'value=BAD'" });
+  assert.ok(manages[1]!.prompt.includes("LATEST WORKER RESULT: " + failed), manages[1]!.prompt);
+  assert.equal(run.summary.termination, "manager_done");
+});
+
+test("a worker reply cut off for length gets the paper's summary step, without tools", async () => {
+  const cut = fauxAssistantMessage("### CODE\n```python\nprint(", { stopReason: "length" });
+  const run = await fixture.run("pi-gvs5h", { maxRounds: 1 }, [plan, ideas, manage("continue"), cut, say("It tried X."),
+    manage("continue", "Try Y"), write("value=GOOD\n"), workerReply]);
+  assert.deepEqual(run.roles, ["primary_plan", "ideation", "primary_manage", "worker:1", "cutoff_summary", "primary_manage", "finalize"]);
+  assert.deepEqual(run.requests[4]!.tools, []);
+  assert.equal(run.requests[4]!.system, protocol.prompts.cutoff);
+  assert.match(run.requests[5]!.prompt, /worker EXCEEDED THE TOKEN LIMIT/);
+  assert.match(run.prompt("finalize")!, new RegExp("YOUR TASK: " + escape(protocol.tasks.finalize) + "$"));
+  assert.equal(run.summary.termination, "round_limit");
+  assert.equal(run.summary.status, "incomplete");
+});
+
+test("with replyFile and tool-less writers, the CODE section becomes the file and is shown as the current solution", async () => {
+  const settings = { replyFile: "src/value.txt", roles: { worker: { tools: false }, finalize: { tools: false } } };
+  const code = say("### CODE\n```python\nvalue=GOOD\n```\n### NOTES\n- **Value:** set\n### NEXT\nnone\n### STATUS\nsolved");
+  const run = await fixture.run("pi-gvs5h", { settings }, [plan, ideas, manage("continue"), code, manage("done")]);
+  assert.deepEqual(run.requests[3]!.tools, []);
+  assert.equal(run.requests[3]!.system, workerSystem);
+  assert.match(run.requests[3]!.prompt, /CURRENT WORK:\nvalue=BASE\n/);
+  assert.match(run.requests[4]!.prompt, /CURRENT SOLUTION:\nvalue=GOOD/);
+  assert.match(run.patch, /\+value=GOOD/);
+  assert.equal(run.summary.termination, "manager_done_unverified");
+});
+
+test("a replyFile that does not exist yet is shown as no solution", async () => {
+  const settings = { replyFile: "src/solution.py", roles: { worker: { tools: false }, finalize: { tools: false } } };
+  const code = say("### CODE\n```python\nprint('GOOD')\n```\n### NOTES\n- **Value:** set\n### NEXT\nnone\n### STATUS\nsolved");
+  const run = await fixture.run("pi-gvs5h", { settings }, [plan, ideas, manage("continue"), code, manage("done")]);
+  assert.match(run.requests[2]!.prompt, new RegExp("CURRENT SOLUTION:\n" + escape(protocol.empty.solution) + "\n"));
+  assert.match(run.requests[3]!.prompt, new RegExp("CURRENT WORK:\n" + escape(protocol.empty.solution) + "\n"));
+  assert.match(run.requests[4]!.prompt, /CURRENT SOLUTION:\nprint\('GOOD'\)\n/);
+  assert.deepEqual(run.summary.changedFiles, ["src/solution.py"]);
+});
+
+test("a worker with file tools keeps its own edit: the CODE in its reply is not written to replyFile", async () => {
+  const run = await fixture.run("pi-gvs5h", { settings: { replyFile: "src/value.txt" } },
+    [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
+  assert.ok(run.requests[3]!.tools.includes("repo_write"));
+  assert.match(run.last("primary_manage")!.prompt, /CURRENT SOLUTION:\nvalue=GOOD\n/);
+  assert.equal(await readFile(join(fixture.source, "src", "value.txt"), "utf8"), "value=GOOD\n");
+  assert.doesNotMatch(run.patch, /print\(1\)/);
+});
+
+test("a new candidate is a new revision even when the solution file the roles are shown did not change", async () => {
+  const run = await fixture.run("pi-gvs5h", { settings: { replyFile: "src/value.txt" } },
+    [plan, ideas, manage("continue"), tool("repo_write", { path: "src/other.txt", text: "other\n" }), workerReply, manage("done")]);
+  assert.deepEqual(run.of("checkpoint").filter(({ phase }) => phase === "worker:1").map(({ candidateRevision }) => candidateRevision), [1]);
+  assert.match(run.last("primary_manage")!.prompt, /CURRENT SOLUTION:\nvalue=BASE\n/);
+  assert.deepEqual(run.summary.changedFiles, ["src/other.txt"]);
+});
+
+test("roles.<role>.temperature null sends no temperature for that role", async () => {
+  const run = await fixture.run("pi-gvs5h", { reasoning: false, settings: { roles: { primary_plan: { temperature: null } } } },
+    [plan, ideas, manage("continue"), write("value=GOOD\n"), workerReply, manage("done")]);
+  assert.equal(run.requests[0]!.temperature, undefined);
+  assert.equal(run.requests[1]!.temperature, 0.4);
+  assert.equal(run.of("role_session_start")[0]!.temperatureLeftOut, undefined, "a setting is not a default left out");
+});
+
+test("output checks show their sample in the check list pi-single-budgeted and pi-task-driven hand their roles", async () => {
+  const sample = JSON.stringify({ sample: { input: "1 2\n", expected: "value=GOOD", got: "value=BAD" } }).slice(1, -1);
+  const single = await fixture.run("pi-single-budgeted", { settings: outputCheck("1 2\n") },
+    [write("value=BAD\n"), say("Done"), write("value=GOOD\n"), say("Fixed")]);
+  assert.deepEqual(single.roles, ["standard", "standard:repair-2"]);
+  assert.ok(single.prompt("standard:repair-2")!.includes(sample), single.prompt("standard:repair-2"));
+
+  const tasks = json({ plan: "Two changes", tasks: [{ id: "value", description: "Update value file", dependsOn: [] },
+    { id: "again", description: "Update value file again", dependsOn: [] }] });
+  const done = (summary: string) => json({ status: "done", notes: "", summary });
+  const driven = await fixture.run("pi-task-driven", { settings: outputCheck("1 2\n") },
+    [tasks, write("value=BAD\n"), done("Changed"), write("value=GOOD\n"), done("Fixed")]);
+  assert.ok(driven.prompt("worker:2")!.includes(sample), driven.prompt("worker:2"));
+});

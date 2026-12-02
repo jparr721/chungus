@@ -36,6 +36,8 @@ export interface SampleFailure {
   readonly input: string;
   readonly expected: string;
   readonly got: string;
+  /** A failed repository check that compares no output: its id. `got` is then the end of its output. */
+  readonly check?: string;
 }
 
 export type SampleResult =

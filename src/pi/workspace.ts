@@ -719,7 +719,9 @@ export async function openRepository(
           const entry = (await snapshot()).entries.get(name);
           if (entry?.mode === "160000") return "Pinned submodule commit: " + entry.oid;
         }
-        if (!found?.stat.isFile()) throw new Error("Repository file does not exist");
+        // Nothing at the path is ENOENT, as for a file system read, so a caller can tell it from an unreadable path.
+        if (!found) throw Object.assign(new Error("Repository file does not exist"), { code: "ENOENT" });
+        if (!found.stat.isFile()) throw new Error("Repository file does not exist");
         return readText(found.path);
       });
     },

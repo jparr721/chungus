@@ -59,6 +59,8 @@ export interface RoleSessionInput {
   readonly thinkingLevel?: ThinkingLevel;
   /** Sampling temperature requested from Pi; the provider adapter may drop it (e.g. Anthropic with thinking). */
   readonly temperature?: number;
+  /** Why the mode's default temperature was not requested, for the run record. */
+  readonly temperatureLeftOut?: "reasoning model";
 }
 
 /** How a finished reply ended. Any other stop reason (error, aborted, deferred, pending) is not a settled reply. */
@@ -131,8 +133,8 @@ export class RoleSessionRecorder {
     this.#role = role;
   }
 
-  async start(offered: { provider: string; model: string; thinkingLevel: ThinkingLevel; temperature?: number; systemPrompt: string;
-    prompt: string; tools: readonly RoleTools[number][] }): Promise<void> {
+  async start(offered: { provider: string; model: string; thinkingLevel: ThinkingLevel; temperature?: number;
+    temperatureLeftOut?: string; systemPrompt: string; prompt: string; tools: readonly RoleTools[number][] }): Promise<void> {
     await this.#safely("role_session_start", async () => {
       const { systemPrompt, prompt, tools, ...model } = offered;
       const definitions = tools.map(({ name, description, parameters }) => ({ name, description, parameters }));
@@ -288,7 +290,8 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
     let failure: { error: unknown } | undefined;
     try {
       await recorder.start({ provider: selected.model.provider, model: selected.model.id, thinkingLevel: selected.thinkingLevel,
-        ...temperature, systemPrompt, prompt, tools: input.tools });
+        ...temperature, ...(input.temperatureLeftOut === undefined ? {} : { temperatureLeftOut: input.temperatureLeftOut }),
+        systemPrompt, prompt, tools: input.tools });
       roleSignal.throwIfAborted();
       await agent.prompt(prompt);
       await settlement;
