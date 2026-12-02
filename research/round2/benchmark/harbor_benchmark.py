@@ -16,8 +16,8 @@ Phases:
 
 Preparation and the controls make no model calls. Live trials run only on tasks whose controls pass (the
 untouched repository scores 0, the reference fix scores 1), and only with --confirm-live. A trial Harbor
-finished is final: an errored trial counts as Harbor graded it and is never re-run. Keys are read by name from
-the environment of the live phase and are never written anywhere.
+finished is final unless it failed on the model provider; resume runs those again. After a provider failure, live
+starts no further trials. Keys are read by name from the environment of the live phase and are never written anywhere.
 """
 import argparse
 import asyncio
@@ -45,6 +45,7 @@ from benchmark_settings import HOST as HOST_PATTERN, MODEL as MODEL_PATTERN, loa
 from benchmark_usage import chungus_calls, chungus_decisions, pi_calls, trial_usage
 from harbor_agent import chungus_argv, package_versions
 from inspect_swe_rebench import Task, read_regular, sha, tree_digest
+from outcomes import OUTCOMES, FINISHED_STATES, control_reward, harbor_grade, outcome
 from run_swe_rebench_controls import load_scope, materialize_control, require_docker, validate_source
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -54,7 +55,9 @@ PHASES = ("setups", "prepare", "controls", "live", "resume", "report", "cleanup"
 AGENTS = {"pi": ("harbor_agent:NativePi", "pi"), "chungus": ("harbor_agent:ChungusPi", "chungus")}
 # The runner's own files; with the built Chungus package they make up the implementation a run is tied to.
 RUNNER_FILES = ("harbor_benchmark.py", "harbor_agent.py", "benchmark_settings.py", "benchmark_usage.py",
-                "inspect_swe_rebench.py", "run_swe_rebench_controls.py")
+                "inspect_swe_rebench.py", "run_swe_rebench_controls.py", "outcomes.py")
+# Why an attempt's folder was moved aside before it ran again; the suffix names the archive.
+ARCHIVES = {"interrupted": "interrupted", "provider failure": "provider-failure"}
 VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 THINKING = re.compile(r"[a-z][a-z0-9-]{0,31}")
@@ -201,7 +204,7 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
         frozen.append(entry)
     values = {key: loaded[key] for key in ("release", "releaseInventory", "cohort", "tasks", "attempts", "parallel",
                                            "taskTimeLimits", "setupHosts", "prices", "setups")}
-    plan = {"schemaVersion": 2, "version": version, "runNamespace": uuid4().hex[:12], "implementationSha256": implementation,
+    plan = {"schemaVersion": 3, "version": version, "runNamespace": uuid4().hex[:12], "implementationSha256": implementation,
             "harborVersion": harbor_version(), "piVersion": versions["pi"], "bunVersion": versions["bun"],
             "dataset": scope["dataset"], "revision": scope["revision"], "releasePath": str(release),
             "settings": {"file": loaded["file"], "sha256": loaded["sha256"], "defaults": loaded["defaults"],
@@ -219,7 +222,7 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
 
 def load_plan(output):
     plan = json.loads((output / "plan.json").read_text())
-    if plan.get("schemaVersion") != 2:
+    if plan.get("schemaVersion") != 3:
         raise ValueError("This run was prepared by a different runner; prepare a new run")
     if implementation_identity(ROOT) != plan["implementationSha256"]:
         raise ValueError("The implementation changed since preparation; prepare a new run")
@@ -299,16 +302,28 @@ def saved_result(config):
     return result
 
 
-def settled(config):
-    # Any receipt Harbor finished is final: an errored trial counts as Harbor graded it and is never re-run.
-    return saved_result(config) is not None
+def agent_log(config, agent):
+    """Standalone Pi's JSON event stream for a trial; Chungus's record is in Harbor's receipt."""
+    return optional_text(config.trials_dir / config.trial_name / "agent/pi.txt") if agent == "pi" else None
 
 
-def archive_pending_attempt(config):
+def trial_outcome(config, agent):
+    saved = saved_result(config)
+    return None if saved is None else outcome(saved, agent, agent_log(config, agent))
+
+
+def settled(config, agent):
+    # A trial Harbor finished is final, except one that failed on the provider: resume runs that one again.
+    result = trial_outcome(config, agent)
+    return result is not None and result != "provider failure"
+
+
+def archive_pending_attempt(config, agent):
     directory = config.trials_dir / config.trial_name
     if directory.exists():
-        # Keep partial logs and usage outside the path the new trial will occupy.
-        directory.rename(directory.with_name(f"{directory.name}.interrupted-{uuid4().hex}"))
+        # Keep the earlier attempt's logs and spend outside the path the new trial will use.
+        reason = "provider failure" if trial_outcome(config, agent) == "provider failure" else "interrupted"
+        directory.rename(directory.with_name(f"{directory.name}.{ARCHIVES[reason]}-{uuid4().hex}"))
 
 
 def work_items(output, plan, eligible):
@@ -319,7 +334,7 @@ def work_items(output, plan, eligible):
         for offset in range(len(setups)):
             for index, task in enumerate(tasks):
                 setup = setups[(offset + index + attempt - 1) % len(setups)]
-                if not settled(trial_config(output, plan, task, setup, attempt)):
+                if not settled(trial_config(output, plan, task, setup, attempt), setup["agent"]):
                     yield task, setup, attempt
 
 
@@ -331,29 +346,6 @@ def receipt(config, task, expected_agent):
     if result.task_checksum != task["taskChecksum"] or result.task_name != task["taskName"] or result.agent_info.name != expected_agent:
         raise ValueError(f"Trial receipt does not match its frozen setup: {config.trials_dir / config.trial_name}")
     return result
-
-
-def reward(result):
-    """A control's grade: only a clean verifier result counts."""
-    if result is None or not result.reward_valid or result.exception_info is not None:
-        return None
-    values = result.verifier_result.rewards
-    return values["reward"] if values and set(values) == {"reward"} and values["reward"] in (0, 1) else None
-
-
-def harbor_grade(saved):
-    """Harbor's grade for a trial, including one whose agent errored: Harbor grades the checkout it left."""
-    rewards = ((saved or {}).get("verifier_result") or {}).get("rewards") or {}
-    value = rewards.get("reward")
-    return int(value) if set(rewards) == {"reward"} and value in (0, 1) else None
-
-
-def outcome(saved):
-    """solved; a harness error (Harbor recorded an error, or gave no grade); or a model failure (graded 0, no error)."""
-    grade = harbor_grade(saved)
-    if grade == 1:
-        return "solved"
-    return "model failure" if grade == 0 and not saved.get("exception_info") else "harness error"
 
 
 def seconds(phase):
@@ -393,24 +385,26 @@ def trial_row(output, plan, task, setup, attempt):
     limit = task.get("agentTimeoutSec")
     error = saved.get("exception_info") or {}
     metadata = ((saved.get("agent_result") or {}).get("metadata") or {}).get("chungus") or {}
-    return {"task": task["id"], "setup": setup["id"], "attempt": attempt, "outcome": outcome(saved),
+    return {"task": task["id"], "setup": setup["id"], "attempt": attempt,
+            "outcome": outcome(saved, setup["agent"], agent_log(config, setup["agent"])),
             "reward": harbor_grade(saved), "error": error.get("exception_type"), "chungusState": metadata.get("state"),
             "agentSec": agent_sec, "trialSec": seconds(saved), "declaredAgentLimitSec": limit,
             "overDeclaredLimit": None if agent_sec is None or limit is None else agent_sec > limit,
             "usage": usage, "decisions": decisions}
 
 
-def interrupted_rows(output, plan):
-    """The spend of attempts that stopped before Harbor finished them; each was archived and run again."""
+def archived_rows(output, plan):
+    """The spend of attempts moved aside before they ran again: interrupted ones and ones that failed on the provider."""
     rows = []
     for task in plan["tasks"]:
         for setup in plan["setups"]:
             for attempt in range(1, plan["attempts"] + 1):
                 config = trial_config(output, plan, task, setup, attempt)
-                for archive in sorted(config.trials_dir.glob(f"{config.trial_name}.interrupted-*")):
-                    usage, _ = agent_usage(setup, archive / "agent", plan["prices"])
-                    rows.append({"task": task["id"], "setup": setup["id"], "attempt": attempt, "archive": archive.name,
-                                 "usage": usage})
+                for reason, suffix in ARCHIVES.items():
+                    for archive in sorted(config.trials_dir.glob(f"{config.trial_name}.{suffix}-*")):
+                        usage, _ = agent_usage(setup, archive / "agent", plan["prices"])
+                        rows.append({"task": task["id"], "setup": setup["id"], "attempt": attempt, "reason": reason,
+                                     "archive": archive.name, "usage": usage})
     return rows
 
 
@@ -460,12 +454,21 @@ def record_phase(output, phase, parallel):
         log.write(json.dumps({"phase": phase, "parallel": parallel, "startedAt": datetime.now(timezone.utc).isoformat()}) + "\n")
 
 
-async def run_trials(configs, parallel, on_done):
+class TrialsNotRun(RuntimeError):
+    """Harbor could not run some trials; the settled ones are kept."""
+
+
+async def run_trials(configs, parallel, on_done, keep_starting=lambda: True):
+    """Run each (config, item) through Harbor, `parallel` at a time. Returns the items never started because
+    keep_starting() turned false; they stay pending for resume."""
     gate = asyncio.Semaphore(parallel)
-    failures = []
+    failures, skipped = [], []
 
     async def one(config, item):
         async with gate:
+            if not keep_starting():
+                skipped.append(item)
+                return
             try:
                 trial = await Trial.create(config)
                 await trial.run()
@@ -476,7 +479,8 @@ async def run_trials(configs, parallel, on_done):
             on_done(config, item)
     await asyncio.gather(*(one(config, item) for config, item in configs))
     if failures:
-        raise RuntimeError(f"{len(failures)} trial(s) could not run; see the lines above. Settled trials are kept.")
+        raise TrialsNotRun(f"{len(failures)} trial(s) could not run; see the lines above. Settled trials are kept.")
+    return skipped
 
 
 async def run_controls(output, parallel):
@@ -488,20 +492,20 @@ async def run_controls(output, parallel):
     for task in plan["tasks"]:
         for name in ("nop", "oracle"):
             config = control_config(output, plan, task, name)
-            grade = reward(receipt(config, task, name))
+            grade = control_reward(receipt(config, task, name))
             grades[task["id"], name] = grade
             if grade is None:
                 pending.append((config, (task, name)))
 
     def done(config, item):
         task, name = item
-        grade = reward(receipt(config, task, name))
+        grade = control_reward(receipt(config, task, name))
         grades[task["id"], name] = grade
         print(f"control {task['id']} {name}: {'no valid grade' if grade is None else f'reward {grade}'}", flush=True)
     cleanup_trial_projects(plan)
     require_trial_networks(min(parallel, len(pending)))
-    for config, _ in pending:
-        archive_pending_attempt(config)
+    for config, (_, name) in pending:
+        archive_pending_attempt(config, name)
     await run_trials(pending, parallel, done)
     ungraded = [f"{task} {name}" for (task, name), grade in grades.items() if grade is None]
     if ungraded:
@@ -556,18 +560,31 @@ def merge_counts(items):
     return total
 
 
-def setup_summary(setup, rows, interrupted):
+def failure_reason(row):
+    """Why a trial is a harness failure, from its row only."""
+    if row.get("chungusState") is not None and row["chungusState"] not in FINISHED_STATES:
+        return row["chungusState"]
+    if row.get("error"):
+        return row["error"]
+    if row.get("reward") is None:
+        return "no grade"
+    return "no usable final reply or state"  # standalone Pi's last reply failed, or Chungus left no status.json
+
+
+def setup_summary(setup, rows, archived):
     usage = [row["usage"] for row in rows]
-    errors = [row["error"] or "no grade" for row in rows if row["outcome"] == "harness error"]
+    counted = {name: sum(row["outcome"] == name for row in rows) for name in OUTCOMES}
+    harness = [failure_reason(row) for row in rows if row["outcome"] == "harness failure"]
     complete = [u for u in usage if u["costComplete"]]
     agent_sec = [row["agentSec"] for row in rows if row["agentSec"] is not None]
     decisions = [row["decisions"] for row in rows if row.get("decisions")]
     return {"agent": setup["agent"], "mode": setup["mode"], "settingsSha256": setup["settingsSha256"],
             "decisionModel": setup["decisionModel"], "trials": len(rows),
-            "solved": sum(row["outcome"] == "solved" for row in rows),
-            "modelFailures": sum(row["outcome"] == "model failure" for row in rows), "harnessErrors": len(errors),
-            "harnessErrorTypes": merge_counts({error: 1} for error in errors) or {},
-            "solveRate": sum(row["outcome"] == "solved" for row in rows) / len(rows) if rows else None,
+            "solved": counted["solved"], "modelFailures": counted["model failure"],
+            "harnessFailures": counted["harness failure"], "harnessFailureTypes": merge_counts({r: 1} for r in harness) or {},
+            "providerFailures": counted["provider failure"],
+            # Every trial Harbor finished is in the denominator, whatever its outcome.
+            "solveRate": counted["solved"] / len(rows) if rows else None,
             # Known cost across every trial, and the mean over trials whose every call has a price.
             "knownCostUsd": sum(u["costUsd"] for u in usage if u["costUsd"] is not None),
             "meanCostUsd": mean(u["costUsd"] for u in complete), "costCompleteTrials": len(complete),
@@ -579,8 +596,8 @@ def setup_summary(setup, rows, interrupted):
             "decisionCostUsd": sum(u["decisionCostUsd"] or 0 for u in usage),
             "meanAgentSec": mean(agent_sec), "maxAgentSec": max(agent_sec) if agent_sec else None,
             "overDeclaredLimit": sum(row["overDeclaredLimit"] is True for row in rows),
-            "interruptedAttempts": len(interrupted),
-            "interruptedCostUsd": sum(r["usage"]["costUsd"] for r in interrupted if r["usage"]["costUsd"] is not None),
+            "rerunAttempts": merge_counts({row["reason"]: 1} for row in archived) or {},
+            "rerunCostUsd": sum(r["usage"]["costUsd"] for r in archived if r["usage"]["costUsd"] is not None),
             "decisions": merge_counts(d["byReason"] for d in decisions),
             "decisionsByPurpose": merge_counts(d["byPurpose"] for d in decisions)}
 
@@ -597,9 +614,9 @@ def comparison(rows, setup, baseline, kind):
             "costPairs": len(costs), "costRatio": sum(b for _, b in costs) / base_cost if costs and base_cost else None}
 
 
-def summarize(plan, rows, interrupted=()):
+def summarize(plan, rows, archived=()):
     setups = {setup["id"]: setup_summary(setup, [row for row in rows if row["setup"] == setup["id"]],
-                                         [row for row in interrupted if row["setup"] == setup["id"]]) for setup in plan["setups"]}
+                                         [row for row in archived if row["setup"] == setup["id"]]) for setup in plan["setups"]}
     comparisons = []
     standalone = [setup for setup in plan["setups"] if setup["agent"] == "pi"]
     for setup in plan["setups"]:
@@ -624,22 +641,25 @@ def fmt(value, digits=3):
 
 
 def write_report(output, plan, rows, controls):
-    interrupted = interrupted_rows(output, plan)
+    archived = archived_rows(output, plan)
     summary = {"version": plan["version"], "model": plan["model"], "thinking": plan["thinking"],
                "decisionModels": plan["decisionModels"], "attempts": plan["attempts"], "taskTimeLimits": plan["taskTimeLimits"],
                "prices": plan["prices"], "phases": phases_used(output),
                "eligibleTasks": sorted(task for task, entry in controls.items() if entry["eligible"]),
-               **summarize(plan, rows, interrupted)}
+               **summarize(plan, rows, archived)}
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    (output / "trials.json").write_text(json.dumps({"trials": rows, "interrupted": interrupted}, indent=2) + "\n")
+    (output / "trials.json").write_text(json.dumps({"trials": rows, "archived": archived}, indent=2) + "\n")
     e = html.escape
+
+    def reruns(counts):
+        return ", ".join(f"{count} {reason}" for reason, count in counts.items()) or "0"
     by_setup = "".join(
         f"<tr><td>{e(sid)}</td><td>{e(s['mode'] or 'standalone Pi')}</td><td>{fmt(s['solveRate'])}</td><td>{s['solved']}</td>"
-        f"<td>{s['modelFailures']}</td><td>{s['harnessErrors']}</td><td>{fmt(s['meanCostUsd'], 4)}</td>"
+        f"<td>{s['modelFailures']}</td><td>{s['harnessFailures']}</td><td>{s['providerFailures']}</td><td>{fmt(s['meanCostUsd'], 4)}</td>"
         f"<td>{s['costCompleteTrials']}/{s['trials']}</td><td>{e(', '.join(s['costSources']) or '–')}</td>"
         f"<td>{fmt(s['decisionCostUsd'], 4)}</td><td>{fmt(s['meanInputTokens'], 0)}</td><td>{fmt(s['meanOutputTokens'], 0)}</td>"
         f"<td>{fmt(s['meanAgentSec'], 0)}</td><td>{fmt(s['maxAgentSec'], 0)}</td><td>{s['overDeclaredLimit']}</td>"
-        f"<td>{s['interruptedAttempts']} · {fmt(s['interruptedCostUsd'], 4)}</td></tr>"
+        f"<td>{e(reruns(s['rerunAttempts']))} · {fmt(s['rerunCostUsd'], 4)}</td></tr>"
         for sid, s in summary["setups"].items())
     compare = "".join(f"<tr><td>{e(c['setup'])}</td><td>{e(c['baseline'])}</td><td>{e(c['kind'])}</td><td>{c['pairedTrials']}</td>"
                       f"<td>{fmt(c['solveRateDifference'])}</td><td>{c['costPairs']}</td><td>{fmt(c['costRatio'], 2)}</td></tr>"
@@ -657,15 +677,24 @@ td,th{{border:1px solid var(--line);padding:4px 8px;text-align:right}}td:first-c
 <h1>SWE-rebench benchmark · {e(plan['version'])}</h1>
 <p>{len(summary['eligibleTasks'])} tasks that pass the official controls · {plan['attempts']} attempts · {e(plan['model'])} thinking {e(plan['thinking'])}
 · decision models: {e(', '.join(plan['decisionModels']) or 'none')} · {limits}.</p>
-<p>Unsolved trials are split into model failures (Harbor graded the result 0 and recorded no error) and harness errors
-(Harbor recorded an error, or gave no grade). An errored trial counts as Harbor graded it and is not re-run.
+<p>Every trial Harbor finished counts, and each one is solved or a model, harness or provider failure.
+Solved: Harbor's verifier gave reward 1.
+Provider failure: the model provider kept failing until the agent's retries ran out; Chungus records this as its run state
+<code>provider_error</code>, and standalone Pi writes it to its JSON event stream.
+Model failure: the agent ended normally and Harbor graded the result 0; for Chungus this is the run state <code>completed</code>
+or <code>budget_exhausted</code>, and for standalone Pi, Harbor recorded no error and Pi's last reply ended normally.
+Harness failure: everything else. Harbor recorded an error or gave no grade; Chungus ended <code>infra_error</code>,
+<code>unsupported</code> or <code>cancelled</code>, or left no state; or standalone Pi's last reply ended in an error (a 401, a 400,
+a context overflow, retries that stopped early) or was aborted, or Pi recorded no reply.
+Resume runs provider failures again and keeps every other finished trial. An attempt that was interrupted or failed on the
+provider is kept apart, with its spend, under 'Rerun attempts'.
 Each call's cost comes from the provider's bill, a price in the benchmark settings, or Pi's catalog, in that order; a call with
-none is unpriced and its tokens are still counted. Mean cost covers only trials whose every call is priced. An attempt
-interrupted before Harbor finished it is run again; its spend is shown separately.
+none is unpriced and its tokens are still counted. Mean cost covers only trials whose every call is priced.
 Price settings: {e(prices or 'none')}.</p>
-<h2>By setup</h2><table><tr><th>Setup</th><th>Mode</th><th>Solve rate</th><th>Solved</th><th>Model failures</th><th>Harness errors</th>
-<th>Mean cost $</th><th>Fully priced</th><th>Cost sources</th><th>Decision model $</th><th>Mean input tokens</th><th>Mean output tokens</th>
-<th>Mean agent s</th><th>Max agent s</th><th>Over declared limit</th><th>Interrupted attempts · known $</th></tr>{by_setup}</table>
+<h2>By setup</h2><table><tr><th>Setup</th><th>Mode</th><th>Solve rate</th><th>Solved</th><th>Model failures</th><th>Harness failures</th>
+<th>Provider failures</th><th>Mean cost $</th><th>Fully priced</th><th>Cost sources</th><th>Decision model $</th>
+<th>Mean input tokens</th><th>Mean output tokens</th><th>Mean agent s</th><th>Max agent s</th><th>Over declared limit</th>
+<th>Rerun attempts · known $</th></tr>{by_setup}</table>
 <h2>Comparisons (same task and attempt)</h2><table><tr><th>Setup</th><th>Baseline</th><th>Kind</th><th>Pairs</th>
 <th>Solve-rate difference</th><th>Cost pairs</th><th>Cost ratio</th></tr>{compare}</table>
 <h2>Trials</h2><table><tr><th>Task</th><th>Setup</th><th>Attempt</th><th>Outcome</th><th>Error</th><th>Agent s</th>
@@ -722,13 +751,18 @@ async def run_live(output, parallel):
     require_keys(plan)
     total = len(eligible) * len(plan["setups"]) * plan["attempts"]
     items = list(work_items(output, plan, eligible))
+    # Resume runs a trial that failed on the provider first, then the rest in their usual order (a stable sort).
+    items.sort(key=lambda item: trial_outcome(trial_config(output, plan, *item), item[1]["agent"]) != "provider failure")
     done_count = [total - len(items)]
+    provider_failures = []
 
     def done(config, item):
         task, setup, attempt = item
         row = trial_row(output, plan, task, setup, attempt)
         done_count[0] += 1
-        detail = f" ({row['error'] or 'no grade'})" if row["outcome"] == "harness error" else ""
+        if row["outcome"] == "provider failure":
+            provider_failures.append(row)
+        detail = f" ({failure_reason(row)})" if row["outcome"] == "harness failure" else ""
         print(f"trial {done_count[0]}/{total} {task['id']} {setup['id']} attempt {attempt}: {row['outcome']}{detail}"
               f" · {fmt(row['agentSec'], 0)} s", flush=True)
         write_report(output, plan, collect(output, plan), controls)
@@ -736,13 +770,25 @@ async def run_live(output, parallel):
     cleanup_trial_projects(plan)
     require_trial_networks(min(parallel, len(pending)))
     record_phase(output, "live", parallel)
-    for config, _ in pending:
-        archive_pending_attempt(config)
+    for config, (_, setup, _) in pending:
+        archive_pending_attempt(config, setup["agent"])
+    not_run = None
     try:
-        await run_trials(pending, parallel, done)
+        await run_trials(pending, parallel, done, keep_starting=lambda: not provider_failures)
+    except TrialsNotRun as error:
+        not_run = str(error)
     finally:
         summary = write_report(output, plan, collect(output, plan), controls)
     print(f"report: {output / 'report.html'}", flush=True)
+    problems = []
+    if provider_failures:
+        first = provider_failures[0]
+        problems.append(f"{first['task']} {first['setup']} attempt {first['attempt']} failed on the model provider; "
+                        "no further trials were started. Resume to run it again and continue.")
+    if not_run:
+        problems.append(not_run)
+    if problems:
+        raise RuntimeError(" ".join(problems))  # one message, so neither problem hides the other
     return summary
 
 

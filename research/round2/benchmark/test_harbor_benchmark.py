@@ -13,9 +13,10 @@ import unittest
 from unittest import mock
 
 import harbor_benchmark
-from harbor_benchmark import (control_config, derived_package, harbor_grade, outcome, prepare, reward, summarize,
-                              trial_config, trial_row, work_items)
+from harbor_benchmark import (TrialsNotRun, control_config, derived_package, prepare, run_trials, summarize, trial_config,
+                              trial_row, work_items)
 from inspect_swe_rebench import Task, sha, tree_digest
+from outcomes import harbor_grade
 
 SECRET = "sk-fixture-never-written"
 TASK_TOML = """schema_version = "1.3"
@@ -69,7 +70,7 @@ def plan_fixture(root, **overrides):
     for task in tasks:
         (root / task["package"]).mkdir(parents=True, exist_ok=True)
         task["taskTreeSha256"] = tree_digest(root / task["package"])
-    return {"schemaVersion": 2, "version": "fixture", "runNamespace": "123456789abc", "attempts": 2, "parallel": 4,
+    return {"schemaVersion": 3, "version": "fixture", "runNamespace": "123456789abc", "attempts": 2, "parallel": 4,
             "model": "acme/big", "thinking": "high", "keyEnv": "ACME_KEY", "decisionKeyEnv": "RANKER_KEY",
             "allowedHosts": ["api.acme.test", "api.ranker.test"], "decisionModels": ["ranker/small"], "piVersion": "1.2.3", "taskTimeLimits": False, "prices": {},
             "implementationSha256": "frozen", "tasks": tasks, "setups": setups, **overrides}
@@ -117,7 +118,7 @@ class NoRetryTest(unittest.TestCase):
                      "generate_conditions", "INFERENCE_HOST", "DECISION_HOST", "DECISION_MODEL", "DECISION_KEY_ENV", "MODEL"):
             self.assertFalse(hasattr(harbor_benchmark, name), name)
 
-    def test_an_errored_trial_is_settled_and_counts_as_harbor_graded_it(self):
+    def test_an_errored_trial_is_settled_unless_it_failed_on_the_provider(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             plan = plan_fixture(root)
@@ -131,15 +132,31 @@ class NoRetryTest(unittest.TestCase):
                 self.assertEqual(list(work_items(root, plan, ["task-0"])), items[1:], "an errored trial is never re-run")
                 self.assertEqual(harbor_grade(result), 0)
             self.assertIsNone(harbor_grade({"exception_info": {"exception_type": "AgentSetupTimeoutError"}, "verifier_result": None}))
+            provider = {**result, "agent_result": {"metadata": {"chungus": {"state": "provider_error"}}}}
+            chungus_item = next(item for item in items if item[1]["agent"] == "chungus")
+            chungus_config = trial_config(root, plan, *chungus_item)
+            saved_trial(chungus_config, provider)
+            self.assertIn(chungus_item, list(work_items(root, plan, ["task-0"])), "a provider failure runs again")
 
 
-class OutcomeTest(unittest.TestCase):
-    def test_each_unsolved_trial_is_a_harness_error_or_a_model_failure(self):
-        self.assertEqual(outcome(graded(1)), "solved")
-        self.assertEqual(outcome(graded(0)), "model failure")
-        self.assertEqual(outcome(graded(0, "NonZeroAgentExitCodeError")), "harness error")
-        self.assertEqual(outcome(graded(None)), "harness error", "no grade at all")
-        self.assertEqual(outcome(graded(1, "AgentTimeoutError")), "solved", "Harbor graded the checkout as solved")
+class RunTrialsTest(unittest.TestCase):
+    def test_no_trial_starts_once_keep_starting_is_false(self):
+        created, finished = [], []
+
+        async def create(config):
+            created.append(config)
+
+            async def run():
+                pass
+            return SimpleNamespace(run=run)
+
+        configs = [(SimpleNamespace(trial_name=f"trial-{i}"), f"item-{i}") for i in range(3)]
+        with mock.patch("harbor_benchmark.Trial.create", new=create):
+            skipped = asyncio.run(run_trials(configs, 1, lambda _config, item: finished.append(item),
+                                             keep_starting=lambda: not finished))
+        self.assertEqual(created, [configs[0][0]], "only the first trial started")
+        self.assertEqual(finished, ["item-0"])
+        self.assertEqual(skipped, ["item-1", "item-2"], "the later trials stay pending for resume")
 
 
 class DerivedPackageTest(unittest.TestCase):
@@ -153,13 +170,6 @@ class DerivedPackageTest(unittest.TestCase):
             self.assertEqual(task.config.agent.explicit_phase_policy().network_mode.value, "no-network")
             with self.assertRaisesRegex(ValueError, "^Harbor's instruction differs from the frozen task instruction$"):
                 derived_package(release, root / "refused", {**row, "instructionSha256": row["statementSha256"]}, [])
-
-    def test_a_control_grade_requires_a_clean_verifier_result(self):
-        result = SimpleNamespace(reward_valid=True, exception_info=None, verifier_result=SimpleNamespace(rewards={"reward": 0}))
-        self.assertEqual(reward(result), 0)
-        result.exception_info = object()
-        self.assertIsNone(reward(result))
-        self.assertIsNone(reward(None))
 
 
 class TrialConfigTest(unittest.TestCase):
@@ -327,7 +337,7 @@ class ReportTest(unittest.TestCase):
         self.assertAlmostEqual(row["usage"]["costUsd"], 120e-6)
         self.assertEqual(row["usage"]["costSources"], ["override"])
 
-    def test_the_report_keeps_the_spend_of_interrupted_attempts_apart_from_settled_trials(self):
+    def test_the_report_keeps_the_spend_of_archived_attempts_apart_from_settled_trials(self):
         pi_line = json.dumps({"type": "message_end", "message": {"role": "assistant", "provider": "acme", "model": "big",
                               "usage": {"input": 100, "output": 10, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0.5}}}})
         with tempfile.TemporaryDirectory() as directory:
@@ -338,36 +348,40 @@ class ReportTest(unittest.TestCase):
             config = trial_config(root, plan, task, setup, 1)
             trial = saved_trial(config, {**graded(1), "task_name": task["taskName"], "task_checksum": task["taskChecksum"],
                                          "agent_info": {"name": "pi"}}, {"pi.txt": pi_line})
-            interrupted = trial.with_name(trial.name + ".interrupted-0123")
-            (interrupted / "agent").mkdir(parents=True)
-            (interrupted / "agent/pi.txt").write_text(pi_line)
+            for suffix in ("interrupted-0123", "provider-failure-4567"):
+                archive = trial.with_name(f"{trial.name}.{suffix}")
+                (archive / "agent").mkdir(parents=True)
+                (archive / "agent/pi.txt").write_text(pi_line)
             summary = harbor_benchmark.write_report(root, plan, harbor_benchmark.collect(root, plan),
                                                     json.loads((root / "controls.json").read_text()))
             written = json.loads((root / "trials.json").read_text())
         self.assertEqual([(r["task"], r["setup"], r["outcome"]) for r in written["trials"]], [("task-0", "pi", "solved")])
-        self.assertEqual([(r["task"], r["setup"], r["attempt"], r["usage"]["costUsd"]) for r in written["interrupted"]],
-                         [("task-0", "pi", 1, 0.5)])
-        self.assertEqual((summary["setups"]["pi"]["interruptedAttempts"], summary["setups"]["pi"]["interruptedCostUsd"]), (1, 0.5))
+        self.assertEqual([(r["task"], r["setup"], r["attempt"], r["reason"], r["usage"]["costUsd"]) for r in written["archived"]],
+                         [("task-0", "pi", 1, "interrupted", 0.5), ("task-0", "pi", 1, "provider failure", 0.5)])
+        self.assertEqual(summary["setups"]["pi"]["rerunAttempts"], {"interrupted": 1, "provider failure": 1})
+        self.assertEqual(summary["setups"]["pi"]["rerunCostUsd"], 1.0)
         self.assertEqual(summary["setups"]["pi"]["knownCostUsd"], 0.5, "settled trials only")
 
-    def test_summary_separates_harness_errors_from_model_failures_and_compares_setups(self):
+    def test_summary_counts_every_outcome_and_compares_setups(self):
         def row(task, setup, outcome, cost=0.01, agent_sec=10, over=False, sources=("catalog",)):
-            return {"task": task, "setup": setup, "attempt": 1, "outcome": outcome, "error": "E" if outcome == "harness error" else None,
+            return {"task": task, "setup": setup, "attempt": 1, "outcome": outcome, "error": "E" if outcome == "harness failure" else None,
                     "agentSec": agent_sec, "overDeclaredLimit": over, "decisions": None,
                     "usage": {"costUsd": cost, "costComplete": cost is not None, "costSources": list(sources), "unpricedCalls": 0,
                               "inputTokens": 100, "outputTokens": 10, "cacheReadTokens": 0, "decisionCalls": 0, "decisionCostUsd": 0.0}}
         with tempfile.TemporaryDirectory() as directory:
             plan = plan_fixture(Path(directory))
         rows = [row("a", "pi", "solved"), row("b", "pi", "model failure"),
-                row("a", "pi-task-driven", "solved", 0.02), row("b", "pi-task-driven", "harness error", None, 400, True, ("unpriced",)),
+                row("a", "pi-task-driven", "solved", 0.02), row("b", "pi-task-driven", "harness failure", None, 400, True, ("unpriced",)),
+                row("c", "pi-task-driven", "provider failure"),
                 row("a", "pi-task-driven_entry", "model failure", 0.04), row("b", "pi-task-driven_entry", "solved", 0.04)]
         summary = summarize(plan, rows)
         setups = summary["setups"]
-        self.assertEqual({k: setups["pi-task-driven"][k] for k in ("trials", "solved", "modelFailures", "harnessErrors")},
-                         {"trials": 2, "solved": 1, "modelFailures": 0, "harnessErrors": 1})
-        self.assertEqual(setups["pi-task-driven"]["harnessErrorTypes"], {"E": 1})
+        self.assertEqual({k: setups["pi-task-driven"][k] for k in ("trials", "solved", "modelFailures", "harnessFailures", "providerFailures")},
+                         {"trials": 3, "solved": 1, "modelFailures": 0, "harnessFailures": 1, "providerFailures": 1})
+        self.assertEqual(setups["pi-task-driven"]["harnessFailureTypes"], {"E": 1})
+        self.assertAlmostEqual(setups["pi-task-driven"]["solveRate"], 1 / 3, msg="provider failures are in the denominator")
         self.assertEqual((setups["pi-task-driven"]["overDeclaredLimit"], setups["pi-task-driven"]["maxAgentSec"]), (1, 400))
-        self.assertEqual((setups["pi-task-driven"]["costCompleteTrials"], setups["pi-task-driven"]["costSources"]), (1, ["catalog", "unpriced"]))
+        self.assertEqual((setups["pi-task-driven"]["costCompleteTrials"], setups["pi-task-driven"]["costSources"]), (2, ["catalog", "unpriced"]))
         self.assertAlmostEqual(setups["pi"]["solveRate"], 0.5)
         comparisons = {(c["setup"], c["baseline"]): c for c in summary["comparisons"]}
         self.assertEqual(set(comparisons), {("pi-task-driven", "pi"), ("pi-task-driven_entry", "pi"),
@@ -463,26 +477,31 @@ class ControlsAndResumeTest(unittest.TestCase):
                     self.live(root, environ)
             self.live(root, {"ACME_KEY": "a", "RANKER_KEY": "r"}).assert_called_once()
 
-    def test_resume_counts_and_reschedules_only_interrupted_trials(self):
+    def test_resume_reschedules_interrupted_and_provider_failed_trials_failed_first(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             plan = plan_fixture(root)
             write_plan(root, plan)
             write_control_fixture(root, plan)
             items = list(work_items(root, plan, ["task-0"]))
-            finished, partial, cancelled = [trial_config(root, plan, *item) for item in items[:3]]
-            dirs = [config.trials_dir / config.trial_name for config in (finished, partial, cancelled)]
+            self.assertEqual(len(items), 6)
+            self.assertEqual((items[3][1]["id"], items[3][2]), ("pi-task-driven", 2))
+            finished, partial, cancelled, provider = [trial_config(root, plan, *item) for item in (*items[:3], items[3])]
+            dirs = [config.trials_dir / config.trial_name for config in (finished, partial, cancelled, provider)]
             for path in dirs:
                 path.mkdir(parents=True)
                 (path / "log").write_text("original")
             (dirs[0] / "result.json").write_text("{}")
             (dirs[2] / "result.json").write_text('{"exception_info": {"exception_type": "CancelledError"}}')
+            (dirs[3] / "result.json").write_text('{"agent_result": {"metadata": {"chungus": {"state": "provider_error"}}}}')
 
-            async def check_pending(configs, parallel, _done):
+            async def check_pending(configs, parallel, _done, **_):
                 self.assertEqual(parallel, 9)
-                self.assertEqual([item for _, item in configs], items[1:])
+                self.assertEqual([item for _, item in configs], [items[3], items[1], items[2], items[4], items[5]],
+                                 "the provider-failed trial runs first, then the rest in their usual order")
                 self.assertTrue((dirs[0] / "result.json").is_file())
-                self.assertFalse(dirs[1].exists() or dirs[2].exists())
+                self.assertFalse(dirs[1].exists() or dirs[2].exists() or dirs[3].exists())
+                self.assertEqual(len(list(root.glob("trials/*/*.provider-failure-*/log"))), 1)
                 self.assertEqual(len(list(root.glob("trials/*/*.interrupted-*/log"))), 2)
 
             with mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"):
@@ -499,6 +518,48 @@ class ControlsAndResumeTest(unittest.TestCase):
             with mock.patch("harbor_benchmark.implementation_identity", return_value="changed"):
                 with self.assertRaisesRegex(ValueError, "implementation changed"):
                     harbor_benchmark.resume_plan(root)
+
+    def live_with_a_provider_failure(self, root, after_done):
+        """run_live where the first finished trial failed on the provider. Returns the error, write_report and the
+        keep_starting that live passed to run_trials."""
+        passed = {}
+
+        async def one_trial(configs, _parallel, done, keep_starting):
+            passed["keep_starting"] = keep_starting
+            self.assertTrue(keep_starting(), "trials start until one fails on the provider")
+            done(*configs[0])
+            return after_done(configs)
+
+        failed = {"task": "task-0", "setup": "pi-task-driven", "attempt": 1, "outcome": "provider failure", "error": None,
+                  "chungusState": "provider_error", "reward": 0, "agentSec": 30}
+        with mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"), \
+             mock.patch.dict(os.environ, {"ACME_KEY": "a", "RANKER_KEY": "r"}), mock.patch("harbor_benchmark.require_docker"), \
+             mock.patch("harbor_benchmark.require_trial_networks"), mock.patch("harbor_benchmark.cleanup_trial_projects"), \
+             mock.patch("harbor_benchmark.collect"), mock.patch("harbor_benchmark.write_report") as report, \
+             mock.patch("harbor_benchmark.trial_row", return_value=failed), mock.patch("sys.stdout", new_callable=io.StringIO), \
+             mock.patch("harbor_benchmark.run_trials", side_effect=one_trial):
+            with self.assertRaises(RuntimeError) as stopped:
+                asyncio.run(harbor_benchmark.run_live(root, 9))
+        return str(stopped.exception), report, passed["keep_starting"]
+
+    def test_live_stops_starting_trials_after_a_provider_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = plan_fixture(root)
+            write_plan(root, plan)
+            write_control_fixture(root, plan)
+            message, report, keep_starting = self.live_with_a_provider_failure(
+                root, lambda configs: [item for _, item in configs[1:]])
+            self.assertRegex(message, "failed on the model provider.*Resume")
+            self.assertEqual(report.call_count, 2, "the report is written after the trial and again before stopping")
+            self.assertFalse(keep_starting(), "no trial starts after a provider failure")
+
+            def could_not_run(_configs):
+                raise TrialsNotRun("1 trial(s) could not run; see the lines above. Settled trials are kept.")
+            message, report, _ = self.live_with_a_provider_failure(root, could_not_run)
+            self.assertRegex(message, "^task-0 pi-task-driven attempt 1 failed on the model provider.*Resume.*"
+                                      r" 1 trial\(s\) could not run")
+            self.assertEqual(report.call_count, 2)
 
     def test_resume_and_live_refuse_changed_frozen_inputs(self):
         with tempfile.TemporaryDirectory() as directory:

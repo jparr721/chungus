@@ -12,16 +12,16 @@
 <details><summary>What do the setups test?</summary>
 <p>Each run prepared by <code>harbor_benchmark.py</code> gives every setup the same tasks, model and thinking level, and Harbor grades each attempt with the task's official check. Standalone Pi is Harbor's Pi agent. Every other setup runs Chungus's own command line in one of its modes, with or without a settings file; the table below names each setup's mode, and the run's <code>plan.json</code> holds each settings file.</p>
 <p id="setupList"></p></details>
-<p class="note">“Solved / settled” counts tasks that passed the official check out of all attempts Harbor finished. An unsolved attempt is a model failure (graded 0 with no error) or a harness error (Harbor recorded an error, or gave no grade); an errored attempt counts as Harbor graded it and is never re-run. Attempts not finished yet are left out of both numbers.</p>
+<p class="note">“Solved / settled” counts tasks that passed the official check out of all attempts Harbor finished. An unsolved attempt is a model failure (the agent ended normally and Harbor graded it 0), a harness failure (Harbor recorded an error or gave no grade, or the agent's own run ended in an error that was not the provider's), or a provider failure (the model provider kept failing until the agent's retries ran out). Resume runs provider failures again; every other finished attempt is final. Attempts not finished yet are left out of both numbers.</p>
 <h2>Cost and solve rate</h2><p>One point per setup with settled attempts and a measured cost. Horizontal positions use a logarithmic USD scale. Numbered points match the table.</p>
 <div id="figure"></div><div class="scroll"><table id="summary"></table></div>
-<p class="note">Settled spend counts each finished attempt, solved or not. Recorded spend also counts attempts interrupted before Harbor finished them (each was run again). ≥ marks a priced subtotal with unpriced calls. Runs in progress can accrue additional spend.</p>
+<p class="note">Settled spend counts each finished attempt, solved or not. Recorded spend also counts attempts interrupted or failed on the provider before they ran again. ≥ marks a priced subtotal with unpriced calls. Runs in progress can accrue additional spend.</p>
 <details><summary>Tokens, calls and price coverage by setup</summary><div class="scroll"><table id="telemetry"></table></div><p class="note">Means use the settled attempts that reported each metric. Coverage counts attempts whose every model call is priced.</p></details>
 <h2>Measurements by version</h2>
 <div class="controls"><label>Setup<select id="arm"></select></label><label>Metric<select id="metric"></select></label><label>Task<select id="task"></select></label><label>Match versions<select id="matching"><option value="pairwise">Each against selected version</option><option value="all">Same pairs across all versions</option></select></label></div>
 <p id="historyNote"></p><div id="history"></div>
 <h2>Task outcomes</h2>
-<p>✓ solved · × model failure · ! harness error · … not finished. Repeated attempts show solves / settled. Select a cell for the attempt costs.</p>
+<p>✓ solved · × model failure · ! harness failure · ? provider failure · … not finished. Repeated attempts show solves / settled. Select a cell for the attempt costs.</p>
 <div class="scroll"><table id="matrix"></table></div><p id="detail" aria-live="polite"></p>
 <label>Solved and missed bugs for<select id="outcomeSetup"></select></label>
 <div id="outcomeLists" aria-live="polite"></div>
@@ -84,11 +84,11 @@ function showOutcomeLists(){
  const run=runs[idx], setup=by("outcomeSetup").value;
  const content=document.createDocumentFragment();
  for(let attempt=1;attempt<=run.attempts;attempt++){
-   const lists={Solved:[],"Model failure":[],"Harness error":[],"Not finished":[]};
+   const lists={Solved:[],"Model failure":[],"Harness failure":[],"Provider failure":[],"Not finished":[]};
    for(const slot of run.slots){
      if(slot.setup!==setup || slot.attempt!==attempt)continue;
      const o=slot.effective?.outcome;
-     const outcome=o==="solved"?"Solved":o==="model failure"?"Model failure":o==="harness error"?"Harness error":"Not finished";
+     const outcome=o==="solved"?"Solved":o==="model failure"?"Model failure":o==="harness failure"?"Harness failure":o==="provider failure"?"Provider failure":"Not finished";
      lists[outcome].push(slot.task);
    }
    if(run.attempts>1){
@@ -97,7 +97,7 @@ function showOutcomeLists(){
      content.append(heading);
    }
    for(const [outcome,bugs] of Object.entries(lists)){
-     if(!bugs.length && (outcome==="Harness error" || outcome==="Not finished"))continue;
+     if(!bugs.length && (outcome==="Harness failure" || outcome==="Provider failure" || outcome==="Not finished"))continue;
      const line=document.createElement("p"), title=document.createElement("strong");
      title.textContent=outcome+" ("+bugs.length+")";
      line.append(title," · "+(bugs.sort().join(", ")||"None"));
@@ -116,13 +116,13 @@ function show(){
  by("status").textContent=r.model+" · thinking "+r.thinking+" · "+r.controls+" control-qualified tasks · "+r.attempts+" attempt(s) per task · "+cs.reduce((n,c)=>n+c.settled,0)+" of "+r.slots.length+" settled · "+(r.taskTimeLimits?"task time limits on":"no time limit");
  by("setupList").textContent=cs.map(c=>c.id+": "+(c.agent==="pi"?"standalone Pi":"Chungus "+c.mode+(c.settings?" with settings "+c.settings.slice(0,12):" without settings"))).join(" · ");
  by("prices").textContent="Price settings for this run: "+(Object.entries(r.prices||{}).map(([m,p])=>m+" "+Object.entries(p).map(([k,v])=>k+" $"+v+"/M").join(", ")).join("; ")||"none")+". Decision models: "+((r.decisionModels||[]).join(", ")||"none")+".";
- by("provenance").textContent=r.dataset+" · "+r.revision+" · implementation "+r.sha+(data.skipped?.length?" · not shown (not prepared by harbor_benchmark.py): "+data.skipped.map(x=>x.directory).join(", "):"");
- by("summary").innerHTML=table(["Setup","Solved / settled","Model failures","Harness errors","Settled spend","USD / attempt","vs Pi¹","USD / solve","Decision-model USD","Recorded spend","Min / attempt","Over time limit"],cs.map((c,i)=>{
+ by("provenance").textContent=r.dataset+" · "+r.revision+" · implementation "+r.sha+(data.skipped?.length?" · not shown: "+data.skipped.map(x=>x.directory+" ("+x.reason+")").join(", "):"");
+ by("summary").innerHTML=table(["Setup","Solved / settled","Model failures","Harness failures","Provider failures","Settled spend","USD / attempt","vs Pi¹","USD / solve","Decision-model USD","Recorded spend","Min / attempt","Over time limit"],cs.map((c,i)=>{
    const matched=r.slots.filter(s=>s.setup===c.id&&s.effective&&Number.isFinite(s.effective.usd)&&pairs.get(JSON.stringify([s.task,s.attempt]))&&Number.isFinite(pairs.get(JSON.stringify([s.task,s.attempt])).usd));
    const piSum=matched.reduce((n,s)=>n+pairs.get(JSON.stringify([s.task,s.attempt])).usd,0), ratio=piSum&&c.agent!=="pi"?matched.reduce((n,s)=>n+s.effective.usd,0)/piSum:null;
    const lower=matched.some(s=>!s.effective.complete),unknownBase=matched.some(s=>!pairs.get(JSON.stringify([s.task,s.attempt])).complete);
    const ratioText=ratio==null||unknownBase?"—":(lower?"≥":"")+number(ratio,1)+"×";
-   return [esc((i+1)+". "+label(c.id)),c.solved+" / "+c.settled,c.modelFailures,c.harnessErrors,money(c.priced?c.settledUsd:null,c.partial),money(c.priced?c.settledUsd/c.settled:null,c.partial),'<span title="'+matched.length+' matched pairs">'+ratioText+'</span>',money(c.solved&&c.priced?c.settledUsd/c.solved:null,c.partial),money(c.priced?c.decisionUsd:null,c.partial),money(c.pricedAll?c.allUsd:null,c.partialAll),number(c.minutes,1),c.overLimit];}));
+   return [esc((i+1)+". "+label(c.id)),c.solved+" / "+c.settled,c.modelFailures,c.harnessFailures,c.providerFailures,money(c.priced?c.settledUsd:null,c.partial),money(c.priced?c.settledUsd/c.settled:null,c.partial),'<span title="'+matched.length+' matched pairs">'+ratioText+'</span>',money(c.solved&&c.priced?c.settledUsd/c.solved:null,c.partial),money(c.priced?c.decisionUsd:null,c.partial),money(c.pricedAll?c.allUsd:null,c.partialAll),number(c.minutes,1),c.overLimit];}));
  const summary=by("summary");summary.createCaption().textContent="¹ Spend ratio on the same settled task/attempt pairs as standalone Pi.";
  const telemetry=r.slots.filter(s=>s.effective);
  by("telemetry").innerHTML=table(["Setup","Mean input","Mean output","Mean cache read","Mean calls","Price coverage","Recorded USD / solve"],cs.map(c=>{
@@ -138,7 +138,7 @@ function show(){
  by("matrix").innerHTML=table(["Task",...cs.map(c=>label(c.id))],Object.keys(r.taskIdentities).map((t,ti)=>[esc(t.split("__").at(-1)),...cs.map((c,ci)=>{
    const matches=groups.get(JSON.stringify([t,c.id]))||[],settled=matches.filter(s=>s.effective),wins=settled.filter(s=>s.effective.outcome==="solved").length;
    const o=matches.length===1?matches[0].effective?.outcome:null;
-   const mark=matches.length===1?(o==="solved"?"✓":o==="model failure"?"×":o==="harness error"?"!":"…"):wins+"/"+settled.length;
+   const mark=matches.length===1?(o==="solved"?"✓":o==="model failure"?"×":o==="harness failure"?"!":o==="provider failure"?"?":"…"):wins+"/"+settled.length;
    return '<button type="button" class="'+(wins?"yes":"")+'" data-t="'+ti+'" data-c="'+ci+'" aria-label="'+esc(t+" "+label(c.id)+" "+mark)+'">'+mark+'</button>';})]));
  by("matrix").onclick=e=>{const el=e.target.closest("[data-t]");if(!el)return;const t=Object.keys(r.taskIdentities)[+el.dataset.t],c=cs[+el.dataset.c].id;
    const a=groups.get(JSON.stringify([t,c]));by("detail").textContent=t+" · "+label(c)+" · "+a.map(s=>"Attempt "+s.attempt+" — "+(s.records.map(v=>v.source+" "+(v.outcome??"not finished")+(v.error?" ("+v.error+")":"")+" "+money(v.usd,!v.complete)).join(", ")||"not finished")).join(" / ");};
