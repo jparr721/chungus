@@ -149,8 +149,9 @@ export async function startReference(mode: ReferenceMode, config: Config, option
     });
     if (result.submission) await atomicWrite(candidatePath, result.submission);
     const verification = result.verification?.candidateRevision === result.candidateRevision ? result.verification : null;
-    return { reason: result.reason, status: result.submission ? "not_graded" : "no_candidate", rounds: result.rounds,
-      calls: result.nCalls, truncatedCalls: result.truncatedCalls, finishReason: result.finishReason,
+    // statusClass is upstream run_bench.py _classify_status, the paper's per-problem status (Appendix A).
+    return { reason: result.reason, status: result.submission ? "not_graded" : "no_candidate", statusClass: result.statusClass,
+      rounds: result.rounds, calls: result.nCalls, truncatedCalls: result.truncatedCalls, finishReason: result.finishReason,
       candidateSha256: result.submission ? sha256(result.submission) : null, verification };
   });
 }
