@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { accessPolicy, openRepository, resolveRepository, WHOLE_REPOSITORY } from "../src/pi/workspace.ts";
 import { sha256, sha256File } from "../src/storage/runs.ts";
-import { gitDirectory, gitIn, isolateHome, project } from "./workspace-fixture.ts";
+import { gitDirectory, gitIn, isolateHome, project, writeFiles } from "./workspace-fixture.ts";
 
 isolateHome();
 
@@ -287,12 +287,60 @@ test("the run store must be outside the project folder", async t => {
   assert.equal(git("status", "--porcelain"), "");
 });
 
-test("edits made to the folder outside Chungus are part of the next recorded version", async t => {
-  const { source, store } = await project(t, { "src/value.txt": "original\n" });
-  const workspace = await openRepository(await resolveRepository(source), store);
-  await writeFile(join(source, "src", "value.txt"), "edited by the user\n");
-  assert.equal(await workspace.read("src/value.txt"), "edited by the user\n");
-  assert.match((await workspace.patch()).text, /-original\n\+edited by the user\n/);
+test("a version holds only the paths Chungus wrote or removed, but a file it changed keeps whatever is written to it later", async t => {
+  const { source, store } = await project(t, { "src/value.txt": "original\n", "src/other.txt": "other\n" });
+  const workspace = await openRepository(await resolveRepository(source), store, { allowedPaths: ["src"], protectedPaths: [] });
+  // A check writes files in the folder: a report inside the allowed paths, one outside them, and an edit to a project file.
+  await writeFiles(source, { "src/report.txt": "first run\n", "reports/run.txt": "first run\n", "src/other.txt": "edited by a check\n" });
+  assert.deepEqual(await workspace.patch(), { text: "", digest: sha256(""), files: [] }, "nothing a check writes is a version");
+  assert.equal(await workspace.read("src/other.txt"), "edited by a check\n", "reads and listings still show the folder");
+  assert.ok((await workspace.list()).includes("reports/run.txt"));
+
+  await workspace.write("src/value.txt", "role edit\n");
+  // A check that rewrites a file a role changed, as a formatter does, changes that file's next version.
+  await writeFile(join(source, "src", "value.txt"), "formatted\n");
+  const formatted = await workspace.patch();
+  assert.deepEqual(formatted.files, ["src/value.txt"]);
+  assert.match(formatted.text, /-original\n\+formatted\n/);
+  await workspace.checkpoint();
+
+  await workspace.write("src/value.txt", "regressed\n");
+  await workspace.write("src/added.txt", "added\n");
+  await writeFiles(source, { "src/report.txt": "second run\n", "src/report-2.txt": "second run\n", "reports/run-2.txt": "second run\n" });
+  assert.deepEqual((await workspace.patch()).files, ["src/added.txt", "src/value.txt"]);
+  await workspace.restoreCheckpoint();
+  assert.deepEqual(await workspace.patch(), formatted);
+  assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "formatted\n");
+  await assert.rejects(readFile(join(source, "src", "added.txt")), { code: "ENOENT" });
+  for (const [path, contents] of [["src/report.txt", "second run\n"], ["src/report-2.txt", "second run\n"], ["reports/run.txt", "first run\n"],
+    ["reports/run-2.txt", "second run\n"], ["src/other.txt", "edited by a check\n"]]) {
+    assert.equal(await readFile(join(source, path!), "utf8"), contents, `rollback leaves ${path} as the check wrote it`);
+  }
+});
+
+test("rollback to a checkpoint taken at the start returns the folder to how Chungus found it, uncommitted work included", async t => {
+  const { source, store, git } = await project(t, { "src/value.txt": "committed\n", "src/gone.txt": "committed\n" });
+  await writeFile(join(source, "src", "value.txt"), "uncommitted\n");
+  await writeFile(join(source, "src", "draft.txt"), "untracked draft\n");
+  await rm(join(source, "src", "gone.txt"));
+  const found = git("status", "--porcelain", "--untracked-files=all");
+  const workspace = await openRepository(await resolveRepository(source), store, { allowedPaths: ["src"], protectedPaths: [] });
+  await workspace.checkpoint();
+
+  await workspace.write("src/value.txt", "role edit\n");
+  await workspace.write("src/draft.txt", "role draft\n");
+  await workspace.write("src/gone.txt", "recreated\n");
+  await workspace.write("src/new/file.txt", "new\n");
+  await writeFiles(source, { "reports/run.txt": "report\n" });
+  await workspace.restoreCheckpoint();
+  assert.deepEqual(await workspace.patch(), { text: "", digest: sha256(""), files: [] });
+  assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "uncommitted\n");
+  assert.equal(await readFile(join(source, "src", "draft.txt"), "utf8"), "untracked draft\n");
+  await assert.rejects(readFile(join(source, "src", "gone.txt")), { code: "ENOENT" });
+  await assert.rejects(lstat(join(source, "src", "new")), { code: "ENOENT" });
+  assert.equal(await readFile(join(source, "reports", "run.txt"), "utf8"), "report\n", "a check's file stays");
+  assert.deepEqual(git("status", "--porcelain", "--untracked-files=all").split("\n").filter((line) => line !== "?? reports/run.txt"),
+    found.split("\n"), "the folder is as Chungus found it, besides the check's file");
 });
 
 test("large frozen artifacts use streaming hashes with no default size ceiling", async t => {

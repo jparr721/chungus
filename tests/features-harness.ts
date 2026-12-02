@@ -39,6 +39,9 @@ export interface RunOptions {
   readonly research?: unknown;
   /** Configure one repository check, the fixture's check.mjs: it passes when src/value.txt says value=GOOD. */
   readonly checks?: boolean;
+  /** The check also writes a new timestamped file in src and one in reports, outside the allowed paths, on every run,
+   * as test reports and caches do. */
+  readonly checkWrites?: boolean;
   readonly maxRounds?: number;
   readonly score?: Scorer;
   /** More settings (for example roles and replyFile), spread over the fixture's own; repo merges field by field. */
@@ -113,7 +116,13 @@ export async function featureFixture() {
   await writeFile(join(source, "src", "keep.txt"), KEEP);
   await writeFile(join(source, "src", "drop.txt"), DROP);
   // The repository check runs in the folder; the roles may edit only src, so they cannot change it.
-  await writeFile(join(source, "check.mjs"), `import { readFileSync } from "node:fs";
+  await writeFile(join(source, "check.mjs"), `import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+if (process.argv.includes("--write")) {
+  const stamp = Date.now() + "-" + process.pid;
+  mkdirSync("reports", { recursive: true });
+  writeFileSync("src/report-" + stamp + ".txt", stamp + "\\n");
+  writeFileSync("reports/" + stamp + ".txt", stamp + "\\n");
+}
 const pass = readFileSync("src/value.txt", "utf8").includes("value=GOOD");
 process.stdout.write(pass ? "ok\\n" : "value is not GOOD\\n");
 process.exitCode = pass ? 0 : 1;
@@ -139,7 +148,7 @@ process.exitCode = pass ? 0 : 1;
     decisions.length = 0;
     const { repo, ...settings } = options.settings ?? {};
     const config = parseConfig({ output,
-      repo: { allowedPaths: ["src"], ...(options.checks ? { checks: [{ id: "unit", argv: [process.execPath, "check.mjs"] }] } : {}), ...repo as object | undefined },
+      repo: { allowedPaths: ["src"], ...(options.checks ? { checks: [{ id: "unit", argv: [process.execPath, "check.mjs", ...(options.checkWrites ? ["--write"] : [])] }] } : {}), ...repo as object | undefined },
       ...(options.maxRounds === undefined ? {} : { maxRounds: options.maxRounds }),
       ...(options.research === undefined ? {} : { research: options.research }), ...settings });
     const handle = await startRepository(mode, config, { repo: source, task: TASK, pi: host });
@@ -168,7 +177,7 @@ process.exitCode = pass ? 0 : 1;
       unused: faux.getPendingResponseCount(),
     };
   }
-  return { run };
+  return { run, source };
 }
 
 /** The text of every tool result in a request, in order. */
