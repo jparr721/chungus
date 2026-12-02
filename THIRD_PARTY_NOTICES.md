@@ -2,6 +2,8 @@
 
 Chungus ports prompts and orchestration logic from GVS5H v2 by Persis Capital Inc. [Pinned GVS5H source](https://github.com/slee-persis/GVS5H/tree/40ec3d29a809e0c0a64a4f360fae3085d8f2464f/codebase/v2-current).
 
+The LiveCodeBench benchmark grades with GVS5H's corrected grader (`codebase/v2-current/escalation/patched_grader/`). Its test fixtures (`reference/fixtures/patched_grader/`) and each LiveCodeBench verifier image hold verbatim copies of those files.
+
 The reference paper is *Zero-Shot Self-Orchestration with Ledger-Based Control Improves Coding in Language Models*. [GVS5H paper](https://arxiv.org/html/2608.26480v2).
 
 ```text

@@ -212,11 +212,18 @@ class FingerprintTest(unittest.TestCase):
             self.assertNotEqual(harbor_benchmark.implementation_identity(root), before, "built data files count")
         with tempfile.TemporaryDirectory() as directory:
             runner = Path(directory)
-            for name in ("harbor_benchmark.py", "swe_rebench.py", "test_harbor_benchmark.py", "._swe_rebench.py", "notes.md"):
+            for name in ("harbor_benchmark.py", "swe_rebench.py", "test_harbor_benchmark.py", "._swe_rebench.py", "notes.md",
+                         "livecodebench/grade.py", "livecodebench/test.sh", "livecodebench/.DS_Store"):
+                (runner / name).parent.mkdir(exist_ok=True)
                 (runner / name).write_text(name)
             with mock.patch.object(harbor_benchmark, "BENCHMARK", runner):
-                self.assertEqual(harbor_benchmark.runner_sources(), [runner / "harbor_benchmark.py", runner / "swe_rebench.py"])
+                self.assertEqual(harbor_benchmark.runner_sources(),
+                                 [runner / "harbor_benchmark.py", runner / "livecodebench/grade.py",
+                                  runner / "livecodebench/test.sh", runner / "swe_rebench.py"],
+                                 "the LiveCodeBench task templates are runner sources")
         self.assertEqual([p.name for p in harbor_benchmark.runner_sources() if "controls" in p.name], [], "one controls runner")
+        self.assertEqual(harbor_benchmark.SOURCES["livecodebench"].__name__, "livecodebench")
+        self.assertIn(harbor_benchmark.BENCHMARK / "livecodebench/grade.py", harbor_benchmark.runner_sources())
 
     def test_tree_digest_has_no_size_limit(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -382,13 +389,13 @@ class PrepareTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             defaults = {**json.loads(benchmark_settings.DEFAULTS["swe-rebench"].read_text()), "benchmark": "fixture-kind",
-                        "images": {"task": "default"}}
+                        "images": {"task": "default", "verifier": "default"}}
             (root / "defaults.json").write_text(json.dumps(defaults))
             for name in ("inventory.json", "cohort.json"):
                 (root / name).write_text("{}")
             user = root / "bench.json"
             user.write_text(json.dumps({"benchmark": "fixture-kind", "release": "release", "releaseInventory": "inventory.json",
-                                        "cohort": "cohort.json", "images": {"task": "pinned"}, "setups": [{"id": "pi", "agent": "pi"}]}))
+                                        "cohort": "cohort.json", "images": {"task": "pinned", "verifier": "pinned"}, "setups": [{"id": "pi", "agent": "pi"}]}))
 
             def package(_source, row, destination, _settings):
                 destination.mkdir()
@@ -410,7 +417,7 @@ class PrepareTest(unittest.TestCase):
         self.assertEqual([(t["id"], t["reference"], t["answerFile"], t["package"]) for t in plan["tasks"]],
                          [("q1", False, "solution.py", "tasks/q1/package")])
         values = plan["settings"]["values"]
-        self.assertEqual(values["images"], {"task": "pinned"}, "a kind's own settings are recorded")
+        self.assertEqual(values["images"], {"task": "pinned", "verifier": "pinned"}, "a kind's own settings are recorded")
         self.assertEqual(set(values), set(benchmark_settings.COMMON + ("images",)) - set(benchmark_settings.UNRECORDED))
 
     def test_a_task_filter_selects_cohort_tasks_and_refuses_unknown_ones(self):
@@ -573,6 +580,48 @@ class ControlsAndResumeTest(unittest.TestCase):
                 self.assertTrue(controls["task-0"]["eligible"])
                 self.assertFalse(controls["task-1"]["eligible"])
                 self.assertEqual(probe.call_args_list, [mock.call(2), mock.call(1)])
+
+    def test_controls_skip_the_oracle_for_a_task_without_a_reference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = plan_fixture(root)
+            plan["tasks"][1]["reference"] = False
+            grades, started = {}, []
+
+            def receipt(_config, task, name):
+                score = grades.get((task["id"], name))
+                return None if score is None else SimpleNamespace(
+                    reward_valid=True, exception_info=None, verifier_result=SimpleNamespace(rewards={"reward": score}))
+
+            async def dispatch(configs, _parallel, done, agent_of):
+                for config, item in configs:
+                    task, name = item
+                    started.append((task["id"], name))
+                    grades[task["id"], name] = int(name == "oracle")
+                    done(config, item)
+
+            with mock.patch("harbor_benchmark.load_plan", return_value=plan), mock.patch("harbor_benchmark.require_docker"), \
+                 mock.patch("harbor_benchmark.cleanup_trial_projects"), mock.patch("harbor_benchmark.require_trial_networks"), \
+                 mock.patch("harbor_benchmark.receipt", side_effect=receipt), \
+                 mock.patch("harbor_benchmark.run_trials", side_effect=dispatch):
+                controls = asyncio.run(harbor_benchmark.run_controls(root, 2))
+            self.assertEqual([name for task, name in started if task == "task-1"], ["nop"])
+            self.assertEqual([name for task, name in started if task == "task-0"], ["nop", "oracle"])
+            self.assertEqual(controls["task-1"], {"nop": 0, "oracle": None, "eligible": True})
+            self.assertEqual(controls["task-0"], {"nop": 0, "oracle": 1, "eligible": True})
+            self.assertEqual(json.loads((root / "controls.json").read_text()), controls)
+            self.assertEqual(harbor_benchmark.read_controls(root, plan), controls)
+            for task, entry in (("task-0", {"nop": 0, "oracle": None, "eligible": True}),
+                                ("task-1", {"nop": 0, "oracle": 1, "eligible": True}),
+                                ("task-1", {"nop": 1, "oracle": None, "eligible": True}),
+                                ("task-1", {"nop": 0, "eligible": True})):
+                (root / "controls.json").write_text(json.dumps({**controls, task: entry}))
+                with self.subTest(task=task, entry=entry), self.assertRaisesRegex(ValueError, f"eligibility for {task}"):
+                    harbor_benchmark.read_controls(root, plan)
+            summary = harbor_benchmark.write_report(root, plan, [], controls)
+            page = (root / "report.html").read_text()
+        self.assertEqual(summary["eligibleWithoutReference"], ["task-1"])
+        self.assertIn("1 of them (task-1) eligible without a reference control", page)
 
     def live(self, root, environ):
         with mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"), \

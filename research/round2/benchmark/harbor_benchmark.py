@@ -19,9 +19,10 @@ Phases:
            model's training cutoff in the settings, and a prepared run's controls; nothing is written
 
 Preparation, the review and the controls make no model calls. Live trials run only on tasks whose controls pass (the
-untouched task scores 0 and its reference solution scores 1), and only with --confirm-live. A trial Harbor
-finished is final unless it failed on the model provider; resume runs those again. After a provider failure, live
-starts no further trials. Keys are read by name from the environment of the live phase and are never written anywhere.
+untouched task scores 0, and its reference solution, when it has one, scores 1), and only with --confirm-live. A
+trial Harbor finished is final unless it failed on the model provider; resume runs those again. After a provider
+failure, live starts no further trials. Keys are read by name from the environment of the live phase and are never
+written anywhere.
 """
 import argparse
 import asyncio
@@ -52,6 +53,7 @@ from benchmark_usage import chungus_calls, chungus_decisions, pi_calls, trial_us
 from harbor_agent import chungus_argv, package_versions
 from outcomes import OUTCOMES, FINISHED_STATES, control_reward, harbor_grade, outcome
 from release_files import read_regular, sha, tree_digest
+import livecodebench
 import swe_rebench
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -68,7 +70,7 @@ PHASES = ("setups", "prepare", "controls", "live", "resume", "report", "cleanup"
 #       reference solution for the oracle control) and answerFile (the workspace file holding an agent's answer, or
 #       None). The runner adds taskTreeSha256 and package;
 #   published(source) -> each cohort task's source publication dates (YYYY-MM-DD, or None when unknown).
-SOURCES = {"swe-rebench": swe_rebench}
+SOURCES = {"swe-rebench": swe_rebench, "livecodebench": livecodebench}
 # Harbor agent and the name its receipts carry, for each kind of setup.
 AGENTS = {"pi": ("harbor_agent:NativePi", "pi"), "chungus": ("harbor_agent:ChungusPi", "chungus")}
 # Why an attempt's folder was moved aside before it ran again; the suffix names the archive.
@@ -95,9 +97,11 @@ def hidden(path, root):
 
 
 def runner_sources():
-    """The runner's own source files; with the built Chungus package they are the implementation a run is tied to."""
-    return sorted(path for path in BENCHMARK.glob("*.py")
-                  if not path.name.startswith("test_") and not hidden(path, BENCHMARK))
+    """The runner's own source files and the LiveCodeBench task templates; with the built Chungus package they are the
+    implementation a run is tied to."""
+    sources = [path for path in BENCHMARK.glob("*.py") if not path.name.startswith("test_")]
+    sources += [path for path in BENCHMARK.glob("livecodebench/*") if path.is_file()]
+    return sorted(path for path in sources if not hidden(path, BENCHMARK))
 
 
 def implementation_identity(root):
@@ -497,6 +501,16 @@ async def run_trials(configs, parallel, on_done, agent_of, keep_starting=lambda:
     return skipped
 
 
+def control_names(task):
+    """Every task runs the nop control; only a task with a reference solution also runs the oracle."""
+    return ("nop", "oracle") if task["reference"] else ("nop",)
+
+
+def passes_controls(task, nop, oracle):
+    """A task's controls pass when the untouched task scores 0 and its reference solution, when it has one, scores 1."""
+    return nop == 0 and (oracle == 1 or not task["reference"])
+
+
 async def run_controls(output, parallel):
     require_docker()
     plan = load_plan(output)
@@ -504,7 +518,7 @@ async def run_controls(output, parallel):
     grades = {}
     pending = []
     for task in plan["tasks"]:
-        for name in ("nop", "oracle"):
+        for name in control_names(task):
             config = control_config(output, plan, task, name)
             grade = control_reward(receipt(config, task, name))
             grades[task["id"], name] = grade
@@ -525,8 +539,8 @@ async def run_controls(output, parallel):
                            "Inspect the trial logs before resuming. Paid trials did not start.")
     controls = {}
     for task in plan["tasks"]:
-        scores = {name: grades[task["id"], name] for name in ("nop", "oracle")}
-        controls[task["id"]] = {**scores, "eligible": scores == {"nop": 0, "oracle": 1}}
+        nop, oracle = grades[task["id"], "nop"], grades.get((task["id"], "oracle"))
+        controls[task["id"]] = {"nop": nop, "oracle": oracle, "eligible": passes_controls(task, nop, oracle)}
     controls_path = output / "controls.json"
     temporary = controls_path.with_suffix(".tmp")
     temporary.write_text(json.dumps(controls, indent=2) + "\n")
@@ -658,6 +672,8 @@ def write_report(output, plan, rows, controls):
                "decisionModels": plan["decisionModels"], "attempts": plan["attempts"], "taskTimeLimits": plan["taskTimeLimits"],
                "prices": plan["prices"], "phases": phases_used(output),
                "eligibleTasks": sorted(task for task, entry in controls.items() if entry["eligible"]),
+               "eligibleWithoutReference": sorted(task for task, entry in controls.items()
+                                                  if entry["eligible"] and entry["oracle"] is None),
                **summarize(plan, rows, archived)}
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     (output / "trials.json").write_text(json.dumps({"trials": rows, "archived": archived}, indent=2) + "\n")
@@ -682,12 +698,16 @@ def write_report(output, plan, rows, controls):
                      for r in rows)
     prices = ", ".join(f"{model}: {', '.join(f'{k} ${v}/M' for k, v in price.items())}" for model, price in plan["prices"].items())
     limits = "the tasks' own declared limits" if plan["taskTimeLimits"] else "no time limit (the tasks' declared limits are lifted)"
+    # A task without a reference solution passes its controls on the untouched task alone.
+    unreferenced = summary["eligibleWithoutReference"]
+    without_reference = (f", {len(unreferenced)} of them ({e(', '.join(unreferenced))}) eligible without a reference control"
+                         if unreferenced else "")
     (output / "report.html").write_text(f"""<!doctype html><meta charset="utf-8"><title>{e(plan['benchmark'])} benchmark</title>
 <style>:root{{--fg:#111;--bg:#fff;--line:#ccc}}@media (prefers-color-scheme: dark){{:root{{--fg:#eee;--bg:#111;--line:#444}}}}
 body{{font:14px system-ui;margin:24px;color:var(--fg);background:var(--bg)}}table{{border-collapse:collapse;margin:12px 0 28px}}
 td,th{{border:1px solid var(--line);padding:4px 8px;text-align:right}}td:first-child,th:first-child{{text-align:left}}</style>
 <h1>{e(plan['benchmark'])} benchmark · {e(plan['version'])}</h1>
-<p>{len(summary['eligibleTasks'])} tasks that pass the official controls · {plan['attempts']} attempts · {e(plan['model'])} thinking {e(plan['thinking'])}
+<p>{len(summary['eligibleTasks'])} tasks that pass the official controls{without_reference} · {plan['attempts']} attempts · {e(plan['model'])} thinking {e(plan['thinking'])}
 · decision models: {e(', '.join(plan['decisionModels']) or 'none')} · {limits}.</p>
 <p>Every trial Harbor finished counts, and each one is solved or a model, harness or provider failure.
 Solved: Harbor's verifier gave reward 1.
@@ -721,10 +741,13 @@ def read_controls(output, plan):
         raise ValueError("This benchmark has no completed controls and cannot run live trials") from None
     if not isinstance(controls, dict) or controls.keys() != {task["id"] for task in plan["tasks"]}:
         raise ValueError("Saved controls do not match the frozen task set")
-    for task, entry in controls.items():
-        if (not isinstance(entry, dict) or entry.get("nop") not in (0, 1) or entry.get("oracle") not in (0, 1)
-                or entry.get("eligible") is not (entry["nop"] == 0 and entry["oracle"] == 1)):
-            raise ValueError(f"Saved controls do not give a valid grade and eligibility for {task}")
+    for task in plan["tasks"]:
+        entry = controls[task["id"]]
+        # The oracle grade is null exactly when the task has no reference solution.
+        if (not isinstance(entry, dict) or entry.get("nop") not in (0, 1) or "oracle" not in entry
+                or entry["oracle"] not in ((0, 1) if task["reference"] else (None,))
+                or entry.get("eligible") is not passes_controls(task, entry["nop"], entry["oracle"])):
+            raise ValueError(f"Saved controls do not give a valid grade and eligibility for {task['id']}")
     return controls
 
 
@@ -933,8 +956,7 @@ def run_phase(arguments, args):
                            allowed_hosts=args.allowed_hosts, key_env=args.key_env, decision_key_env=args.decision_key_env,
                            version=args.version)
             tasks, setups, attempts = len(plan["tasks"]), len(plan["setups"]), plan["attempts"]
-            # Every task runs the nop control, and a task with a reference solution also runs the oracle.
-            controls = sum(2 if task["reference"] else 1 for task in plan["tasks"])
+            controls = sum(len(control_names(task)) for task in plan["tasks"])
             print(json.dumps({"tasks": tasks, "setups": setups, "attempts": attempts, "parallel": plan["parallel"],
                               "trials": tasks * setups * attempts, "controls": controls}), flush=True)
             return
