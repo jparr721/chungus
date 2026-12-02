@@ -25,6 +25,34 @@
       "codebase/livecodebench/lcb_runner/utils/extraction_utils.py": "f6550020b0b490c395099344c6954c7565022be028846460dabdb96fb88356bf"
     }
   },
+  "liveCodeBench": {
+    "description": "The paper's benchmark (LCB-100): the 100 most recent hard release_v6 problems by contest date, in upstream's order. Upstream loaded the dataset at run time without a revision; the revision below is the one these IDs and counts were checked against.",
+    "release": "release_v6",
+    "split": "hard",
+    "orderedIds": {
+      "path": "research/round2/benchmark/lcb100_hardest_v6.json",
+      "upstream": "codebase/v2-current/escalation/lcb100_hardest_v6.json"
+    },
+    "dataset": {
+      "repository": "https://huggingface.co/datasets/livecodebench/code_generation_lite",
+      "revision": "0fe84c3912ea0c4d4a78037083943e8f0c4dd505",
+      "shards": {
+        "test5.jsonl": {
+          "sha256": "7f77571c2a6df0c2a72a3277650309f67e01e0008e18117e624633df53f81214",
+          "bytes": 557699297
+        },
+        "test6.jsonl": {
+          "sha256": "bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5",
+          "bytes": 134303240
+        }
+      }
+    },
+    "expected": {
+      "problems": 100,
+      "stdin": 73,
+      "functional": 27
+    }
+  },
   "oracle": {
     "script": "reference/upstream-oracle.py",
     "fixture": "reference/fixtures/upstream-oracle.json",
