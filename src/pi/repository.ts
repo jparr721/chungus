@@ -241,8 +241,9 @@ async function runRepository(mode: RepositoryMode, context: RunContext, source: 
       } : undefined;
       const reply = await runRole({ role, cwd: workspace.directory, prompt, instructions, tools, signal, systemPrompt, projectContext, thinkingLevel });
       signal.throwIfAborted();
-      lastModelReply = { role, replySha256: sha256(reply) };
-      return reply;
+      const text = reply.text.trim();
+      lastModelReply = { role, replySha256: sha256(text) };
+      return text;
     } catch (error) {
       if (!context.signal.aborted && signal.aborted && signal.reason instanceof DOMException && signal.reason.name === "TimeoutError") {
         throw new BudgetExhausted(`Time ceiling reached for ${role}`);
