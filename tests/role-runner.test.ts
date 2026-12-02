@@ -4,13 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, fauxAssistantMessage, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { Context, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { parseConfig } from "../src/config.ts";
 import { startRun } from "../src/run.ts";
 import { createPiRoleRunner, createPiSession } from "../src/pi/session.ts";
-import type { RoleSessionInput, RoleTools } from "../src/pi/session.ts";
+import type { PiSession, RoleSessionInput, RoleTools } from "../src/pi/session.ts";
 
 async function setup(t: TestContext) {
   const provider = "role-runner-fixture";
@@ -130,6 +130,32 @@ test("a reply that did not settle is saved too when it has text", async (t) => {
   assert.deepEqual(receipts.map(({ replyPath, transportFailure }) => ({ replyPath, transportFailure })),
     [{ replyPath: "replies/000001-standard.txt", transportFailure: true }]);
   assert.deepEqual(await savedReplies(outcome.directory), { "replies/000001-standard.txt": "not yet" });
+});
+
+test("a request cancelled mid-reply still saves the text it got", async (t) => {
+  const { pi, output } = await setup(t);
+  let handle: { cancel(): void } | undefined;
+  let started!: () => void;
+  const runStarted = new Promise<void>((resolve) => { started = resolve; });
+  // The provider has sent "half" when the run is cancelled; it then ends the reply as aborted, as pi-ai does.
+  const stream: PiSession["stream"] = (model) => {
+    const events = createAssistantMessageEventStream();
+    void runStarted.then(() => {
+      handle!.cancel();
+      const partial = { ...fauxAssistantMessage("half"), api: model.api, provider: model.provider, model: model.id,
+        stopReason: "aborted" as const, errorMessage: "Request was aborted" };
+      events.push({ type: "error", reason: "aborted", error: partial });
+      events.end(partial);
+    });
+    return events;
+  };
+  const run = await startRun("pi-standard", parseConfig({ output }), {}, async (context) =>
+    createPiRoleRunner({ ...pi, stream }, context)({ role: "standard", cwd: output, prompt: "Go", instructions: [], tools: [], signal: context.signal }));
+  handle = run;
+  started();
+  const outcome = await run.result;
+  assert.equal(outcome.state, "cancelled", JSON.stringify(outcome.summary));
+  assert.deepEqual(await savedReplies(outcome.directory), { "replies/000001-standard.txt": "half" });
 });
 
 test("a reply without text creates no file and its receipt has no replyPath", async (t) => {

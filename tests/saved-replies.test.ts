@@ -41,7 +41,6 @@ test("every role session in a pi-gvs5h run has its reply saved, untrimmed, at th
     assert.match(path, /^replies\/\d{6}-[A-Za-z0-9._%-]+\.txt$/, `${role} reply file name is safe on every system`);
     const saved = await readFile(join(run.result.directory, path), "utf8");
     assert.equal(saved, expected[index], `${role} reply is saved untrimmed`);
-    assert.equal(sha256(saved), sha256(expected[index]!), `${role} reply bytes match`);
   }
   // The worker's tool call carried no text: that request saves nothing.
   const worker = roles[3]!;
