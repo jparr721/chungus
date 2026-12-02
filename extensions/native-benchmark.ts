@@ -2,36 +2,12 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
-import { access, mkdir, readFile, readdir, realpath, stat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { delimiter, isAbsolute, join, relative, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { access, readFile, readdir, realpath, stat } from "node:fs/promises";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { VERSION } from "@earendil-works/pi-coding-agent";
-import { launch } from "../src/application.ts";
-import { runBenchmark } from "../src/benchmark.ts";
-import type { BenchmarkProgress } from "../src/benchmark.ts";
 import { atomicWrite, sha256 } from "../src/storage/runs.ts";
-import type { PiSession } from "../src/pi/session.ts";
-import { waitForRun } from "../src/run.ts";
-import { preflight } from "../research/round2/benchmark/run.ts";
-import type { IndependentGrader } from "../research/round2/benchmark/run.ts";
 import { auditSweRebenchControls, bindSweRebenchProvenance, bindSweRebenchWorkspaceAudit, SWEREBENCH_CONTROL_COHORT_SHA256 } from "../research/round2/benchmark/swe-rebench-review.ts";
 import type { AuthContext } from "@earendil-works/pi-ai";
-
-export const LCB_SMOKE = Object.freeze({ tasks: 5, repetitions: 1, conditions: 4, attempts: 20, maxCostUsd: 0.5, nominalUsd: 10 });
-const expectedModes = ["single", "single-budgeted", "gvs5h-v2", "task-driven-raw"];
-const expectedIds = new Set(["abc393_b", "abc394_b", "abc394_c", "abc396_c", "abc399_c"]);
-const dataRevision = "0fe84c3912ea0c4d4a78037083943e8f0c4dd505:test6.jsonl:bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5";
-const expectedDataset = "livecodebench/code_generation_lite:v6-smoke-sliced";
-
-export interface NativeBenchmarkHandle {
-  readonly directory: string;
-  readonly result: Promise<{ output: string; report: Awaited<ReturnType<typeof runBenchmark>>; cancelled: boolean }>;
-  cancel(): void;
-}
-
-interface PreparePaths { root: string; helper: string; preparer: string; oci: string; }
 
 // Resolve assets relative to this installed extension, never the model's or user's current directory.
 function benchmarkRoot(moduleDirectory: string, files: readonly string[]) {
@@ -39,12 +15,6 @@ function benchmarkRoot(moduleDirectory: string, files: readonly string[]) {
     .find(candidate => files.every(file => existsSync(join(candidate, file))));
   if (!root) throw new Error("Benchmark preparation assets are missing. Rebuild the installed Chungus research plugin.");
   return root;
-}
-
-export function benchmarkAssets(moduleDirectory = import.meta.dirname): PreparePaths {
-  const files = ["research/round2/benchmark/prepare_lcb_smoke.py", "dist/research/round2/benchmark/prepare.js", "dist/src/verification/oci.js"];
-  const root = benchmarkRoot(moduleDirectory, files);
-  return { root, helper: join(root, files[0]!), preparer: join(root, files[1]!), oci: join(root, files[2]!) };
 }
 
 /** The installed Harbor benchmark runner. It checks its own dependencies. */
@@ -222,128 +192,9 @@ export async function runWithHarborDockerWatch<T>(signal: AbortSignal, run: (sig
 
 const DOCKER_UNAVAILABLE = "Docker is not accessible to the Pi process";
 
-export async function runSmokePreparation(paths: PreparePaths, output: string, cache: string, signal: AbortSignal, onStage: (line: string) => void): Promise<void> {
-  signal.throwIfAborted();
-  let latestError = "";
-  const report = (line: string) => { const clean = textLine(line); if (clean) { try { onStage(clean); } catch { /* UI must not affect a benchmark. */ } } };
-  // The preparation helper cooperatively cancels its active child/grader and gives OCI cleanup time.
-  const { code } = await runHelper("python3", [paths.helper, "--repo", paths.root, "--preparer", paths.preparer, "--oci-module", paths.oci,
-    "--out", output, "--cache-dir", cache, "--max-cost-usd", String(LCB_SMOKE.maxCostUsd)], {
-    cwd: paths.root, env: preparationEnvironment(), signal, launchMessage: "Could not launch benchmark preparation",
-    onStdout: report, onStderr: line => { if (textLine(line)) latestError = textLine(line); report(line); },
-  });
-  if (code !== 0) throw new Error(`LiveCodeBench preparation failed${latestError ? `: ${latestError}` : ` (exit ${code})`}`);
-}
-
 function obj(value: unknown, what: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`Invalid ${what}`);
   return value as Record<string, unknown>;
-}
-
-async function exactHash(directory: string, file: string, expected: unknown) {
-  const path = join(directory, file);
-  if (typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected) || await realpath(path) !== path || sha256(await readFile(path)) !== expected)
-    throw new Error(`Prepared benchmark artifact changed: ${file}`);
-}
-
-/** Validate the fixed benchmark and its successful preflight before any provider dispatch. */
-export async function validatePreparedSmoke(directory: string) {
-  const readyBytes = await readFile(join(directory, "ready.json"));
-  const ready = obj(JSON.parse(readyBytes.toString("utf8")), "smoke readiness marker");
-  if (ready.schemaVersion !== 1 || ready.kind !== "lcb-smoke" || ready.dataset !== expectedDataset || ready.datasetRevision !== dataRevision ||
-      ready.tasks !== LCB_SMOKE.tasks || ready.conditions !== LCB_SMOKE.conditions || ready.repetitions !== LCB_SMOKE.repetitions ||
-      ready.attempts !== LCB_SMOKE.attempts || ready.maxCostUsd !== LCB_SMOKE.maxCostUsd || ready.nominalMaxCostUsd !== LCB_SMOKE.nominalUsd || ready.controlChecks !== 10 ||
-      ready.graderId !== `lcb-v6-stdin-smoke-v1:${ready.privateTestsSha256}` || typeof ready.image !== "string" ||
-      !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$/.test(ready.image))
-    throw new Error("LiveCodeBench smoke readiness marker does not match the approved study");
-  await Promise.all([
-    exactHash(directory, "prepared/manifest.json", ready.manifestSha256),
-    exactHash(directory, "prepared/grader-index.json", ready.graderIndexSha256),
-    exactHash(directory, "prepared/conditions.json", ready.conditionsSha256),
-    exactHash(directory, "grader.mjs", ready.graderSha256),
-    exactHash(directory, "private-tests.json", ready.privateTestsSha256),
-  ]);
-  const manifestFile = join(directory, "prepared/manifest.json"), indexFile = join(directory, "prepared/grader-index.json");
-  const plan = await preflight(manifestFile, indexFile);
-  if (plan.manifest.graderId !== ready.graderId || plan.attempts !== LCB_SMOKE.attempts || plan.nominalUsd !== LCB_SMOKE.nominalUsd || plan.managerComparison ||
-      plan.manifest.repetitions !== 1 || plan.manifest.tasks.length !== LCB_SMOKE.tasks ||
-      JSON.stringify(plan.manifest.conditions.map(c => c.mode)) !== JSON.stringify(expectedModes) || plan.manifest.conditions.some(c => c.configFile !== "conditions.json") ||
-      plan.configs.some(config => config.sandbox?.image !== ready.image || config.models?.default !== undefined || config.repo !== undefined ||
-        config.maxCostUsd !== LCB_SMOKE.maxCostUsd || config.maxCalls !== 20 || config.maxTokens !== 100000 || config.maxRounds !== 4))
-    throw new Error("Prepared benchmark conditions differ from the approved smoke study");
-  const taskHashes = obj(ready.taskSha256s, "frozen task hashes");
-  if (Object.keys(taskHashes).length !== LCB_SMOKE.tasks) throw new Error("Unexpected frozen smoke tasks");
-  const actualIds = new Set<string>();
-  for (const task of plan.manifest.tasks) {
-    if (task.repo !== undefined || !/^case-[a-f0-9]{20}$/.test(task.id) || task.taskFile !== `tasks/${task.id}.json`)
-      throw new Error("Unexpected task in the fixed smoke benchmark");
-    await exactHash(directory, `prepared/${task.taskFile}`, taskHashes[`prepared/${task.taskFile}`]);
-    const request = plan.request(task.id, { path: "not-executed", sha256: "" });
-    if (request.kind !== "lcb" || request.dataset !== expectedDataset || request.datasetRevision !== dataRevision ||
-        !expectedIds.has(request.vendorId) || actualIds.has(request.vendorId)) throw new Error("Unknown smoke benchmark problem");
-    actualIds.add(request.vendorId);
-  }
-  if (actualIds.size !== expectedIds.size) throw new Error("Incomplete smoke benchmark cohort");
-  const grader = await import(pathToFileURL(join(directory, "grader.mjs")).href) as IndependentGrader;
-  if (grader.graderId !== ready.graderId || typeof grader.grade !== "function") throw new Error("Independent grader identity mismatch");
-  return { plan, grader, manifestFile, readySha256: sha256(readyBytes), graderSha256: ready.graderSha256, image: ready.image };
-}
-
-async function fingerprint(paths: PreparePaths) {
-  const entries: [string, string][] = [];
-  async function walk(path: string) {
-    for (const entry of (await readdir(path, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
-      const absolute = join(path, entry.name);
-      if (entry.isDirectory()) await walk(absolute);
-      else if (entry.isFile() && entry.name.endsWith(".js")) entries.push([relative(paths.root, absolute), sha256(await readFile(absolute))]);
-    }
-  }
-  for (const dir of ["dist/src", "dist/extensions", "dist/research/round2/benchmark"]) await walk(join(paths.root, dir));
-  entries.push([relative(paths.root, paths.helper), sha256(await readFile(paths.helper))]);
-  return sha256(JSON.stringify(entries));
-}
-
-/** Only the fixed non-repository LiveCodeBench smoke cohort can be started here. */
-export function startNativeSmokeBenchmark(host: PiSession, options: {
-  onStage: (line: string) => void;
-  onProgress: (progress: BenchmarkProgress) => void;
-}): NativeBenchmarkHandle {
-  const paths = benchmarkAssets();
-  const directory = join(homedir(), ".cache", "chungus", "benchmarks", "livecodebench-smoke", randomUUID());
-  const setup = join(directory, "setup"), output = join(directory, "runs");
-  const cache = join(homedir(), ".cache", "chungus", "benchmarks", "datasets");
-  const controller = new AbortController();
-  const signal = controller.signal;
-  const result = (async () => {
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    await mkdir(cache, { recursive: true, mode: 0o700 });
-    await runSmokePreparation(paths, setup, cache, signal, options.onStage);
-    signal.throwIfAborted();
-    const prepared = await validatePreparedSmoke(await realpath(setup));
-    const identity = JSON.stringify({ entrypoint: "native-pi-lcb-smoke-v1", piVersion: VERSION,
-      implementationSha256: await fingerprint(paths), provider: host.model.provider, model: host.model.id, api: host.model.api,
-      thinkingLevel: host.thinkingLevel, maxTokens: host.model.maxTokens, contextWindow: host.model.contextWindow, cost: host.model.cost,
-      datasetRevision: dataRevision, graderSha256: prepared.graderSha256, indexSha256: prepared.plan.indexHash,
-      readinessSha256: prepared.readySha256, sandboxImage: prepared.image });
-    signal.throwIfAborted();
-    try { options.onStage("Preflight passed. Starting native model attempts."); } catch { /* UI observation is advisory. */ }
-    const report = await runBenchmark({ manifestFile: prepared.manifestFile, output, runnerIdentity: identity,
-      // This fixed, tool-free diagnostic can retain independent subsequent observations. A transport
-      // error remains ungraded and cannot establish a research verdict.
-      graderId: prepared.grader.graderId, signal, onProgress: options.onProgress,
-      async execute(input, attemptSignal) {
-        attemptSignal.throwIfAborted();
-        // The same entry `/chungus` and `chungus run` use; Pi's confirmation above is the consent.
-        const handle = await launch(["--mode", input.condition.mode, "--config", input.condition.configFile,
-          "--task-file", input.task.taskFile, "--output", input.output], { cwd: paths.root, pi: host });
-        input.observeRun(handle.directory);
-        return waitForRun(handle, attemptSignal);
-      },
-      async grade(task, candidate, attemptSignal) { return prepared.grader.grade(prepared.plan.request(task.id, candidate), attemptSignal); },
-    });
-    return { output, report, cancelled: signal.aborted };
-  })();
-  return { directory, result, cancel: () => controller.abort(new DOMException("Benchmark cancelled", "AbortError")) };
 }
 
 export interface SweRebenchControlHandle {

@@ -6,14 +6,8 @@ import type { RunHandle } from "../src/run.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import { cancelRun, inspectRun, readStatus } from "../src/storage/runs.ts";
 import { BENCHMARK_SETTINGS_FILE, benchmarkSettingsFile, decisionModelsOf, describeHarborBenchmark, frozenKeys, inspectSweRebenchInventory,
-  isVersionLabel, LCB_SMOKE, resolveHarborSelection, resumeNativeHarborBenchmark, startNativeHarborBenchmark, startNativeSmokeBenchmark,
-  startSweRebenchControls } from "./native-benchmark.ts";
-import type { NativeBenchmarkHandle, SweRebenchControlHandle, HarborBenchmarkHandle } from "./native-benchmark.ts";
-import { candidateFilename } from "../src/benchmark.ts";
-import type { BenchmarkProgress } from "../src/benchmark.ts";
-import { readActiveBenchmarkUsage } from "../src/benchmark-telemetry.ts";
-import type { LiveRunUsage } from "../src/benchmark-telemetry.ts";
-import { clearBenchmarkView, renderBenchmarkFinal, renderBenchmarkView, showBenchmarkView } from "./benchmark-view.ts";
+  isVersionLabel, resolveHarborSelection, resumeNativeHarborBenchmark, startNativeHarborBenchmark, startSweRebenchControls } from "./native-benchmark.ts";
+import type { SweRebenchControlHandle, HarborBenchmarkHandle } from "./native-benchmark.ts";
 import { reviewSweRebenchDirectory } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 function wordsOf(input: string): string[] {
@@ -32,26 +26,26 @@ function argumentsOf(input: string): { args: string[]; task?: string } {
   return { args: wordsOf(flags), ...(separator < 0 ? {} : { task: text.slice(separator + 4) }) };
 }
 
-export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark?: typeof startNativeSmokeBenchmark;
-  inspectSweRebench?: typeof inspectSweRebenchInventory;
+export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebench?: typeof inspectSweRebenchInventory;
   startControls?: typeof startSweRebenchControls;
   startBenchmarkFull?: typeof startNativeHarborBenchmark;
   startBenchmarkResume?: typeof resumeNativeHarborBenchmark;
   describeBenchmark?: typeof describeHarborBenchmark;
   reviewSweRebench?: typeof reviewSweRebenchDirectory } = {}): void {
-  const beginBenchmark = dependencies.startBenchmark ?? startNativeSmokeBenchmark;
   const describeBenchmark = dependencies.describeBenchmark ?? describeHarborBenchmark;
   let active: RunHandle | undefined;
   let recent: RunHandle | undefined;
-  let activeBenchmark: NativeBenchmarkHandle | undefined;
   let activeControls: SweRebenchControlHandle | undefined;
   let activeDiagnostic: HarborBenchmarkHandle | undefined;
   let recentDiagnostic: { directory: string; stage: string; report?: string } | undefined;
   let recentControls: { directory: string; stage: string } | undefined;
-  let recentBenchmark: { directory: string; stage: string; startedAt: number; progressAt?: number;
-    progress?: BenchmarkProgress; live?: LiveRunUsage | null } | undefined;
   let starting = false;
   let shutdown = false;
+
+  function clearBenchmarkView(ui: ExtensionCommandContext["ui"]) {
+    ui.setStatus("chungus-benchmark", undefined);
+    ui.setWidget("chungus-benchmark", undefined);
+  }
 
   function attach(handle: RunHandle, ctx: ExtensionCommandContext) {
     active = handle;
@@ -63,8 +57,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       pi.appendEntry("chungus-result", { id: result.id, mode: result.mode, state: result.state, artifacts: result.directory });
       const summary = result.summary && typeof result.summary === "object" ? result.summary as Record<string, unknown> : {};
       const checkpoint = result.state === "budget_exhausted" && typeof summary.candidateSha256 === "string";
-      const message = checkpoint ? `Chungus exhausted its budget. Frozen candidate at ${
-        join(result.directory, "attempts", "initial", "candidate", candidateFilename(result.mode))}`
+      const message = checkpoint ? `Chungus exhausted its budget. Frozen candidate in ${join(result.directory, "attempts", "initial", "candidate")}`
         : `Chungus ${result.state}. Artifacts at ${result.directory}`;
       ctx.ui.notify(message, result.state === "completed" ? "info" : "warning");
     }, (error: unknown) => {
@@ -114,7 +107,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
   async function trackHarborRun(ctx: ExtensionCommandContext, view: { stage: string; status: string; hint: string; kind: string;
     finished: (report: string) => string; failed: string }, start: (onStage: (line: string) => void) => Promise<HarborBenchmarkHandle>) {
     clearBenchmarkView(ctx.ui);
-    recent = undefined; recentBenchmark = undefined; recentControls = undefined;
+    recent = undefined; recentControls = undefined;
     const state: NonNullable<typeof recentDiagnostic> = { directory: "", stage: view.stage };
     recentDiagnostic = state;
     const refresh = () => {
@@ -213,7 +206,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
   }
 
   async function startBenchmark(raw: string, ctx: ExtensionCommandContext) {
-    if (active || activeBenchmark || activeControls || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
+    if (active || activeControls || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
     if (/^swe-rebench full(?:\s|$)/.test(raw.trim())) return startFullBenchmark(raw.trim().slice("swe-rebench full".length), ctx);
     if (/^swe-rebench resume(?:\s|$)/.test(raw.trim())) return resumeFullBenchmark(raw.trim().slice("swe-rebench resume".length), ctx);
     if (/^swe-rebench controls(?:\s|$)/.test(raw.trim())) {
@@ -227,7 +220,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
           "No paid model calls. Docker may pull the pinned task images; execution is network-disabled. " +
           "The downloaded release is unchanged. These controls are not model benchmark results.") || shutdown) return;
         clearBenchmarkView(ctx.ui);
-        recent = undefined; recentBenchmark = undefined; recentDiagnostic = undefined;
+        recent = undefined; recentDiagnostic = undefined;
         const state = { directory: "", stage: "Preparing network-disabled Harbor controls (no inference)" };
         recentControls = state;
         function refresh() {
@@ -293,86 +286,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       } finally { starting = false; }
       return;
     }
-    if (raw.trim() === "livecodebench") {
-      ctx.ui.notify("Real LiveCodeBench study unavailable: the pinned public v6 release ends in April 2025 and the bundled diagnostic uses only sampled hidden tests. No paid attempts started. A reviewed full-test, post-cutoff cohort is required for the primary evaluation.", "warning");
-      return;
-    }
-    if (raw.trim() !== "livecodebench smoke") {
-      ctx.ui.notify("Use /chungus benchmark swe-rebench full for the full benchmark (set tasks in the benchmark settings to run a single task), swe-rebench resume to continue a cancelled benchmark, swe-rebench controls for no-model controls, or swe-rebench for readiness. LiveCodeBench smoke is diagnostic only.", "info");
-      return;
-    }
-    if (!ctx.hasUI || !ctx.model) { ctx.ui.notify("Select a model in interactive Pi before starting the benchmark.", "warning"); return; }
-    const host = createPiSession(ctx.modelRegistry, ctx.model, ctx.thinkingLevel ?? pi.getThinkingLevel());
-    starting = true;
-    try {
-      const approved = await ctx.ui.confirm("Run LiveCodeBench smoke benchmark?",
-        `Model: ${host.model.provider}/${host.model.id} · reasoning: ${host.thinkingLevel}\n` +
-        `${LCB_SMOKE.tasks} reviewed algorithm problems × ${LCB_SMOKE.conditions} configurations = ${LCB_SMOKE.attempts} attempts. ` +
-        `All use the same selected model and reasoning level.\n` +
-        `Nominal inference ceiling: $${LCB_SMOKE.nominalUsd.toFixed(2)} ($${LCB_SMOKE.maxCostUsd.toFixed(2)} per attempt). ` +
-        `Limits are based on settled inference; the final in-flight request can exceed a ceiling.\n` +
-        "First-time setup downloads the pinned dataset shard (~134 MB), pulls a Python Docker image, and validates the independent grader. " +
-        "No model calls until the preflight passes. This smoke run samples hidden tests; it is not a full LiveCodeBench score.");
-      if (!approved || shutdown) return;
-      clearBenchmarkView(ctx.ui);
-      const state: NonNullable<typeof recentBenchmark> = { directory: "", stage: "Preparing the pinned LiveCodeBench smoke cohort", startedAt: performance.now() };
-      recentBenchmark = state;
-      recentControls = undefined;
-      recentDiagnostic = undefined;
-      recent = undefined;
-      let pollBusy = false;
-      const refresh = () => {
-        if (shutdown || recentBenchmark !== state) return;
-        if (state.progress) {
-          const progress = state.progress.phase === "finished" ? state.progress : { ...state.progress,
-            elapsedMs: state.progress.elapsedMs + Math.max(0, performance.now() - (state.progressAt ?? performance.now())) };
-          showBenchmarkView(ctx.ui, progress, state.live);
-        }
-        else {
-          ctx.ui.setStatus("chungus-benchmark", "Chungus benchmark · preparing");
-          ctx.ui.setWidget("chungus-benchmark", [`LiveCodeBench smoke · preparation (no inference) · ${Math.floor((performance.now() - state.startedAt) / 1000)}s`, state.stage,
-            "Use /chungus-cancel to stop."]);
-        }
-      };
-      const handle = beginBenchmark(host, {
-        onStage(line) { state.stage = line; refresh(); },
-        onProgress(progress) {
-          if (progress.active?.runDirectory !== state.progress?.active?.runDirectory || progress.active?.id !== state.progress?.active?.id) state.live = null;
-          state.progress = progress;
-          state.progressAt = performance.now();
-          refresh();
-        },
-      });
-      state.directory = handle.directory;
-      activeBenchmark = handle;
-      refresh();
-      const poll = setInterval(() => {
-        if (shutdown || activeBenchmark !== handle || pollBusy) return;
-        const directory = state.progress?.active?.runDirectory;
-        if (!directory) { refresh(); return; }
-        pollBusy = true;
-        void readActiveBenchmarkUsage(directory).then(live => {
-          if (activeBenchmark === handle && state.progress?.active?.runDirectory === directory) { state.live = live; refresh(); }
-        }).catch(() => {}).finally(() => { pollBusy = false; });
-      }, 1000).unref();
-      void handle.result.then(result => {
-        if (shutdown) return;
-        state.stage = result.cancelled ? "Cancelled; retained partial results" : "Finished";
-        pi.appendEntry("chungus-benchmark-result", { output: result.output, report: join(result.output, "report.json"),
-          cancelled: result.cancelled, conditions: result.report.conditions, kind: "livecodebench-smoke" });
-        if (state.progress) ctx.ui.notify(renderBenchmarkFinal(state.progress), result.cancelled ? "warning" : "info");
-        else ctx.ui.notify(`${state.stage}. Report: ${join(result.output, "report.json")}`, result.cancelled ? "warning" : "info");
-      }, (error: unknown) => {
-        const cancelled = error instanceof Error && error.name === "AbortError";
-        state.stage = cancelled ? "Benchmark cancelled before a complete report was available" : error instanceof Error ? error.message : "Benchmark failed";
-        if (!shutdown) ctx.ui.notify(`${state.stage}\nArtifacts: ${state.directory}`, cancelled ? "warning" : "error");
-      }).finally(() => {
-        clearInterval(poll);
-        if (activeBenchmark === handle) activeBenchmark = undefined;
-        if (!shutdown) clearBenchmarkView(ctx.ui);
-      }).catch(() => {});
-    } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : "Chungus benchmark failed to start", "error"); }
-    finally { starting = false; }
+    ctx.ui.notify("Use /chungus benchmark swe-rebench full for the full benchmark (set tasks in the benchmark settings to run a single task), swe-rebench resume to continue a cancelled benchmark, swe-rebench controls for no-model controls, or swe-rebench for readiness.", "info");
   }
 
   pi.registerCommand("chungus", {
@@ -380,7 +294,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
     async handler(raw, ctx) {
       const text = raw.trim();
       if (/^benchmark(?:\s|$)/.test(text)) return startBenchmark(text.slice("benchmark".length), ctx);
-      if (active || activeBenchmark || activeControls || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
+      if (active || activeControls || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
       if (!raw.trim()) {
         ctx.ui.notify("For the full SWE-rebench benchmark, run /chungus benchmark swe-rebench full.\n" +
           "To continue a cancelled benchmark, run /chungus benchmark swe-rebench resume [DIR].\n" +
@@ -396,34 +310,27 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
         const handle = await startChungus(args, { cwd: ctx.cwd, task,
           pi: ctx.model ? createPiSession(ctx.modelRegistry, ctx.model, ctx.thinkingLevel ?? pi.getThinkingLevel()) : undefined });
         if (shutdown) handle.cancel();
-        else { recentBenchmark = undefined; recentControls = undefined; recentDiagnostic = undefined; attach(handle, ctx); }
+        else { recentControls = undefined; recentDiagnostic = undefined; attach(handle, ctx); }
       } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : "Chungus failed to start", "error"); }
       finally { starting = false; }
     },
   });
-  pi.registerCommand("chungus-benchmark", { description: "Run a reviewed benchmark diagnostic or inspect readiness", handler: startBenchmark });
+  pi.registerCommand("chungus-benchmark", { description: "Run, resume or review a benchmark", handler: startBenchmark });
   pi.registerCommand("chungus-status", { description: "Show Chungus progress", handler: (raw, ctx) => display(ctx, async () => {
     if (!raw.trim() && recentDiagnostic) return recentDiagnostic;
     if (!raw.trim() && recentControls) return recentControls;
-    if (!raw.trim() && recentBenchmark) return recentBenchmark.progress
-      ? (!activeBenchmark && recentBenchmark.progress.phase !== "finished" ? `${recentBenchmark.stage}\n` : "") +
-        renderBenchmarkView(recentBenchmark.progress, recentBenchmark.live).lines.join("\n")
-      : { stage: recentBenchmark.stage, directory: recentBenchmark.directory };
     const { id, output } = await resolveRun(raw, ctx);
     return readStatus(output, id);
   }) });
   pi.registerCommand("chungus-inspect", { description: "Show Chungus ledger and outcome", handler: (raw, ctx) => display(ctx, async () => {
     if (!raw.trim() && recentDiagnostic) return recentDiagnostic;
     if (!raw.trim() && recentControls) return recentControls;
-    if (!raw.trim() && recentBenchmark) return recentBenchmark.progress?.phase === "finished"
-      ? renderBenchmarkFinal(recentBenchmark.progress) : { stage: recentBenchmark.stage, directory: recentBenchmark.directory };
     const { id, output } = await resolveRun(raw, ctx);
     return inspectRun(output, id);
   }) });
   pi.registerCommand("chungus-cancel", { description: "Cancel a Chungus run", handler: (raw, ctx) => display(ctx, async () => {
     if (!raw.trim() && activeDiagnostic) { activeDiagnostic.cancel(); return "Cancelling the Harbor benchmark; settled receipts will be retained."; }
     if (!raw.trim() && activeControls) { activeControls.cancel(); return "Cancelling Harbor controls; settled receipts will be retained."; }
-    if (!raw.trim() && activeBenchmark) { activeBenchmark.cancel(); return "Cancelling the active benchmark; settled results will be retained."; }
     const { id, output } = await resolveRun(raw, ctx);
     if (active?.id === id && active.output === output) active.cancel();
     return cancelRun(output, id);
@@ -432,12 +339,10 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
     shutdown = true;
     const handle = active;
     handle?.cancel();
-    const benchmark = activeBenchmark;
-    benchmark?.cancel();
     const controls = activeControls;
     controls?.cancel();
     const diagnostic = activeDiagnostic;
     diagnostic?.cancel();
-    await Promise.all([handle?.result.catch(() => {}), benchmark?.result.catch(() => {}), controls?.result.catch(() => {}), diagnostic?.result.catch(() => {})]);
+    await Promise.all([handle?.result.catch(() => {}), controls?.result.catch(() => {}), diagnostic?.result.catch(() => {})]);
   });
 }

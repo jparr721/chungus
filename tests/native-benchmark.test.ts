@@ -1,24 +1,18 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import chungus from "../extensions/index.ts";
-import { benchmarkAssets, benchmarkDescription, benchmarkSettingsFile, checkReleaseIdentity, controlProgress, decisionModelsOf, describeHarborBenchmark,
-  frozenKeys, harborPython, harborRunner, latestHarborRun, LCB_SMOKE, preparationEnvironment, resolveHarborSelection, selectionArgs,
-  validatePreparedSmoke, runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
-import type { BenchmarkDescription, HarborBenchmarkResume, NativeBenchmarkHandle, SweRebenchControlHandle } from "../extensions/native-benchmark.ts";
-import { prepare } from "../research/round2/benchmark/prepare.ts";
-import { sha256 } from "../src/storage/runs.ts";
+import { benchmarkDescription, benchmarkSettingsFile, checkReleaseIdentity, controlProgress, decisionModelsOf, describeHarborBenchmark,
+  frozenKeys, harborPython, harborRunner, latestHarborRun, preparationEnvironment, resolveHarborSelection, selectionArgs,
+  runHarborBenchmarkPhases, runHelper, runWithHarborDockerWatch } from "../extensions/native-benchmark.ts";
+import type { BenchmarkDescription, HarborBenchmarkResume, SweRebenchControlHandle } from "../extensions/native-benchmark.ts";
 import type { reviewSweRebenchDirectory } from "../research/round2/benchmark/swe-rebench-review.ts";
 
-const dataset = "livecodebench/code_generation_lite:v6-smoke-sliced";
-const revision = "0fe84c3912ea0c4d4a78037083943e8f0c4dd505:test6.jsonl:bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5";
-const ids = ["abc393_b", "abc394_b", "abc394_c", "abc396_c", "abc399_c"];
-const image = `python@sha256:${"b".repeat(64)}`;
 const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
 /** What the runner's `setups` phase reports for a fixture settings file. */
 function described(changes: Partial<BenchmarkDescription> = {}): BenchmarkDescription {
@@ -33,16 +27,6 @@ test("native preparation does not forward API credentials", () => {
     PI_CODING_AGENT_DIR: "/private/agent", DOCKER_CONTEXT: "local" }), { PATH: "/bin", HOME: "/tmp/example", DOCKER_CONTEXT: "local" });
 });
 
-test("benchmark assets resolve from the installed plugin rather than cwd", async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "chungus-assets-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  for (const dir of ["research/round2/benchmark", "dist/research/round2/benchmark", "dist/src/verification", "dist/extensions"])
-    await mkdir(join(root, dir), { recursive: true });
-  for (const file of ["research/round2/benchmark/prepare_lcb_smoke.py", "dist/research/round2/benchmark/prepare.js", "dist/src/verification/oci.js"])
-    await writeFile(join(root, file), "fixture");
-  assert.equal(benchmarkAssets(join(root, "dist/extensions")).root, root);
-});
-
 test("the Harbor benchmark needs only the installed runner script; the runner checks its own dependencies", async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "chungus-runner-assets-")));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -52,41 +36,6 @@ test("the Harbor benchmark needs only the installed runner script; the runner ch
   await writeFile(join(root, "research/round2/benchmark/harbor_benchmark.py"), "fixture");
   assert.deepEqual(harborRunner(join(root, "dist/extensions")),
     { root, script: join(root, "research/round2/benchmark/harbor_benchmark.py") });
-});
-
-async function preparedFixture(root: string) {
-  const privateTests = json({ fixture: "private" });
-  const privateTestsSha256 = sha256(privateTests), graderId = `lcb-v6-stdin-smoke-v1:${privateTestsSha256}`;
-  await writeFile(join(root, "private-tests.json"), privateTests);
-  await writeFile(join(root, "records.json"), json(ids.map(question_id => ({ question_id, question_content: "A harmless fixture problem.", starter_code: "",
-    public_test_cases: [{ input: "one", output: "two", testtype: "stdin" }] }))));
-  await writeFile(join(root, "config.json"), json({ sandbox: { image }, maxRounds: 4, maxCalls: 20, maxTokens: 100000, maxCostUsd: 0.5, timeoutMs: 600000 }));
-  await writeFile(join(root, "spec.json"), json({ kind: "lcb", dataset, datasetRevision: revision, graderId, recordsFile: "records.json", selectedIds: ids,
-    configFile: "config.json", repetitions: 1 }));
-  await prepare(join(root, "spec.json"), join(root, "prepared"));
-  const grader = `export const graderId = ${JSON.stringify(graderId)}; export async function grade(){throw new Error("offline fixture: no grading");}\n`;
-  await writeFile(join(root, "grader.mjs"), grader);
-  const hash = async (file: string) => sha256(await readFile(join(root, file)));
-  const manifest = JSON.parse(await readFile(join(root, "prepared/manifest.json"), "utf8")) as {tasks: {taskFile: string}[]};
-  const ready = { schemaVersion: 1, kind: "lcb-smoke", dataset, datasetRevision: revision, graderId, image,
-    tasks: 5, conditions: 4, repetitions: 1, attempts: 20, controlChecks: 10, maxCostUsd: 0.5, nominalMaxCostUsd: 10,
-    manifestSha256: await hash("prepared/manifest.json"), graderIndexSha256: await hash("prepared/grader-index.json"),
-    conditionsSha256: await hash("prepared/conditions.json"), graderSha256: await hash("grader.mjs"), privateTestsSha256,
-    taskSha256s: Object.fromEntries(await Promise.all(manifest.tasks.map(async t => [`prepared/${t.taskFile}`, await hash(`prepared/${t.taskFile}`)]))) };
-  await writeFile(join(root, "ready.json"), json(ready));
-  return { manifest, ready };
-}
-
-test("a successful pinned preflight is required and altered inputs are rejected before inference", async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "chungus-native-smoke-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  await assert.rejects(validatePreparedSmoke(root), /ready\.json/);
-  const { manifest } = await preparedFixture(root);
-  const validated = await validatePreparedSmoke(root);
-  assert.equal(validated.plan.attempts, LCB_SMOKE.attempts);
-  assert.equal(validated.plan.nominalUsd, LCB_SMOKE.nominalUsd);
-  await writeFile(join(root, "prepared", manifest.tasks[0]!.taskFile), "changed after preflight");
-  await assert.rejects(validatePreparedSmoke(root), /artifact changed/);
 });
 
 // A fixture Pi catalog: each provider's API key environment variable is known only to its own auth resolver.
@@ -162,8 +111,7 @@ test("SWE-rebench readiness reads the release, review folder and cutoffs from th
   const fake = fakePi(true, "fixture-luna", root);
   let reviewed = 0, inspected = "";
   const asked: (string | undefined)[] = [];
-  chungus(fake.pi, { startBenchmark: () => { throw new Error("must not run the old benchmark"); },
-    describeBenchmark: async settings => { asked.push(settings);
+  chungus(fake.pi, { describeBenchmark: async settings => { asked.push(settings);
       return described({ release: join(root, "release"), review: join(root, "reviewed"), cutoffs: { "openai/fixture-luna": "2026-05-18" } }); },
     inspectSweRebench: async (release, cutoffs) => {
       inspected = release;
@@ -204,50 +152,6 @@ test("the inspected release must match its own provenance data, not a fixed Harb
     assert.throws(() => checkReleaseIdentity({ ...snapshot, ...changed }, provenance), /release identity/);
 });
 
-test("native command displays selected model and costs; declining cannot start preparation or inference", async () => {
-  const fake = fakePi(false);
-  let starts = 0;
-  chungus(fake.pi, { startBenchmark: () => { starts++; throw new Error("must not start"); } });
-  await fake.handlers.get("chungus")!("benchmark livecodebench", fake.ctx);
-  assert.equal(fake.confirmations.length, 0);
-  assert.equal(starts, 0);
-  assert.match(fake.notifications.at(-1)!, /post-cutoff cohort/);
-  await fake.handlers.get("chungus")!("benchmark livecodebench smoke", fake.ctx);
-  assert.equal(starts, 0);
-  assert.match(fake.confirmations[0]!, /openai\/fixture-luna · reasoning: medium/);
-  assert.match(fake.confirmations[0]!, /\$10\.00/);
-  assert.match(fake.confirmations[0]!, /20 attempts/);
-  await fake.handlers.get("chungus")!("benchmark arbitrary-target", fake.ctx);
-  assert.equal(fake.confirmations.length, 1);
-  assert.equal(starts, 0);
-});
-
-test("approved command uses selected model, shows progress, blocks concurrent starts, and cancels", async () => {
-  const fake = fakePi(true);
-  let starts = 0, cancelled = 0;
-  let finish!: (result: Awaited<NativeBenchmarkHandle["result"]>) => void;
-  const result = new Promise<Awaited<NativeBenchmarkHandle["result"]>>(resolve => { finish = resolve; });
-  chungus(fake.pi, { startBenchmark: (host, options) => {
-    starts++;
-    assert.equal(host.model.id, "fixture-luna");
-    assert.equal(host.thinkingLevel, "medium");
-    options.onStage("Validating grader");
-    options.onProgress({ phase: "prepared", planned: 20, completed: 0, graded: 0, settled: 0, elapsedMs: 0,
-      output: "/fixture/results", report: { attempts: [], conditions: [], comparisons: [] } });
-    return { directory: "/fixture", result, cancel: () => { cancelled++; } };
-  } });
-  await fake.handlers.get("chungus")!("benchmark livecodebench smoke", fake.ctx);
-  await fake.handlers.get("chungus-benchmark")!("livecodebench smoke", fake.ctx);
-  assert.equal(starts, 1);
-  assert.ok(fake.widgets.some(lines => lines.some(line => line.includes("0/20 completed"))));
-  await fake.handlers.get("chungus-cancel")!("", fake.ctx);
-  assert.equal(cancelled, 1);
-  finish({ output: "/fixture/results", report: { attempts: [], conditions: [], comparisons: [] }, cancelled: true });
-  await result;
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.equal(fake.entries.length, 1);
-});
-
 test("Harbor controls read the release and runs folders from the runner, confirm once, and make no model calls", async t => {
   const root = await settingsFolder(t);
   const describe = async () => described({ release: join(root, "release"), runs: join(root, "results") });
@@ -262,7 +166,7 @@ test("Harbor controls read the release and runs folders from the runner, confirm
   let starts = 0, cancelled = 0;
   let finish!: (value: Awaited<SweRebenchControlHandle["result"]>) => void;
   const result = new Promise<Awaited<SweRebenchControlHandle["result"]>>(resolve => { finish = resolve; });
-  chungus(fake.pi, { startBenchmark: () => { throw new Error("must not start inference"); }, describeBenchmark: describe,
+  chungus(fake.pi, { describeBenchmark: describe,
     startControls: options => {
       starts++;
       assert.deepEqual([options.release, options.runs], [join(root, "release"), join(root, "results")]);
@@ -317,7 +221,6 @@ test("readiness reports incompatible tasks without preventing assessment of a pr
   const fake = fakePi(true, "fixture-luna", await settingsFolder(t));
   let reviews = 0;
   chungus(fake.pi, { describeBenchmark: async () => described({ review: "/fixture/reviewed" }),
-    startBenchmark: () => { throw new Error("must not start inference"); },
     reviewSweRebench: async () => { reviews++; throw Object.assign(new Error("no review"), { code: "ENOENT" }); },
     inspectSweRebench: async () => ({ bytes: Buffer.from("fixture"), revision: "2026-07-r4", tasks: 111,
       sourceTreeSha256: "a".repeat(64), offlineDeclared: 108, dateEligible: { "openai/gpt-6-luna": 74 },
