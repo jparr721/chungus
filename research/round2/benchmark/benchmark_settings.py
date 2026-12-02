@@ -3,10 +3,9 @@
 A benchmark settings file names its benchmark kind (`benchmark`; without one, swe-rebench). The kind's shipped
 data file holds the defaults (`harbor-benchmark.json` for swe-rebench, `livecodebench.json` for livecodebench), and
 the settings file overrides any of their top-level values; a relative path resolves against the file that names it.
-A kind whose defaults file is not shipped yet is accepted only from a settings file that names every value. The run
-plan records the values used and the hash of each file they came from. `runs` is read only by the Pi commands,
-through the `setups` phase: where they create runs. `cutoffs` (training cutoffs by provider/id) is read only by the
-review phase.
+The run plan records the values used and the hash of each file they came from. `runs` is read only by the Pi
+commands, through the `setups` phase: where they create runs. `cutoffs` (training cutoffs by provider/id) is read only
+by the review phase.
 """
 from datetime import date
 import hashlib
@@ -146,17 +145,16 @@ def load_settings(path=None):
         raise ValueError(f"Benchmark setting benchmark must be one of {', '.join(DEFAULTS)}")
     keys = COMMON + KIND_KEYS[kind]
     defaults = DEFAULTS[kind]
-    settings, sources = {}, {"defaults": None, "defaultsSha256": None}
-    if defaults.is_file():
-        default_raw, default_digest = _read(defaults)
-        _apply(settings, default_raw, defaults.parent, keys)
-        sources = {"defaults": str(defaults), "defaultsSha256": default_digest, "file": str(defaults), "sha256": default_digest}
+    default_raw, default_digest = _read(defaults)
+    settings = {}
+    _apply(settings, default_raw, defaults.parent, keys)
+    missing = [key for key in keys if key not in settings]
+    if missing:
+        raise ValueError(f"The default benchmark settings omit {missing[0]}")
+    sources = {"defaults": str(defaults), "defaultsSha256": default_digest, "file": str(defaults), "sha256": default_digest}
     if path is not None:
         _apply(settings, raw, path.parent, keys)
         sources.update(file=str(path), sha256=digest)
-    missing = [key for key in keys if key not in settings]
-    if missing:
-        raise ValueError(f"The benchmark settings omit {missing[0]}")
     _validate(settings)
     return {**settings, **sources}
 
