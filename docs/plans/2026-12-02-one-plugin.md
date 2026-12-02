@@ -1803,6 +1803,9 @@ These apply to the tasks named. Implementers of those tasks must apply them.
 
   Remove the double blank line at `tests/config.test.ts:82-83`.
 - **Task 7: missing replyFile.** The `shown()` helper must treat a missing `replyFile` as empty. `workspace.read` throws a plain `Error("Repository file does not exist")` with no `code` (`src/pi/workspace.ts`), so catching only `code === "ENOENT"` would throw on the first read.
+- **Task 7: one role lookup.** Use `baseRole(request.role)` (added by Task 6) instead of `request.role.split(":", 1)[0] as PaperRole`.
+- **Task 7: crop limits from data.** `src/verification/public-samples.ts` still crops with the literals 600/400/400. Read `protocol.feedback.crop` there too, so the limits exist once (unless Task 10 has already deleted the file).
+- **Tasks 6-7: pi-gvs5h and replyFile.** Task 6 exempts pi-gvs5h from the "replyFile unused" refusal because Task 7 makes `replyFile` the solution file the paper loop shows its roles. Between the two tasks, pi-gvs5h accepts `replyFile` without using it. No temporary refusal is added, because both tasks land before `TJ/one-chungus-core` merges.
 - **Task 12: docs.** Say that providers enforce their own temperature range; Chungus accepts 0-2.
 
 ## Open questions for the owner
