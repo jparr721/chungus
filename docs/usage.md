@@ -4,8 +4,9 @@
 - [Run or resume SWE-rebench](#swe-rebench-july-2026)
 - [Run the LiveCodeBench diagnostic](#livecodebench-in-pi)
 - [Fix a bug in your own repository](#run-a-repository-task)
+- [How Chungus changes your folder](#how-chungus-changes-your-folder)
 - [Configure an experiment](#configure-an-experiment)
-- [Run the paper scaffold](#run-the-paper-scaffold)
+- [Run the paper's LiveCodeBench setup](#run-the-papers-livecodebench-setup)
 - [Use the command line and run checks](#headless-runs-and-evaluation)
 
 ## Load the plugin
