@@ -22,41 +22,49 @@ To make Chungus available in later Pi sessions, run `pi install "$PWD"` from the
 
 ## SWE-rebench July 2026
 
-Run the full benchmark from interactive Pi with GPT-6 Luna selected at medium
-thinking, after logging in to OpenAI (`/login`) and TypeSafe (`/login typesafe`):
+Run the full benchmark from interactive Pi with the model and thinking level to
+test selected, after logging in (`/login`) to its provider and to the provider of
+any decision model the setups use:
 
 ```text
-/chungus benchmark swe-rebench full
+/chungus benchmark swe-rebench full [--settings FILE] [--parallel N] [--version LABEL]
 ```
 
-It runs standalone Pi and the check-free Chungus configurations, including six
-that use the TypeSafe Jev decision model, on each of the 24 reviewed tasks:
-3 attempts, 12 trials at a time. `--attempts N`, `--parallel N` and
-`--version LABEL` override those defaults. The queue rotates configurations
-across tasks from the start of each attempt.
+What runs comes from a benchmark settings file: `--settings FILE`, else
+`.chungus-benchmark.json` in Pi's folder if there is one, else the runner's own
+defaults (standalone Pi, every Chungus mode and every research settings file, on
+every cohort task, 3 attempts, 12 trials at a time). Chungus hands the file to the
+Harbor runner, its only reader; the [benchmark settings](../research/round2/benchmark/README.md#benchmark-settings)
+table lists every key. `--parallel N` overrides the trials at a time and
+`--version LABEL` names the run, which is created in the settings' `runs` folder.
+Every setup runs the model and thinking level selected in Pi.
 Preparation makes no model calls; it then asks for confirmation with the exact
-trial count (tasks × configurations × attempts). The official no-model controls
-run next, and only tasks that pass them get paid trials. No trial has a turn,
-time or dollar limit. Completed trials are kept when resuming. Transient provider errors
+trial count (tasks × setups × attempts). The official no-model controls run
+next, two per task (the untouched checkout and the reference fix), and only
+tasks that pass them get paid trials. No trial has a turn or dollar limit, and
+no time limit unless the settings turn on the tasks' own. Transient provider errors
 (throttling, overload, 5xx) get the same three backed-off retries standalone Pi
-makes by default, in both arms and for Jev. Pi's own logins supply both keys,
-and only the paid phase receives them. Open the reported `report.html`, or
-`summary.json` beside it, for solve rate, cost and tokens per configuration,
-plus every comparison against standalone Pi. The summary records how many
-decisions used Jev, a cache, or a fallback for each decision purpose.
+makes by default. An errored trial counts as Harbor graded it and is never run
+again. Pi's own logins supply the keys, and only the paid phase receives them.
+Open the reported `report.html`, or `summary.json` beside it, for solve rate,
+cost and tokens per setup, plus every comparison against standalone Pi.
+`node research/round2/benchmark/benchmark-history.mjs RUNS_FOLDER` builds a page
+of every run in a runs folder.
 
 The runner pauses the full benchmark if Docker fails two consecutive health
 checks. Each phase also verifies that Docker can allocate a bridge network for
-each concurrent trial. If Docker runs out of subnets during a phase, the runner
-lets active trials finish and pauses the queue. Every control must return a valid
-grade before paid trials begin. A control without a grade is retried on resume.
+each concurrent trial. Every control must return a valid grade before paid
+trials begin. A control without a grade runs again on resume.
 The launcher clears the run's Docker trial containers and networks after an
-interrupted phase and retries that cleanup when resuming.
-Use `/chungus benchmark swe-rebench resume [DIR] [--parallel N]` after Docker
-recovers or to continue a cancelled run. Omit `DIR` to use
-the latest prepared run. Resume checks the original implementation fingerprint
-and uses the run's original parallelism unless you override it. It skips saved
-trials and completes any unfinished controls before starting paid trials.
+interrupted phase, and the runner clears them again when resuming.
+Use `/chungus benchmark swe-rebench resume [DIR | --settings FILE] [--parallel N]`
+after Docker recovers or to continue a cancelled run. Omit `DIR` to use the
+latest prepared run in the settings' `runs` folder. Resume needs the model and
+thinking level the run was prepared with, checks the original implementation
+fingerprint and uses the run's original parallelism unless you override it. It
+skips settled trials and completes any unfinished controls before starting paid
+trials. `/chungus benchmark swe-rebench controls [--settings FILE]` runs only the
+official no-model controls on the settings' `release`.
 
 System Control maps are built from a specific repository commit. From Pi,
 `/chungus map build --repo DIR --commit SHA --model none` uses the no-model floor.
@@ -74,42 +82,9 @@ findings under one optional prompt budget. The required assignment and check
 status stay in the prompt. Workers can retrieve omitted findings by keyword
 or artifact ID. See the [handoff decision and alternative](plans/2026-11-29-fresh-role-handoff.md).
 
-Add `--map-builder openai/id` (or `none`) to the full benchmark command to compare
-standard and task-driven Chungus with and without System Control against
-standalone Pi. Each mapped trial builds its map from the checkout Harbor
-prepared after the trial starts and before Jev ranks files. The trial's
-cost and time include the build, which the report also itemizes.
-`--map-variant criticality` changes Jev's scoring input and
-`--map-maintainer openai/id` enables map updates as files change.
+`/chungus benchmark swe-rebench [--settings FILE]` on its own reviews the July 2026 inventory and its official control receipts. It reads `release`, `review` (the review folder) and `cutoffs` (training cutoffs by `provider/id`) from the same benchmark settings; a model with no cutoff is reported, not refused. The published run used the `full` command and Harbor's official verifier. All 24 included tasks scored zero on the untouched checkout and one with the reference fix.
 
-The mapped benchmark includes a task-driven arm where Jev ranks files and
-findings together under a 4,096-token optional handoff budget. Set
-`--handoff-tokens N` to change that budget. Add `--all-conditions` with
-`--map-builder` to include the broader decision suite in the same run. Harbor
-grades after the agent finishes, so early stopping and finalizer comparisons
-require the [study with reviewed public checks](../research/round2/benchmark/RUN_STUDY.md).
-
-The one-task paired diagnostic remains available, with the OpenAI API key
-from Pi's login and GPT-6 Luna selected at medium thinking:
-
-```text
-/chungus benchmark swe-rebench run
-/chungus-status
-/chungus-cancel
-/chungus-inspect
-```
-
-The command prepares the reviewed task, runs the official no-model controls,
-then runs standalone Pi and Chungus in independent Harbor trials after
-confirmation. Open the reported `report.html` to see the version's results.
-The diagnostic has no model-turn, time or dollar limit: each arm runs until it
-finishes. Optional `--calls N` sets a turn budget and `--version LABEL` a label.
-This is a one-task diagnostic, not a full SWE-rebench score. It requires
-Docker accessible from Pi and Harbor 0.27.0 on Pi's PATH.
-
-`/chungus benchmark swe-rebench` on its own reviews the July 2026 inventory and its official control receipts. The published run used the `full` command and Harbor's official verifier. All 24 included tasks scored zero on the untouched checkout and one with the reference fix.
-
-The review binds the selected Luna model and medium effort to the documented cutoff, requires an explicit disposition for all 111 published problems, checks dates of the original issue and solution PR, and checks pinned task, verifier, image and control receipt identities. Only reviewed ordinary non-security engineering tasks are eligible. The cost-tier plan reports the number of paired attempts and nominal settled cost against the declared approval; identical ceilings are not evidence of identical realized compute.
+The review binds the selected model and thinking level to the model's cutoff in the settings, when there is one, requires an explicit disposition for all 111 published problems, checks dates of the original issue and solution PR, and checks pinned task, verifier, image and control receipt identities. Only reviewed ordinary non-security engineering tasks are eligible. The cost-tier plan reports the number of paired attempts and nominal settled cost against the declared approval; identical ceilings are not evidence of identical realized compute.
 
 ## LiveCodeBench in Pi
 
