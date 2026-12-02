@@ -194,7 +194,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
     });
   }
 
-  async function resumeFullBenchmark(args: string, ctx: ExtensionCommandContext, retryErrors = false) {
+  async function resumeFullBenchmark(args: string, ctx: ExtensionCommandContext) {
     const chosen = selectedModel(ctx);
     if (!chosen) return;
     await launching(ctx, "Harbor benchmark failed to resume", async () => {
@@ -202,7 +202,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
         strict: true, allowPositionals: true });
       const parallel = values.parallel === undefined ? undefined : Number(values.parallel);
       if (positionals.length > 1 || (parallel !== undefined && (!Number.isSafeInteger(parallel) || parallel < 1)))
-        throw new Error(`Use /chungus benchmark swe-rebench ${retryErrors ? "retry-errors" : "resume"} [DIR | --settings FILE] [--parallel N]`);
+        throw new Error("Use /chungus benchmark swe-rebench resume [DIR | --settings FILE] [--parallel N]");
       const directory = positionals[0] === undefined ? undefined : resolve(ctx.cwd, positionals[0]);
       // Without a run folder, look for the latest run in the benchmark settings' output folder.
       const runs = directory === undefined
@@ -211,13 +211,10 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
         status: "Chungus · SWE-rebench benchmark", hint: "Use /chungus-cancel to stop.", kind: "swe-rebench-benchmark",
         finished: report => `Benchmark finished. Report: ${report}`, failed: "Harbor benchmark failed" },
       onStage => (dependencies.startBenchmarkResume ?? resumeNativeHarborBenchmark)({ directory, ...(runs === undefined ? {} : { runs }),
-        parallel, onStage, retryErrors, selected: { model: `${chosen.model.provider}/${chosen.model.id}`, thinking: chosen.thinking },
+        parallel, onStage, selected: { model: `${chosen.model.provider}/${chosen.model.id}`, thinking: chosen.thinking },
         select: decisions => resolveHarborSelection(ctx.modelRegistry, chosen.model, chosen.thinking, decisions),
-        confirm: async plan => !shutdown && (retryErrors || plan.selectionSha256
-          ? await ctx.ui.confirm("Retry confirmed Chungus errors?", `Model: ${plan.model} · ${plan.thinking}\n` +
-            `${plan.remaining} confirmed failed attempts will run with the repaired implementation, up to ${plan.parallel} at a time. Original grades are preserved.`)
-          : await ctx.ui.confirm("Resume the SWE-rebench benchmark?",
-            `Model: ${plan.model} · ${plan.thinking}\nVersion: ${plan.version}\n${plan.controlsPending ? "Finish the no-model controls, then run up to " : ""}${plan.remaining} remaining trials, ${plan.parallel} at a time. Proceed only with provider spending approval.`)) }));
+        confirm: async plan => !shutdown && await ctx.ui.confirm("Resume the SWE-rebench benchmark?",
+          `Model: ${plan.model} · ${plan.thinking}\nVersion: ${plan.version}\n${plan.controlsPending ? "Finish the no-model controls, then run up to " : ""}${plan.remaining} remaining trials, ${plan.parallel} at a time. Proceed only with provider spending approval.`) }));
     });
   }
 
@@ -225,7 +222,6 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
     if (active || activeBenchmark || activeControls || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
     if (/^swe-rebench full(?:\s|$)/.test(raw.trim())) return startFullBenchmark(raw.trim().slice("swe-rebench full".length), ctx);
     if (/^swe-rebench resume(?:\s|$)/.test(raw.trim())) return resumeFullBenchmark(raw.trim().slice("swe-rebench resume".length), ctx);
-    if (/^swe-rebench retry-errors(?:\s|$)/.test(raw.trim())) return resumeFullBenchmark(raw.trim().slice("swe-rebench retry-errors".length), ctx, true);
     if (/^swe-rebench controls(?:\s|$)/.test(raw.trim())) {
       if (!ctx.hasUI) { ctx.ui.notify("Start Harbor controls from interactive Pi.", "warning"); return; }
       starting = true;
@@ -406,7 +402,6 @@ export default function chungus(pi: ExtensionAPI, dependencies: { startBenchmark
       if (!raw.trim()) {
         ctx.ui.notify("For the full SWE-rebench benchmark, run /chungus benchmark swe-rebench full.\n" +
           "To continue a cancelled benchmark, run /chungus benchmark swe-rebench resume [DIR].\n" +
-          "To retry confirmed Chungus errors, run /chungus benchmark swe-rebench retry-errors [DIR].\n" +
           "For the readiness review, run /chungus benchmark swe-rebench.\n" +
           "For a repository task, run /chungus TASK, or /chungus --mode MODE --config FILE -- TASK.\n" +
           "Without a settings file (--config, $CHUNGUS_CONFIG or .chungus.json) Chungus may edit any file and runs no checks.\n" +

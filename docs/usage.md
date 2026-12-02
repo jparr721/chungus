@@ -1,7 +1,7 @@
 # Using Chungus
 
 - [Load the plugin](#load-the-plugin)
-- [Run, resume or retry SWE-rebench](#swe-rebench-july-2026)
+- [Run or resume SWE-rebench](#swe-rebench-july-2026)
 - [Run the LiveCodeBench diagnostic](#livecodebench-in-pi)
 - [Fix a bug in your own repository](#run-a-repository-task)
 - [Configure an experiment](#configure-an-experiment)
@@ -57,14 +57,6 @@ recovers or to continue a cancelled run. Omit `DIR` to use
 the latest prepared run. Resume checks the original implementation fingerprint
 and uses the run's original parallelism unless you override it. It skips saved
 trials and completes any unfinished controls before starting paid trials.
-
-Use `/chungus benchmark swe-rebench retry-errors [ORIGINAL_DIR] [--parallel N]` after a Chungus fix.
-The command selects individual task, configuration and attempt numbers from terminal failure receipts.
-It recognizes the map-description errors and Jev request-size rejection confirmed in the November run.
-Successful patches, ordinary verifier failures, interrupted trials and unrelated errors stay out of the paid queue.
-Pi shows the count before spending. Repeating the command skips settled retries and picks up newly confirmed
-failures in the original run. Retry artifacts live in a sibling `retries/<original directory name>/` directory.
-Its report combines the new outcomes with the original grades and identifies both implementation fingerprints.
 
 System Control maps are built from a specific repository commit. From Pi,
 `/chungus map build --repo DIR --commit SHA --model none` uses the no-model floor.
