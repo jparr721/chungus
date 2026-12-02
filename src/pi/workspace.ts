@@ -12,11 +12,6 @@ import type { RepoPolicy } from "../config.ts";
 /** An allowedPaths entry that permits writes anywhere in the repository (protected paths still apply). */
 export const WHOLE_REPOSITORY = "*";
 
-/** A streamed input of known length, as runOci takes it. */
-export interface RepositoryArchive {
-  readonly byteLength: number;
-  chunks(): AsyncIterable<Buffer>;
-}
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const LONE_SURROGATE = /[\ud800-\udfff]/u;
 const EMPTY = Buffer.alloc(0);

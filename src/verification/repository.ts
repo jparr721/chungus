@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
+import { join } from "node:path";
 import type { CheckSpec } from "../config.ts";
 import { trimPython } from "../reference/parse.ts";
 
@@ -10,7 +11,8 @@ const TAIL_OUTPUT_BYTES = 15 * 1_048_576;
 // An output check is stopped past this much stdout and stderr together, as the GVS5H paper's sample runner does.
 const CAPTURE_OUTPUT_BYTES = 64 * 1024;
 // After a check's process exits and its group is killed, output still in the pipes is read until they close. Only a
-// process outside the group can hold them open longer, so the check stops waiting after this, as Pi's shell does.
+// process outside the group can hold them open longer, so the check stops waiting this long after the exit. Pi's shell
+// waits the same 100 ms but starts it again on each new chunk; Chungus keeps it fixed.
 const EXIT_OUTPUT_GRACE_MS = 100;
 
 class RetainedOutput {
@@ -57,14 +59,50 @@ export function outputCheckPasses(captured: { status: "exit" | "timeout" | "outp
     (ignoreExitCode || (captured.status === "exit" && captured.exitCode === 0));
 }
 
+/** Kills a check's process and everything it started, as Pi's killProcessTree does. Windows has no process groups, so
+ * taskkill ends the process tree, from System32 so that PATH cannot change which program runs. */
+function killTree(pid: number): void {
+  if (process.platform === "win32") {
+    try {
+      const taskkill = spawn(join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"), ["/F", "/T", "/PID", String(pid)],
+        { stdio: "ignore", detached: true, windowsHide: true });
+      taskkill.once("error", () => {
+        // taskkill could not start; nothing else can end the tree.
+      });
+    } catch {
+      // As above.
+    }
+    return;
+  }
+  if (process.platform === "darwin") {
+    // macOS signals group members one by one, so a killed child can let a waiting shell start its next command.
+    // Stopping the group first narrows that window, as Pi does; SIGKILL also ends stopped processes.
+    try {
+      process.kill(-pid, "SIGSTOP");
+    } catch {
+      // The kill below still runs.
+    }
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return; // The group has already exited.
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // The process has already exited.
+    }
+  }
+}
+
 type Ran =
   | { readonly started: false; readonly reason: string }
   | { readonly started: true; readonly stopped?: "timeout" | "output_limit"; readonly exitCode: number };
 
-/** Runs the check's argv in the folder like Pi's shell runs a command: no shell, the user's environment and a new
- * process group. stdin carries the input, or is closed without one. The whole group is killed when the check's own
- * process exits, as a container's teardown would, and earlier when the deadline passes, when `receive` refuses more
- * output, or when the signal aborts (which rejects with its reason). */
+/** Runs the check's argv in the folder like Pi's shell runs a command: no shell, the user's environment and, outside
+ * Windows, a new process group. stdin carries the input, or is closed without one. Everything the check started is
+ * killed when its own process exits, as a container's teardown would, and earlier when the deadline passes, when
+ * `receive` refuses more output, or when the signal aborts (which rejects with its reason). */
 function run(directory: string, check: CheckSpec, input: Buffer | undefined, signal: AbortSignal,
   receive: (chunk: Buffer, stream: "stdout" | "stderr") => boolean): Promise<Ran> {
   return new Promise((resolve, reject) => {
@@ -75,7 +113,8 @@ function run(directory: string, check: CheckSpec, input: Buffer | undefined, sig
     }
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(command, args, { cwd: directory, env: process.env, detached: true, stdio: [input ? "pipe" : "ignore", "pipe", "pipe"] });
+      child = spawn(command, args, { cwd: directory, env: process.env, detached: process.platform !== "win32", windowsHide: true,
+        stdio: [input ? "pipe" : "ignore", "pipe", "pipe"] });
     } catch (error) {
       resolve({ started: false, reason: `Could not start ${command}: ${error instanceof Error ? error.message : String(error)}` });
       return;
@@ -99,19 +138,14 @@ function run(directory: string, check: CheckSpec, input: Buffer | undefined, sig
       const code = exit?.code ?? 128 + (exit?.signal ? constants.signals[exit.signal] : 0);
       resolve({ started: true, ...(stopped ? { stopped } : {}), exitCode: code });
     });
-    const killGroup = () => {
-      if (child.pid === undefined) return;
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch {
-        // The group has already exited.
-      }
+    const kill = () => {
+      if (child.pid !== undefined) killTree(child.pid);
     };
     const stop = (reason: NonNullable<typeof stopped>) => {
       if (stopped) return;
       stopped = reason;
-      killGroup();
-      // A stopped check ends with the output it has, whatever still holds the pipes.
+      kill();
+      // Past its output limit or cancelled, a check ends with the output it has, whatever still holds the pipes.
       if (exit) finish();
     };
     const timer = check.timeoutMs === undefined ? undefined : setTimeout(() => stop("timeout"), check.timeoutMs);
@@ -120,16 +154,17 @@ function run(directory: string, check: CheckSpec, input: Buffer | undefined, sig
     child.on("error", (error) => settle(() => resolve({ started: false, reason: `Could not start ${command}: ${error.message}` })));
     child.on("exit", (code, exitSignal) => {
       exit = { code, signal: exitSignal };
-      if (stopped) return finish();
+      if (stopped && stopped !== "timeout") return finish();
       clearTimeout(timer);
-      killGroup();
-      // One more turn of the event loop reads anything already in the pipes before the check ends.
+      if (!stopped) kill();
+      // Output already in the pipes is still read, after a timeout too. One more turn of the event loop reads anything
+      // that arrived before the grace ends.
       grace = setTimeout(() => setImmediate(finish), EXIT_OUTPUT_GRACE_MS);
     });
     child.on("close", finish);
     for (const name of ["stdout", "stderr"] as const) {
       child[name]?.on("data", (chunk: Buffer) => {
-        if (!stopped && !receive(chunk, name)) stop("output_limit");
+        if ((!stopped || stopped === "timeout") && !receive(chunk, name)) stop("output_limit");
       });
     }
     if (input && child.stdin) {
@@ -143,7 +178,7 @@ function run(directory: string, check: CheckSpec, input: Buffer | undefined, sig
 
 /** Python's format(value, "g"), as the paper's runner writes its timeout: six significant digits rounded half to even,
  * trailing zeros dropped, and the exponent form below 1e-4 and from 1e6. */
-function pythonG(value: number): string {
+export function pythonG(value: number): string {
   // Twenty-one digits show whether the value lies exactly halfway, which JavaScript's own rounding would round up.
   const [mantissa = "", exponent = "0"] = value.toExponential(20).split("e");
   const digits = mantissa.replace(".", ""), rest = digits.slice(6), half = "5".padEnd(rest.length, "0");
@@ -158,7 +193,7 @@ function pythonG(value: number): string {
 }
 
 /** The first invalid UTF-8 sequence, in the words of Python's strict utf-8 decoder, which the paper's runner uses. */
-function utf8Error(bytes: Buffer): string | undefined {
+export function utf8Error(bytes: Buffer): string | undefined {
   const report = (start: number, end: number, reason: string) => end - start === 1
     ? `'utf-8' codec can't decode byte 0x${bytes[start]!.toString(16).padStart(2, "0")} in position ${start}: ${reason}`
     : `'utf-8' codec can't decode bytes in position ${start}-${end - 1}: ${reason}`;
@@ -183,7 +218,7 @@ function utf8Error(bytes: Buffer): string | undefined {
   return undefined;
 }
 
-const lines = (text: string) => text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+const universalNewlines = (text: string) => text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 
 /** Runs one check in the project folder. A plain check passes on exit 0. An output check sends `stdin` and passes when
  * the trimmed stdout matches, judging it as the GVS5H paper's sample runner does, markers included. */
@@ -217,7 +252,7 @@ export async function runCheck(directory: string, check: CheckSpec, signal: Abor
   });
   if (!ran.started) return record({ status: "infrastructure_error", exitCode: null }, ran.reason);
   const out = Buffer.concat(stdout), err = Buffer.concat(stderr);
-  const printed = lines(out.toString("utf8")), errors = lines(err.toString("utf8"));
+  const printed = universalNewlines(out.toString("utf8")), errors = universalNewlines(err.toString("utf8"));
   let status: "exit" | "timeout" | "output_limit" | "decode_error" = ran.stopped ?? "exit";
   let got: string;
   if (ran.stopped === "timeout") got = `<timed out (>${pythonG(check.timeoutMs! / 1000)}s)>`;
@@ -234,5 +269,7 @@ export async function runCheck(directory: string, check: CheckSpec, signal: Abor
   }
   const expected = trimPython(check.stdout);
   const passed = outputCheckPasses({ status, exitCode: ran.exitCode, got }, expected, check.ignoreExitCode === true);
-  return { ...record({ status: passed ? "pass" : "fail", exitCode: ran.exitCode }, printed + errors), sample: { input, expected, got } };
+  // The recorded output starts stderr on its own line; the model sees `got`, not this.
+  const output = printed && errors && !printed.endsWith("\n") ? `${printed}\n${errors}` : printed + errors;
+  return { ...record({ status: passed ? "pass" : "fail", exitCode: ran.exitCode }, output), sample: { input, expected, got } };
 }

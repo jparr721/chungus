@@ -1,6 +1,7 @@
 // Repository checks run in the project folder, the way Pi's shell runs commands. These tests start real processes
 // (this Node binary with -e scripts), so they need neither Python nor Docker.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,7 +13,7 @@ import { parseConfig } from "../src/config.ts";
 import type { CheckSpec } from "../src/config.ts";
 import { startRepository } from "../src/pi/repository.ts";
 import type { PiSession } from "../src/pi/session.ts";
-import { outputCheckPasses, runCheck } from "../src/verification/repository.ts";
+import { outputCheckPasses, pythonG, runCheck, utf8Error } from "../src/verification/repository.ts";
 
 const node = (script: string) => [process.execPath, "-e", script];
 
@@ -26,13 +27,13 @@ async function check(t: TestContext, spec: Omit<CheckSpec, "id">, signal = Abort
   return runCheck(await folder(t), { id: "c1", ...spec }, signal);
 }
 
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+/** Whether a process, or for a negative ID any process in that group, is still running. A zombie has exited and only
+ * waits for its parent to reap it, which may never happen in a container without an init, so it counts as gone. */
+function alive(id: number): boolean {
+  return execFileSync("ps", ["-A", "-o", "pid=,pgid=,stat="], { encoding: "utf8" }).trim().split("\n").some((row) => {
+    const [pid, pgid, state = ""] = row.trim().split(/\s+/);
+    return Number(id < 0 ? pgid : pid) === Math.abs(id) && !state.startsWith("Z");
+  });
 }
 
 /** Waits until no process is left with this ID (a negative ID names a process group). */
@@ -70,6 +71,18 @@ test("an output check passes on matching trimmed output; exit 0 is required unle
   assert.equal(outputCheckPasses({ status: "exit", exitCode: 0, got: "wrong" }, "answer", true), false);
 });
 
+test("timeouts are written as Python's format(seconds, 'g') and decoding errors as Python's utf-8 decoder reports them", () => {
+  for (const [seconds, text] of [[0.3, "0.3"], [1.5, "1.5"], [10, "10"], [1234.567, "1234.57"], [123456.5, "123456"],
+    [1234565, "1.23456e+06"]] as const) assert.equal(pythonG(seconds), text, String(seconds));
+  for (const [hex, text] of [
+    ["31", undefined],
+    ["ff", "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte"],
+    ["e282", "'utf-8' codec can't decode bytes in position 0-1: unexpected end of data"],
+    ["e241", "'utf-8' codec can't decode byte 0xe2 in position 0: invalid continuation byte"],
+    ["eda080", "'utf-8' codec can't decode byte 0xed in position 0: invalid continuation byte"],
+  ] as const) assert.equal(utf8Error(Buffer.from(hex, "hex")), text, hex);
+});
+
 test("an output check sends its stdin and compares the trimmed output", async (t) => {
   const result = await check(t, { argv: node("process.stdin.pipe(process.stdout)"), stdin: "1 2\n", stdout: " 1 2\n" });
   assert.equal(result.status, "pass");
@@ -94,6 +107,13 @@ test("an output check with the right output and exit 1 passes only with ignoreEx
   assert.equal(strict.status, "fail");
   assert.equal(strict.exitCode, 1);
   assert.deepEqual(strict.sample, { input: "", expected: "3", got: "3" });
+});
+
+test("an output check's recorded output puts stderr on its own line after stdout", async (t) => {
+  const result = await check(t, { argv: node("process.stdout.write('3'); process.stderr.write('warning')"), stdout: "3" });
+  assert.equal(result.status, "pass");
+  assert.equal(result.output, "3\nwarning");
+  assert.equal(result.sample?.got, "3");
 });
 
 test("an output check past its deadline fails with the paper's marker, and its process group is gone", async (t) => {
@@ -145,6 +165,25 @@ test("a plain check past its deadline times out, and one that cannot start is an
   assert.match(missing.output, /ENOENT/);
 });
 
+test("a check past its deadline keeps the output it wrote before it was killed", async (t) => {
+  for (const spec of [{}, { stdout: "3" }]) {
+    const directory = await folder(t);
+    const started = performance.now();
+    const running = runCheck(directory, { id: "c1", timeoutMs: 300, ...spec,
+      argv: node("process.stdout.write('late\\n', () => require('node:fs').writeFileSync('written', '')); setInterval(() => {}, 1000)") },
+    AbortSignal.timeout(30_000));
+    // Hold this event loop until the program has written and its deadline has passed, so the output is still unread
+    // in the pipe when the check is killed.
+    const pause = new Int32Array(new SharedArrayBuffer(4));
+    while ((!existsSync(join(directory, "written")) || performance.now() - started < 600) && performance.now() - started < 20_000) {
+      Atomics.wait(pause, 0, 0, 10);
+    }
+    const result = await running;
+    assert.equal(result.status, spec.stdout === undefined ? "timeout" : "fail");
+    assert.equal(result.output, "late\n");
+  }
+});
+
 test("a plain check keeps its first and last output when it prints more than 16 MiB", async (t) => {
   const result = await check(t, { argv: node("process.stdout.write(Buffer.alloc(2 * 1048576, 97)); process.stdout.write(Buffer.alloc(16 * 1048576, 98))") });
   assert.equal(result.status, "pass");
@@ -192,6 +231,7 @@ test("aborting a check kills its whole process group, grandchildren included", a
   const script = "const c = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });" +
     "require('node:fs').writeFileSync('pids', process.pid + ' ' + c.pid + '\\n'); setInterval(() => {}, 1000)";
   const controller = new AbortController();
+  t.after(() => controller.abort());
   const running = runCheck(directory, { id: "c1", argv: node(script) }, controller.signal);
   const [child, grandchild] = (await waitForFile(join(directory, "pids"))).trim().split(" ").map(Number);
   assert.ok(alive(grandchild!));
