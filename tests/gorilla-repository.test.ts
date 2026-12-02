@@ -38,6 +38,7 @@ test("chungus-gorilla runs the paper's roles: advisors without tools at the pape
   // A worker with file tools makes its code changes with them and is asked for no CODE section; its notes go only in its
   // reply, as in the paper, never in a file in the repository.
   assert.ok(run.requests[3]!.tools.includes("repo_write"));
+  assert.ok(run.requests[3]!.tools.includes("bash"), "a worker can run the project's tests, as standalone Pi can");
   assert.match(workerSystem, /Make ALL your code changes by editing files with your tools, not in your reply\. The notes are not a file in the repository: write them only in your reply's NOTES section\./);
   assert.doesNotMatch(workerSystem, /### CODE/);
   assert.equal(run.requests[3]!.system, workerSystem);

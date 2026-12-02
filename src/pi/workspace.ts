@@ -343,7 +343,7 @@ type VersionRecord = ReturnType<typeof versionRecord>;
  *
  * Like Claude Code's checkpoints and Aider's commits, versions track only Chungus's own edits: the starting folder
  * plus each path written or removed through this workspace, ignored or not. Files changed any other way, such as the
- * reports and caches a check writes, stay in the folder and are never part of a version, rolled back or in the patch.
+ * reports and caches a check or a role's shell command writes, stay in the folder and are never part of a version, rolled back or in the patch.
  * A check that rewrites a file Chungus changed (a formatter, say) does change that file's next version. Like Claude
  * Code, Chungus keeps each path as it was just before its first edit, file or nothing, whatever wrote it (an ignored
  * file, or a check): that is the path's base in the starting version rollback works from, so rollback never undoes a

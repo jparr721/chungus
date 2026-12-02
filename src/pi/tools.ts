@@ -1,4 +1,5 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { createBashTool } from "@earendil-works/pi-coding-agent";
 import { RE2JS } from "re2js";
 import { Type } from "typebox";
 import type { TSchema } from "typebox";
@@ -37,6 +38,20 @@ function compileSearch(text: string) {
 
 function defineTool<T extends TSchema>(tool: AgentTool<T>): AgentTool<T> {
   return tool;
+}
+
+/** Codex CLI's default shell environment policy: a variable whose name contains KEY, SECRET or TOKEN (in any case) never
+ * reaches the shell, so no command can print the model's API key. */
+const SECRET_NAME = /KEY|SECRET|TOKEN/i;
+
+/** Standalone Pi's own bash, run in the project folder. Like Claude Code's checkpoints, a version and the patch hold only
+ * the file tools' changes (see openRepository), so the tool sends file changes to them. */
+function shellTool(directory: string, admit: () => void): RoleTools[number] {
+  const bash = createBashTool(directory, { exposeSessionEnvironment: false,
+    spawnHook: (spawn) => ({ ...spawn, env: Object.fromEntries(Object.entries(spawn.env).filter(([name]) => !SECRET_NAME.test(name))) }) });
+  return { ...bash, executionMode: "sequential",
+    description: `${bash.description} The working directory is the project folder. Use it to run commands such as the project's tests or build; change files with repo_write, repo_edit and repo_remove, whose changes alone make up the patch.`,
+    async execute(...args) { admit(); return bash.execute(...args); } };
 }
 
 export function repositoryTools(workspace: RepositoryWorkspace, writable: boolean, admit: () => void,
@@ -154,6 +169,7 @@ export function repositoryTools(workspace: RepositoryWorkspace, writable: boolea
       executionMode: "sequential", async execute(_id, { path }) {
         admit(); await workspace.remove(path); return result(`Removed ${path}`);
       } }),
+    shellTool(workspace.directory, admit),
   );
   if (checkIds.length) definitions.push(defineTool({ name: "repo_check", label: "Run declared check",
     description: `Run a configured check in the project folder. IDs: ${checkIds.join(", ")}`,

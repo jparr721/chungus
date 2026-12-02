@@ -15,7 +15,8 @@ async function searchTool(t: TestContext) {
   return (await repositoryFixture(t)).tool("repo_search");
 }
 
-async function repositoryFixture(t: TestContext, extra: Readonly<Record<string, string>> = {}) {
+async function repositoryFixture(t: TestContext, extra: Readonly<Record<string, string>> = {},
+  { writable = false, admit = () => undefined }: { writable?: boolean; admit?: () => void } = {}) {
   const root = await mkdtemp(join(tmpdir(), "chungus-tools-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const source = join(root, "source");
@@ -31,8 +32,11 @@ async function repositoryFixture(t: TestContext, extra: Readonly<Record<string, 
   git("add", "--", "src");
   git("commit", "--quiet", "-m", "fixture");
   const workspace = await openRepository(await resolveRepository(source), join(root, "workspace"), { allowedPaths: ["src"], protectedPaths: [] });
-  const tools = repositoryTools(workspace, false, () => undefined, [], async () => ({}));
+  const tools = repositoryTools(workspace, writable, admit, [], async () => ({}));
   return {
+    workspace,
+    names: tools.map(({ name }) => name),
+    description: (name: string) => tools.find((tool) => tool.name === name)?.description ?? "",
     tool(name: string) {
       const selected = tools.find((tool) => tool.name === name);
       assert.ok(selected);
@@ -100,4 +104,35 @@ test("regular expressions use ripgrep's syntax: backreferences and lookaround ar
   const run = await searchTool(t);
   await assert.rejects(run({ text: "(e)\\1", regex: true }), /Invalid regular expression/);
   await assert.rejects(run({ text: "need(?=le)", regex: true }), /Invalid regular expression/);
+});
+
+// Like standalone Pi, a writing role has Pi's own bash, run in the project folder; like Pi's read-only tool set, a role
+// that only reads has none. Codex CLI's default shell environment policy keeps every variable whose name contains KEY,
+// SECRET or TOKEN out of the shell, so no command can print the model's API key into a transcript.
+test("a writing role runs Pi's bash in the project folder, without KEY, SECRET or TOKEN variables; a reading role has none", async (t) => {
+  let admitted = 0;
+  const fixture = await repositoryFixture(t, {}, { writable: true, admit: () => { admitted++; } });
+  assert.ok(!(await repositoryFixture(t)).names.includes("bash"));
+  const variables = { CHUNGUS_FIXTURE_API_KEY: "sk-fixture-key", CHUNGUS_FIXTURE_TOKEN: "fixture-token",
+    chungus_fixture_secret: "fixture-secret", CHUNGUS_FIXTURE_SETTING: "kept" };
+  Object.assign(process.env, variables);
+  t.after(() => { for (const name of Object.keys(variables)) delete process.env[name]; });
+  const output = await fixture.tool("bash")({ command: "pwd; cat src/file3.ts; env" });
+  assert.ok(output.includes(fixture.workspace.directory + "\n"), output.slice(0, 300));
+  assert.ok(output.includes("const needle = 3;"));
+  assert.ok(output.includes("CHUNGUS_FIXTURE_SETTING=kept"));
+  for (const hidden of ["sk-fixture-key", "fixture-token", "fixture-secret"]) assert.ok(!output.includes(hidden), hidden);
+  assert.equal(admitted, 1, "a shell command counts against the tool-call budget like any other tool call");
+});
+
+// As with Claude Code's checkpoints, only the file tools' changes are tracked: a shell command's files stay in the folder
+// and are never part of the patch, so the tool tells roles to change files with the file tools.
+test("a file a shell command writes stays in the folder but is not part of the patch; the file tools' edits are", async (t) => {
+  const fixture = await repositoryFixture(t, {}, { writable: true });
+  const bash = fixture.tool("bash");
+  await bash({ command: "printf 'from the shell\\n' > src/shell.txt" });
+  await fixture.tool("repo_write")({ path: "src/tool.txt", text: "from the tool\n" });
+  assert.equal(await bash({ command: "cat src/shell.txt" }), "from the shell\n");
+  assert.deepEqual((await fixture.workspace.patch()).files, ["src/tool.txt"]);
+  assert.match(fixture.description("bash"), /change files with repo_write, repo_edit and repo_remove/);
 });
