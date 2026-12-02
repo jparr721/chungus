@@ -1689,6 +1689,12 @@ The owner decided that checks run "in the project folder: run directly in your f
 
 ## Amendment: temperature and saved replies (owner decisions, 2026-12-02)
 
+- **Temperature is a setting, and it is off by default where the provider recommends against it** (owner, 2026-12-02). OpenAI's reasoning models accept temperature only when reasoning effort is "none" and reject it otherwise. So:
+  - the paper's single-arm settings file (Task 8, `configs/paper-lcb-single.json`) sets **no** temperature;
+  - anyone who wants the paper's 0.2 adds `roles.standard.temperature`;
+  - pi-gvs5h's paper defaults follow the rule below.
+  - Known difference: on a model that doesn't reason, the single arm then sends no temperature while pi-gvs5h sends the paper's.
+
 - **Temperature follows the paper's intent (Task 7).** The paper's code leaves temperature out for its own reasoning models by matching their names. The owner chose the intent, not the name list:
   - a mode's default temperature (the paper's 0.2/0.3/0.4) is left out when Pi's model info has `reasoning: true`;
   - an explicit `roles.<role>.temperature` in settings is always sent;
@@ -1701,6 +1707,29 @@ The owner decided that checks run "in the project folder: run directly in your f
   - The existing `replySha256` stays.
   - Tests: every role session in a faux run has a saved reply whose SHA-256 matches its record.
 - **Provider failure (owner decision, open question 2).** Benchmark plan Task 7 records it as `status.json` `state: "provider_error"`, right after one-plugin Task 2. That is the only place it is built, and this plan adds no separate task for it.
+
+## Amendment: versions cover only the files roles edit (owner decision, 2026-12-02)
+
+**The problem.** The Task 4 code review found it. Since checks now run in the project folder, files they write (reports, coverage, caches) land in the folder. The workspace recorded whole-folder versions, so each check run looked like a new candidate. In a scratch copy, rollback then failed: either "outside the write policy", or "Restored candidate does not match its checkpoint". `pi-single-budgeted` also made twice the repair calls.
+
+**What other harnesses do.** The owner asked to do what popular harnesses do:
+- Claude Code's checkpoints track only edits made through its file tools. Changes made by shell commands are not tracked or undone.
+- Aider commits only the files it edited, and its undo reverts only its own commit.
+- Codex CLI snapshots the whole tree, but its undo is reported experimental.
+
+**The rule (Task 4b, done in the Task 4 worktree before Task 4 merges).**
+- A version is the starting folder, plus the current content of every path a role changed through the workspace (`write`, `remove`, `replyFile`).
+- Files written by checks, or by anything else, are not part of a version. Chungus leaves them in the folder as they are.
+- What this means for each operation:
+  - `checkpoint()` records that version.
+  - `restoreCheckpoint()` restores only role-changed paths. It never touches a check's files, so it never needs the write policy for them.
+  - `patch()` is the diff from the start to that version.
+  - The candidate digest comes from it, so a check that writes files never creates a new candidate.
+- **Edge case.** A check that rewrites a file a role edited (a formatter, say) changes that file's content, and so the next version. This is the same caveat Claude Code documents.
+- **Tests:**
+  - A fixture check that writes a timestamped, non-ignored file inside `allowedPaths` and another outside them. Rollback works in `pi-task-driven`. `pi-single-budgeted` makes the expected number of calls. Both files stay in the folder. The patch has only the role's edit.
+  - A role-edited file that a check rewrites is part of the next version.
+  - Starting from uncommitted work still works. The start version is the folder as it was found.
 
 ## Open questions for the owner
 
