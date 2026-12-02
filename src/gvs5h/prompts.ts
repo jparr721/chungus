@@ -1,10 +1,10 @@
 import { crop } from "./parse.ts";
 import { fill, protocol } from "./protocol.ts";
 import type { Task } from "./parse.ts";
-import type { ReferenceInput, ReferenceRequest, ReferenceRole } from "./types.ts";
+import type { ReferenceRequest, ReferenceRole } from "./types.ts";
 
-// Prompt strings ported from GVS5H (MIT) live in gvs5h-v2.json. reference/manifest.json pins the upstream commit;
-// tests/reference-parity.test.ts checks the rendered requests byte for byte against that commit.
+// Prompt strings ported from GVS5H (MIT) live in protocol.json. reference/manifest.json pins the upstream commit;
+// tests/gvs5h-parity.test.ts checks the rendered requests byte for byte against that commit.
 const { prompts, roles, user, empty, tasks: taskText } = protocol;
 type PaperRole = keyof typeof roles;
 
@@ -27,24 +27,11 @@ function request(role: ReferenceRole, systemText: string, userText: string): Ref
   return { role, messages: [{ role: "system", content: systemText }, { role: "user", content: userText }], temperature: roles[kind].temperature };
 }
 
-export function buildCodePrompt({ questionContent, starterCode }: {
-  readonly questionContent: string;
-  readonly starterCode?: string;
-}): string {
-  const question = fill(user.codeQuestion, { question: questionContent });
-  if (starterCode) return question + fill(user.codeStarter, { format: prompts.formatStarter, starter: starterCode });
-  return question + fill(user.codeStdin, { format: prompts.formatStdin });
-}
-
-export function useStrictFormat(input: Pick<ReferenceInput, "model" | "strictFormat">): boolean {
+export function useStrictFormat(input: { readonly model?: string; readonly strictFormat?: "auto" | "0" | "1" | boolean }): boolean {
   const format = input.strictFormat ?? protocol.strictFormat.default;
   const model = (input.model ?? "").toLowerCase();
   return format === true || format === "1" ||
     (format === "auto" && protocol.strictFormat.modelSubstrings.some((name) => model.includes(name)));
-}
-
-export function singleRequest(problem: string): ReferenceRequest {
-  return request("single", prompts.solver, problem);
 }
 
 export function planRequest(problem: string, strict: boolean): ReferenceRequest {

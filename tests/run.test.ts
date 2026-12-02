@@ -21,7 +21,7 @@ test("a run without a configured model-call budget is not stopped by a default c
 
 test("benchmark wait helper propagates an early cancellation and removes settled listeners", async () => {
   let cancelled = 0;
-  const outcome: RunOutcome = { state: "completed", id: "fixture", mode: "single", directory: "/fixture", summary: {} };
+  const outcome: RunOutcome = { state: "completed", id: "fixture", mode: "pi-standard", directory: "/fixture", summary: {} };
   const handle: RunHandle = { id: "fixture", directory: "/fixture", output: "/fixture",
     result: Promise.resolve(outcome), cancel() { cancelled++; } };
   const controller = new AbortController();

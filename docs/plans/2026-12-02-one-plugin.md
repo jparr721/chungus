@@ -1225,12 +1225,11 @@ This task is tests and settings files only. The paper's single baseline maps to 
 { "replyFile": "solution.py", "roles": { "worker": { "tools": false }, "finalize": { "tools": false } } }
 ```
 
-The benchmark adds per-problem `repo.checks` and `sandbox` to these files (follow-up plan).
+The benchmark adds per-problem `repo.checks` to these files (follow-up plan); the checks run in the folder, with no sandbox setting.
 
 `tests/lcb-folder.ts`:
 - `lcbFolder(root, problem)` makes a Git repository with `task.md` (the problem) and an empty `solution.py`, and commits once.
-- `sampleChecks(samples)` turns stdin samples into `{ id: "sample-N", argv: ["python3", "solution.py"], stdin, stdout, ignoreExitCode: true, timeoutMs: 10_000 }`.
-- `fauxPi(models)` registers a faux provider `offline` with one model per oracle model id. The oracle uses `offline/reference-model`, so strict-format detection sees the same id.
+- `fauxPi(models)` registers a faux provider `offline` with one model per oracle model id. Strict-format detection reads Pi's model id (`reference-model`). Upstream's `_strict()` (`multiagent.py:22-24`) matches "muse"/"glimmer" in its `backend:model` string, and no upstream backend prefix contains either word, so the result is the same (Task 8 review).
 
 `tests/paper-parity-pi.test.ts`:
 
@@ -1429,14 +1428,18 @@ git commit -m "pi-task-driven: tool-less writing roles return a program that bec
   - `tests/pi.integration.test.ts:277-292` (delete the `startReference` case);
   - `tests/task-driven.test.ts:45` (the four modes);
   - `tests/run.test.ts:24` (`mode: "pi-standard"`);
+  - `tests/reply-file.test.ts:8` imports `rawSystemPrompts` from `src/run-raw.ts` for the settings-file test (`:115-121`). Write the two prompts in as string literals, copied byte for byte from `src/run-raw.ts` before deleting it. That test is then the only guard of the finalizer's prompt bytes, because the side-by-side test goes with `tests/raw.test.ts`;
   - every import of `src/reference/` → `src/gvs5h/`.
 
 **Step 0: Gate. Stop if this prints anything.**
 
 ```bash
 grep -rnE 'publicSamplePolicy|bestOfN|gvs5h-v2|task-driven-raw|single-best-of-n|"single-budgeted"|"single"' \
-  research extensions tests/native-benchmark.test.ts tests/variant-settings.test.ts
+  research extensions tests/native-benchmark.test.ts tests/variant-settings.test.ts \
+  | grep -v 'extensions/index.ts:.*For a reference task, run /chungus --mode gvs5h-v2 --task-file FILE'
 ```
+
+The one line left out is the help text that Task 12 rewrites; the benchmark plan expects it to be the only hit.
 
 The benchmark plan's branch is merged into core before this task (its merge point M2). That plan's Task 3 deletes `src/benchmark.ts` and `tests/benchmark*.ts`, so the grep does not name them. Naming a missing path would make grep fail and stop the gate. Any hit is a benchmark-side dependency the follow-up plan missed ("Benchmark-side dependencies" below): report it and stop.
 
@@ -1510,10 +1513,16 @@ test("each mode refuses a setting it does not read, naming the setting and the m
   assert.throws(() => refuseUnusedSettings("pi-gvs5h", { roles: { planner: {} } }), /Setting roles.planner is not used by mode pi-gvs5h/);
   assert.throws(() => refuseUnusedSettings("pi-gvs5h", { roles: { primary_manage: { tools: true } } }),
     /Setting roles.primary_manage.tools is not used by mode pi-gvs5h/);
+  // pi-task-driven runs its standard role only through entry routing, which is off by default.
+  assert.throws(() => refuseUnusedSettings("pi-task-driven", { roles: { standard: { tools: false } } }),
+    /Setting roles.standard is not used by mode pi-task-driven/);
+  assert.throws(() => refuseUnusedSettings("pi-task-driven", { models: { roles: { standard: { provider: "p", id: "m" } } } }),
+    /Setting models.roles.standard is not used by mode pi-task-driven/);
+  refuseUnusedSettings("pi-task-driven", { research: { scheduler: { entryRouting: true } }, roles: { standard: { tools: false } } });
 });
 
 test("every mode accepts the settings it declares", () => {
-  refuseUnusedSettings("pi-standard", { repo: { checks: [] }, sandbox: { image: "i" }, replyFile: "solution.py",
+  refuseUnusedSettings("pi-standard", { repo: { checks: [] }, replyFile: "solution.py",
     roles: { standard: { tools: false } }, models: { default: { provider: "p", id: "m" } }, maxCalls: 2, timeoutMs: 5, maxCostUsd: 1, maxTokens: 9 });
   refuseUnusedSettings("pi-single-budgeted", { singleReview: false, research: { rollback: false }, maxRounds: 3, roles: { "standard:repair-2": {} } });
   refuseUnusedSettings("pi-gvs5h", { maxRounds: 10, replyFile: "solution.py",
@@ -1535,7 +1544,7 @@ Run: `node --experimental-strip-types --test tests/modes.test.ts` → FAIL, beca
 import type { Mode } from "./config.ts";
 
 /** Settings every mode reads. A trailing ".*" covers everything below it. */
-const shared = ["sandbox.*", "repo.*", "output", "models.default.*", "models.roles.*", "roles.*",
+const shared = ["repo.*", "output", "models.default.*", "models.roles.*", "roles.*",
   "maxCalls", "timeoutMs", "maxCostUsd", "maxTokens"];
 
 /** The settings each mode reads. Anything else in a settings file stops Chungus before it starts. */
@@ -1573,6 +1582,11 @@ function covers(pattern: string, path: readonly string[]): boolean {
   return fixed.every((part, index) => path[index] === part) && (wide ? path.length > fixed.length : path.length === fixed.length);
 }
 
+/** pi-task-driven runs its standard role only when research.scheduler.entryRouting is true (it defaults to false). */
+function entryRouting(settings: unknown): boolean {
+  return (settings as { research?: { scheduler?: { entryRouting?: unknown } } } | null)?.research?.scheduler?.entryRouting === true;
+}
+
 /** Refuse any setting the mode does not read, naming the setting and the mode. Reads the raw file, before defaults. */
 export function refuseUnusedSettings(mode: Mode, settings: unknown): void {
   const refuse = (path: readonly string[]): never => { throw new Error(`Setting ${path.join(".")} is not used by mode ${mode}`); };
@@ -1581,7 +1595,9 @@ export function refuseUnusedSettings(mode: Mode, settings: unknown): void {
     const at = path[0] === "roles" ? 1 : path[0] === "models" && path[1] === "roles" ? 2 : -1;
     if (at < 0) continue;
     const role = path[at]!.split(":", 1)[0]!;
-    if (!modeRoles[mode].includes(role)) refuse(path.slice(0, at + 1));
+    if (!modeRoles[mode].includes(role) || (role === "standard" && mode === "pi-task-driven" && !entryRouting(settings))) {
+      refuse(path.slice(0, at + 1));
+    }
     if (path[0] === "roles" && path[2] === "tools" && advisorsWithoutTools[mode]?.includes(role)) refuse(path);
   }
 }
@@ -1628,7 +1644,7 @@ git commit -m "modes: each mode declares the settings and roles it reads and ref
   - each role's reply text is saved under the run's `replies/`.
 - Modify: `README.md` (four modes, and one line saying the paper protocol lives in `src/gvs5h/protocol.json`).
 - Modify: `SPEC.md:21-31`. Add a dated note above the table: the `single`/`gvs5h-v2` arms are now `pi-standard` and `pi-gvs5h` with settings, and parity is in `tests/gvs5h-parity.test.ts` and `tests/paper-parity-pi.test.ts`. Do not rewrite the historical spec.
-- Modify: `extensions/index.ts:390`. The help text "For a reference task, run /chungus --mode gvs5h-v2 --task-file FILE." becomes "For a programming problem, run /chungus in its folder with --config configs/paper-lcb-gvs5h.json."
+- Modify: `extensions/index.ts` (the `/chungus` help with no arguments). The help text "For a reference task, run /chungus --mode gvs5h-v2 --task-file FILE." becomes "For a programming problem, run /chungus in its folder with --config configs/paper-lcb-gvs5h.json."
 
 **Step 1:** Write the doc changes.
 
@@ -1748,7 +1764,29 @@ The owner decided that checks run "in the project folder: run directly in your f
   - A role-edited file that a check rewrites is part of the next version.
   - Starting from uncommitted work still works. The start version is the folder as it was found.
 
-## Open questions for the owner
+## Unvalidated model-facing wording (owner, 2026-12-02)
+
+The owner: "This is something that needs to be written down because we cannot trust that one of these is better than the other, especially not when it's completely ambiguous from what it actually does." Wording a model reads, but that the paper does not have, stays recorded here as unvalidated until a test shows what it does. No claim may say one version is better.
+
+1. **The failed plain-check line** (pi-gvs5h's manager, when a repository check that compares no output fails). The paper only has a line for failed stdin samples.
+   - **In the code now (Task 7, placeholder):** `[CHECKS: FAILED -- passed {passed}/{total}. The current solution is WRONG. First failing check: {check}. Its output ends: {got}. Fix the bug or, if this approach keeps failing, switch to a DIFFERENT approach.] `. The output tail is inserted as is, so a trailing newline lands before the final sentence.
+   - **Alternative (draft `docs/drafts/2026-12-02-gvs5h-repository-wording.md`, branch `TJ/one-chungus-wording` at `f5f16f5`):** `First failing check: check={check} exit={exit} output={got}.`, with the values quoted the way the paper quotes them, and the last 1,400 characters of output rather than about 400.
+   - **The only evidence so far** is small and Rust-only: in 6 saved SWE-rebench `cargo test` logs, a 400-character tail showed the failure marker for 1 bug, and a 1,400-character tail for all 6. It says nothing about how a manager acts on either line.
+   - **To settle it:** a paired test on repositories that have checks, judged on manager and worker behaviour as the draft's section 3.4 describes. It needs the owner's approval, because it costs money.
+2. **The draft's other open questions** (domain words, the `### CODE` slot, "Write a FRESH solution" without rollback, the cut-off line). They are unanswered; pi-gvs5h stays verbatim until they are.
+3. **Reply file with tool-using writers in pi-gvs5h is refused** (owner, 2026-12-02: "Let's do what's closest to the paper"). In the paper (upstream `40ec3d29`, `multiagent.py:220, 252-253, 337-339`), workers have "no access to additional tools". The harness writes the worker's `### CODE` to `solution.py`, and that one file is what planners see, what the done-check tests and what is graded. So pi-gvs5h starts only in two setups. One is the paper's: no tools for worker and finalize, plus a `replyFile`. The other is the repository setup: tools, no `replyFile`, and planners see the patch of every role edit. Every other combination refuses to start with a plain message. The paper never tests tools, multiple files or repositories; §4 mentions codebases only as untested.
+4. **Uncropped patch (known risk).** In the repository setup, planners are shown the whole patch each round, as the paper shows the whole `solution.py`. A role that rewrites a large file can push a prompt past the context window. The run then ends `infra_error`, a harness failure. It is not cropped, because cropping would change what roles read.
+5. **Not open:** the role runner's tool line ("Use the supplied repository tools…") is left out of pi-gvs5h (owner, 2026-12-02, "Drop it for pi-gvs5h"). A check that cannot start ends the run as `unsupported` in every mode, so no verdict line is needed for it.
+
+## Deferred questions for the owner (ask together at the very end)
+
+The owner, 2026-12-02: when something is still unsure after reading the paper and doing the research, "save that for the last bit. Then ask me after you have done all the other work." Each item says what is already in place meanwhile.
+
+1. **Validate the failed plain-check line?** It is listed under "Unvalidated model-facing wording". Settling it needs a paid paired test, which the owner must approve. Meanwhile the plan's line is in place, marked unvalidated.
+2. **The wording draft's other questions** (`f5f16f5`): domain words, the `### CODE` slot, "write a FRESH solution" with no rollback, and the cut-off line. Meanwhile pi-gvs5h stays verbatim.
+3. **pi-task-driven's default system prompt for tool-less writers.** Without a `systemPrompt` setting, a tool-less worker gets pi-task-driven's default host prompt ("…Return the requested JSON object without a code fence."), which contradicts `TOOL_LESS_WORK`'s fenced program. Two directions: change the default prompt for tool-less writers, or leave it and rely on `configs/lcb-task-driven-raw.json`. Either way it is model-facing wording. Meanwhile that settings file gives consistent prompts.
+
+## Open questions for the owner (all answered; see "Owner decisions")
 
 1. **Paper prompts on repositories.** The paper's prompts talk about "a self-contained Python program" and a CODE section, which is wrong on a repository.
    - (a) Use the paper's prompts verbatim everywhere, and let anyone override a role's system prompt with the general `roles.<role>.systemPrompt`.
@@ -1792,7 +1830,7 @@ The owner decided that checks run "in the project folder: run directly in your f
    - pi-ai drops temperature for Anthropic when thinking is on, so the paper's temperatures apply only with thinking off. Both should be checked in the owner's first live smoke.
 2. **The Python output-check path is not exercised offline.**
    - `prctl` is Linux-only, and this plan runs no Docker. Unit tests cover the TypeScript rule and framing with a stand-in runtime.
-   - Owner smoke: build an LCB folder with `tests/lcb-folder.ts`, then run `chungus run --mode pi-gvs5h --config <folder>/.chungus.json` with a real sandbox image. Check that `verification/*.json` has `sample` fields and that a wrong program fails.
+   - Owner smoke: build an LCB folder with `tests/lcb-folder.ts`, then run `chungus run --mode pi-gvs5h --config <folder>/.chungus.json` on Linux, where the checks run in the folder. Check that `verification/*.json` has `sample` fields and that a wrong program fails.
 3. **The check environment differs from the old sample worker.**
    - The program now runs as `python3 solution.py` in `/tmp/checkout` with `CI=true`.
    - Removed: `PYTHONIOENCODING`, the 11 CPU-second ulimit (`public-samples.ts:89`) and the Python 3.12 assertion.
@@ -1806,11 +1844,20 @@ The owner decided that checks run "in the project folder: run directly in your f
 9. **Merge conflicts.** Tasks 2, 6, 7 and 9 all edit `src/pi/repository.ts`. They are sequential by design, and any other branch touching that file must rebase between waves.
 10. **Benchmark history.** The old JSON-protocol `pi-gvs5h` and the new paper `pi-gvs5h` are different arms. Results from before Task 7 are not comparable.
 11. **Dropped no-op verify checkpoints.** A problem with only functional samples now has no checks, so the paper's `{ran: false}` verify call and its checkpoint disappear (oracle case `unsupported`). The model sees no difference, but recorded ledgers differ.
+12. **Reasoning text as the reply (upstream `openai_chat`).** Upstream's OpenAI-compatible backend uses the reasoning text as the reply when the content is empty (`orchestrator.py:194-197`). Chungus takes only text blocks (`replyText`), as upstream's Anthropic backend does (`orchestrator.py:315-316`). The oracle stubs this out, and it matters only for OpenAI-compatible models that return empty content (Task 8 review).
+13. **Folding task-driven-raw into pi-task-driven: known differences** (Task 9). Behaviour is otherwise equal byte for byte in a side-by-side test. What still differs:
+   - pi-task-driven's JSON parser also accepts a bare ``` fence, where run-raw.ts accepted only a `json`-tagged fence;
+   - with the research entry-routing setting, the task can go to one `standard` session, where run-raw.ts ran its single-budgeted loop;
+   - the run no longer records `rawReplyProtocol`;
+   - a program error is reported before a metadata error (only the reason text differs).
+   - the checkpoint ledger has no `solution.py` entry; the program is in the folder and its patch;
+   - the candidate is saved as `change.patch` (the patch of the reply file), where run-raw.ts saved `candidate/solution.py`.
+   Matching these would need a parser and routing just for this setup, which goes against one codebase. The raw settings (`configs/lcb-task-driven-raw.json`) set no temperatures, under the owner's temperature decision, and the equivalence test adds run-raw.ts's 0.3/0.2 as a user would.
 
 ## Benchmark-side dependencies on the deleted modes (for the follow-up plan)
 
 - `extensions/native-benchmark.ts:23` has `expectedModes = ["single", "single-budgeted", "gvs5h-v2", "task-driven-raw"]`. The LCB smoke launches `launch` (import at `:11`) with `--mode condition.mode`.
-- `extensions/index.ts:390` has help text naming `gvs5h-v2` (Task 12 rewrites the text only).
+- `extensions/index.ts` has help text naming `gvs5h-v2` (line 390 at `6ddb343`; Task 12 rewrites the text only, and the Task 10 gate leaves it out).
 - `src/benchmark.ts`:
   - `:157` uses `parseMode` for condition modes;
   - `:164-165` splits raw and repository conditions on `mode.startsWith("pi-")`;
@@ -1839,6 +1886,6 @@ The owner decided that checks run "in the project folder: run directly in your f
   - `tests/benchmark-view.test.ts:23-113` (condition ids only);
   - `tests/native-benchmark.test.ts`.
 - What the follow-up needs to build:
-  - an LCB folder builder: `task.md` from `buildCodePrompt` (now in `tests/lcb-folder.ts`), an empty `solution.py`, and `.chungus.json` = `configs/paper-lcb-gvs5h.json` or `configs/paper-lcb-single.json` + `sandbox` + output checks from the stdin samples (`ignoreExitCode: true`, `timeoutMs: 10000`), then `git init` and commit;
+  - an LCB folder builder: `task.md` from `buildCodePrompt` (now in `tests/lcb-folder.ts`), an empty `solution.py`, and `.chungus.json` = `configs/paper-lcb-gvs5h.json` or `configs/paper-lcb-single.json` + output checks from the stdin samples (`ignoreExitCode: true`, `timeoutMs: 10000`), then `git init` and commit;
   - the candidate becomes `candidate/change.patch` (the `solution.py` diff) instead of `candidate/solution.py`, so `lcb_grade.py`/`lcb-oci.ts` read `solution.py` from the patched folder;
   - best-of-N selection by public checks over N runs, if Open question 5 keeps it.

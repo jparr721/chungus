@@ -13,7 +13,7 @@ final output. It makes no network calls and runs no candidate programs.
     python3 -I -B reference/upstream-oracle.py --source /tmp/gvs5h --check
     python3 -I -B reference/upstream-oracle.py --source /tmp/gvs5h --output reference/fixtures/upstream-oracle.json
 
-tests/reference-parity.test.ts replays the committed fixture through the
+tests/gvs5h-parity.test.ts replays the committed fixture through the
 TypeScript port with the same replies.
 """
 

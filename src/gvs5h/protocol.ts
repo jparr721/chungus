@@ -1,4 +1,4 @@
-import data from "./gvs5h-v2.json" with { type: "json" };
+import data from "./protocol.json" with { type: "json" };
 
 /** One paper role: its temperature, whether it writes the solution, and the headers its strict-format rule names. */
 export interface PaperRoleSettings {
@@ -12,7 +12,7 @@ type Protocol = Omit<typeof data, "roles"> & {
 };
 
 /** GVS5H v2 protocol: every paper prompt, temperature, limit, task string and feedback template.
- * The values are data in gvs5h-v2.json; its description says which of them the parity test checks against upstream. */
+ * The values are data in protocol.json; its description says which of them the parity test checks against upstream. */
 export const protocol: Protocol = data;
 
 /** Replace {name} placeholders in a protocol template in one pass; inserted values are never re-scanned.

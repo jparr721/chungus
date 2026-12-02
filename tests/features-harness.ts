@@ -10,8 +10,8 @@ import { createProvider, fauxAssistantMessage, fauxProvider, fauxToolCall, InMem
 import type { AssistantMessage, Context, FauxResponseFactory, Message } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { parseConfig } from "../src/config.ts";
+import type { Mode } from "../src/config.ts";
 import { startRepository } from "../src/pi/repository.ts";
-import type { RepositoryMode } from "../src/pi/repository.ts";
 import { createPiSession } from "../src/pi/session.ts";
 
 export const TASK = "Update the value file so its value is correct";
@@ -45,6 +45,8 @@ export interface RunOptions {
   /** The check also formats src/value.txt on every run, as a formatter does: it rewrites the file to end in "# formatted". */
   readonly checkFormats?: boolean;
   readonly maxRounds?: number;
+  /** false: the roles run on a model Pi does not mark as reasoning (thinking off). Default: one it does. */
+  readonly reasoning?: boolean;
   readonly score?: Scorer;
   /** More settings (for example roles and replyFile), spread over the fixture's own; repo merges field by field. */
   readonly settings?: Record<string, unknown>;
@@ -88,6 +90,14 @@ function text(message: Message | undefined): string {
     : message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("");
 }
 
+/** A model request as the model received it: its messages, the tools offered, the system text, the first user message and
+ * the temperature Pi passed to the provider. */
+export function requestView(context: { readonly messages: readonly Message[] }, options?: { readonly temperature?: number }): Omit<Request, "role"> {
+  return { messages: structuredClone(context.messages), tools: offeredTools(context.messages),
+    system: context.messages.filter(({ role }) => role === "system").map(text).filter(Boolean).join("\n"),
+    prompt: text(context.messages.find(({ role }) => role === "user")), temperature: options?.temperature };
+}
+
 export async function featureFixture() {
   mock.method(globalThis, "fetch", async () => { throw new Error("Network is disabled for feature fixtures"); });
   const root = await mkdtemp(join(tmpdir(), "chungus-features-"));
@@ -95,7 +105,7 @@ export async function featureFixture() {
   const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
     allowModelNetwork: false, refreshOnCreate: false });
   const cost = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 };
-  const faux = fauxProvider({ provider: CHAT, models: [{ id: "main", reasoning: true, cost }] });
+  const faux = fauxProvider({ provider: CHAT, models: [{ id: "main", reasoning: true, cost }, { id: "plain", reasoning: false, cost }] });
   runtime.registerNativeProvider(faux.provider);
   let scorer: Scorer = () => 0;
   const decisions: Decision[] = [];
@@ -111,6 +121,7 @@ export async function featureFixture() {
     } } } }));
   const registry = new ModelRegistry(runtime);
   const host = createPiSession(registry, registry.find(CHAT, "main")!, "medium");
+  const plain = createPiSession(registry, registry.find(CHAT, "plain")!, "off");
 
   const source = join(root, "source");
   await mkdir(join(source, "src"), { recursive: true });
@@ -141,13 +152,12 @@ process.exitCode = pass ? 0 : 1;
 
   const output = join(root, "runs");
 
-  async function run(mode: RepositoryMode, options: RunOptions, steps: readonly Step[]) {
+  async function run(mode: Mode, options: RunOptions, steps: readonly Step[]) {
     // Chungus edits the folder itself, so every case starts from the committed fixture, not the last case's edits.
     git("checkout", "--", "."); git("clean", "-fdq");
-    const recorded: Omit<Request, "role" | "prompt">[] = [];
+    const recorded: Omit<Request, "role">[] = [];
     faux.setResponses(steps.map((step): FauxResponseFactory => (context, options) => {
-      recorded.push({ messages: structuredClone(context.messages), tools: offeredTools(context.messages),
-        system: context.messages.filter(({ role }) => role === "system").map(text).filter(Boolean).join("\n"), temperature: options?.temperature });
+      recorded.push(requestView(context, options));
       return typeof step === "function" ? step(context) : step;
     }));
     scorer = options.score ?? (() => 0);
@@ -158,15 +168,14 @@ process.exitCode = pass ? 0 : 1;
         ...(options.checkWrites ? ["--write"] : []), ...(options.checkFormats ? ["--format"] : [])] }] } : {}), ...repo as object | undefined },
       ...(options.maxRounds === undefined ? {} : { maxRounds: options.maxRounds }),
       ...(options.research === undefined ? {} : { research: options.research }), ...settings });
-    const handle = await startRepository(mode, config, { repo: source, task: TASK, pi: host });
+    const handle = await startRepository(mode, config, { repo: source, task: TASK, pi: options.reasoning === false ? plain : host });
     const result = await handle.result;
     const events = (await readFile(join(result.directory, "events.jsonl"), "utf8")).trim().split("\n")
       .map((line) => JSON.parse(line) as Event);
     // Role requests are sequential, so chat dispatches and faux requests pair up in order.
     const chatRoles = events.filter(({ type, role }) => type === "inference_start" && !String(role).startsWith("decision:"))
       .map(({ role }) => String(role));
-    const requests: Request[] = recorded.map((request, index) =>
-      ({ ...request, role: chatRoles[index] ?? "unknown", prompt: text(request.messages.find(({ role }) => role === "user")) }));
+    const requests: Request[] = recorded.map((request, index) => ({ ...request, role: chatRoles[index] ?? "unknown" }));
     const patch = await readFile(join(result.directory, "attempts", "initial", "candidate", "change.patch"), "utf8").catch(() => "");
     const dispatched = new Map(events.filter(({ type }) => type === "inference_start").map(({ id, role }) => [id, String(role)]));
     return {

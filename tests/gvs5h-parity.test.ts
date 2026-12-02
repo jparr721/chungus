@@ -3,12 +3,11 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { runReference } from "../src/reference/index.ts";
-import type { PublicSample, ReferenceCheckpoint, ReferenceReply, SampleResult } from "../src/reference/index.ts";
-import { classify, readText, runGvs5h } from "../src/reference/loop.ts";
-import type { Gvs5hReason } from "../src/reference/loop.ts";
-import { extractPython, extractSubmission, parseBullets, parseSections, sampleFeedback } from "../src/reference/parse.ts";
-import { buildCodePrompt } from "../src/reference/prompts.ts";
+import { classify, readText, runGvs5h } from "../src/gvs5h/loop.ts";
+import type { Gvs5hReason } from "../src/gvs5h/loop.ts";
+import { crop, extractPython, extractSubmission, parseBullets, parseSections, sampleFeedback } from "../src/gvs5h/parse.ts";
+import type { ReferenceCheckpoint } from "../src/gvs5h/types.ts";
+import { buildCodePrompt, oracle } from "./lcb-folder.ts";
 
 /** The paper's in-memory solution file: a reply's CODE replaces it, and the candidate changed when the code differs. */
 function memoryFile() {
@@ -24,42 +23,8 @@ function memoryFile() {
   };
 }
 
-// Fixture produced by reference/upstream-oracle.py from the upstream Python source
-// pinned in reference/manifest.json, with scripted model replies. Never edit by hand.
-interface OracleRequest { role: string; model: string; temperature: number; messages: { role: string; content: string }[] }
-interface OracleVerification { candidate: string; cases: PublicSample[]; result: SampleResult; feedback: string }
-interface OracleCase {
-  id: string;
-  mode: "single" | "gvs5h-v2";
-  model: string;
-  maxRounds: number;
-  strictFormat: "auto" | "0" | "1";
-  task: { questionContent: string; starterCode: string; publicSamples: PublicSample[] };
-  replies: (ReferenceReply & { role: string })[];
-  expected: {
-    requests: OracleRequest[];
-    ledger: Record<string, string>;
-    raw: string;
-    submission: string;
-    finishReason: string | null;
-    truncatedCalls: number;
-    nCalls: number;
-    benchmarkStatus: string;
-    transitions: { symbol: string; after: Record<string, string> }[];
-    verifications: OracleVerification[];
-    logs: string[];
-  };
-}
-interface Oracle {
-  sourceCommit: string;
-  sourceSha256: Record<string, string>;
-  defaults: Record<string, unknown>;
-  cases: OracleCase[];
-}
-
 const readJson = (path: string): unknown => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
 const manifest = readJson("../reference/manifest.json") as { gvs5h: { commit: string; sha256: Record<string, string> } };
-const oracle = readJson("../reference/fixtures/upstream-oracle.json") as Oracle;
 
 const transitionPhases = new Map([
   ["_primary_plan", "primary_plan"],
@@ -77,7 +42,7 @@ test("the oracle fixture was generated from the upstream commit pinned in the ma
 });
 
 test("the protocol limits are data and equal the upstream defaults", () => {
-  const protocol = readJson("../src/reference/gvs5h-v2.json") as Record<string, unknown>;
+  const protocol = readJson("../src/gvs5h/protocol.json") as Record<string, unknown>;
   assert.equal(protocol.maxRounds, oracle.defaults.MAX_ITERS);
   assert.equal(protocol.maxTasks, oracle.defaults.MAX_TASKS);
   assert.equal(protocol.maxPlanChars, oracle.defaults.MAX_PLAN_CHARS);
@@ -86,7 +51,7 @@ test("the protocol limits are data and equal the upstream defaults", () => {
 });
 
 test("an unset round budget runs the protocol's number of worker rounds", async () => {
-  const protocol = readJson("../src/reference/gvs5h-v2.json") as { maxRounds: number };
+  const protocol = readJson("../src/gvs5h/protocol.json") as { maxRounds: number };
   let assignment = 0;
   const memory = memoryFile();
   const roles: string[] = [];
@@ -131,7 +96,7 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "gvs5h-v2")) {
         assert.deepEqual({ ...request, model }, expectedRequest);
         assert.equal(reply.role, request.role);
         made += 1;
-        // Chungus ends the run on a provider failure (src/run-reference.ts throws); the paper continues with an empty reply.
+        // Chungus ends the run on a provider failure (the call port throws); the paper continues with an empty reply.
         if (reply.infraExhausted) throw new Error("provider failed");
         return { text: reply.text, finishReason: reply.finishReason ?? null };
       },
@@ -209,70 +174,7 @@ for (const fixture of oracle.cases.filter(({ mode }) => mode === "gvs5h-v2")) {
   });
 }
 
-// Task 10 deletes this test with the old gvs5h-v2 mode.
-test("gvs5h-v2 calls the verifier with the candidate and every public sample, even with no stdin ones", async () => {
-  const publicSamples = [{ testtype: "functional", input: "1", output: "1" }];
-  const replies = ["### PLAN\nP\n### TASKS\n- Write it", "### NOTES\nN\n### NEXT\n- Write it",
-    "### STATUS\ncontinue\n### NEXT\nWrite it", "### CODE\n```python\nprint(1)\n```", "### STATUS\ndone"].values();
-  const verified: unknown[] = [];
-  const phases: string[] = [];
-  const result = await runReference({ mode: "gvs5h-v2", problem: "Print one.", publicSamples }, {
-    async generate() { return { text: replies.next().value! }; },
-    async verify(code, tests) { verified.push({ code, tests }); return { ran: false }; },
-    checkpoint({ phase }) { phases.push(phase); },
-  });
-  assert.deepEqual(verified, [{ code: "print(1)", tests: publicSamples }]);
-  assert.ok(phases.includes("verify"));
-  assert.deepEqual(result.verification, { candidateRevision: 1, result: { ran: false } });
-  assert.equal(result.reason, "done");
-});
-
-for (const fixture of oracle.cases.filter(({ mode }) => mode === "single")) {
-  test("upstream GVS5H parity / " + fixture.id, async () => {
-    const { expected, mode, model, maxRounds, strictFormat, task } = fixture;
-    const checkpoints: ReferenceCheckpoint[] = [];
-    const replies = fixture.replies.values();
-    const requests = expected.requests.values();
-    const result = await runReference({
-      mode, model, maxRounds, strictFormat,
-      questionContent: task.questionContent,
-      starterCode: task.starterCode,
-      publicSamples: task.publicSamples,
-    }, {
-      async generate(request) {
-        const reply = replies.next().value;
-        const expectedRequest = requests.next().value;
-        assert.ok(reply, "unexpected generation");
-        assert.ok(expectedRequest, "unexpected request");
-        assert.deepEqual({ ...request, model }, expectedRequest);
-        assert.equal(reply.role, request.role);
-        return reply;
-      },
-      async verify() {
-        assert.fail("the single baseline never verifies");
-      },
-      checkpoint(checkpoint) {
-        checkpoints.push(checkpoint);
-      },
-    });
-    assert.equal(replies.next().done, true, "unused replies");
-    assert.equal(requests.next().done, true, "missing requests");
-    assert.deepEqual(expected.verifications, []);
-    assert.equal(result.raw, expected.raw);
-    assert.equal(result.submission, expected.submission);
-    assert.equal(result.candidate, expected.submission);
-    assert.deepEqual(result.ledger, expected.ledger);
-    assert.equal(result.finishReason, expected.finishReason);
-    assert.equal(result.truncatedCalls, expected.truncatedCalls);
-    assert.equal(result.nCalls, expected.nCalls);
-    assert.equal(result.statusClass, expected.benchmarkStatus);
-    assert.equal(result.rounds, 0);
-    assert.equal(result.verification, null);
-    assert.equal(result.reason, "single");
-    assert.deepEqual(checkpoints.map(({ phase }) => phase), ["init", "single", "complete"]);
-    assert.deepEqual(checkpoints.at(-1)?.ledger, expected.ledger);
-  });
-}
+// The single baseline's cases run through pi-standard, from the paper's settings file (tests/paper-parity-pi.test.ts).
 
 test("uses the upstream section, bullet, worker-code and grader extraction rules", () => {
   assert.deepEqual(
@@ -285,6 +187,24 @@ test("uses the upstream section, bullet, worker-code and grader extraction rules
   const response = "<think>```\nignored\n```</think>\n```python\nfirst\n```\n```Python\n last \n```";
   assert.equal(extractPython(response), "first");
   assert.equal(extractSubmission(response), " last ");
+});
+
+test("crop slices by code point like a Python slice, and a slice at either end of a large text never walks all of it", () => {
+  const python = (text: string, start: number, end?: number) => [...text].slice(start, end).join("");
+  const texts = ["", "abc", "a\u{1F600}b\u{1F601}", "\ud800x\udc00\ud83d\ude00\ud83d", "\udc00\ud800\udc00\ud800"];
+  const bounds = [-9, -4, -3, -2, -1, 0, 1, 2, 3, 4, 9];
+  for (const text of texts) for (const start of bounds) {
+    assert.equal(crop(text, start), python(text, start), JSON.stringify([text, start]));
+    for (const end of bounds) assert.equal(crop(text, start, end), python(text, start, end), JSON.stringify([text, start, end]));
+  }
+  // A check's kept output can be 16 MiB; the paper's feedback takes 400 characters from its end.
+  const large = "\u{1F600}" + "x".repeat(16 * 1024 * 1024) + "\u{1F601}".repeat(400);
+  const started = performance.now();
+  for (let round = 0; round < 20; round += 1) {
+    assert.equal(crop(large, -400), "\u{1F601}".repeat(400));
+    assert.equal(crop(large, 0, 3), "\u{1F600}xx");
+  }
+  assert.ok(performance.now() - started < 200, `20 crops of a large text took ${performance.now() - started} ms`);
 });
 
 test("cancellation raised during a role call prevents any later loop effects", async () => {

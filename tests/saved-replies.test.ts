@@ -22,18 +22,18 @@ function sessions(events: readonly Event[]): { role: string; receipts: Event[] }
 test("every role session in a pi-gvs5h run has its reply saved, untrimmed, at the path its receipt records", async () => {
   // Untrimmed on purpose: surrounding whitespace must survive in the saved file.
   const replies = {
-    planner: `${JSON.stringify({ plan: "Set it", tasks: ["Set value=GOOD"] })}\n`,
-    brainstormer: `  ${JSON.stringify({ notes: "One file." })}`,
-    manager: JSON.stringify({ action: "continue", next: "Set value=GOOD", tasks: ["Set value=GOOD"] }),
-    worker: `${JSON.stringify({ notes: "Set.", summary: "Set value=GOOD" })}\n\n`,
-    done: JSON.stringify({ action: "done", next: "", tasks: [] }),
+    plan: "### PLAN\nSet it.\n### TASKS\n- Set value=GOOD\n",
+    ideation: "  ### NOTES\n- **Value:** one file\n### NEXT\n- Set value=GOOD",
+    manage: "### STATUS\ncontinue\n### NEXT\nSet value=GOOD\n### TASKS\n- [todo] Set value=GOOD",
+    worker: "### CODE\n```python\nprint(1)\n```\n### NOTES\n- **Value:** set\n### NEXT\nnone\n### STATUS\nsolved\n\n",
+    done: "### STATUS\ndone\n### NEXT\n\n### TASKS\n- [done] Set value=GOOD",
   };
-  const run = await fixture.run("pi-gvs5h", {}, [say(replies.planner), say(replies.brainstormer), say(replies.manager),
+  const run = await fixture.run("pi-gvs5h", {}, [say(replies.plan), say(replies.ideation), say(replies.manage),
     write("value=GOOD\n"), say(replies.worker), say(replies.done)]);
   assert.equal(run.summary.termination, "manager_done_unverified", JSON.stringify(run.summary));
   const roles = sessions(run.events);
-  assert.deepEqual(roles.map(({ role }) => role), ["planner", "brainstormer", "manager", "worker:1", "manager"]);
-  const expected = [replies.planner, replies.brainstormer, replies.manager, replies.worker, replies.done];
+  assert.deepEqual(roles.map(({ role }) => role), ["primary_plan", "ideation", "primary_manage", "worker:1", "primary_manage"]);
+  const expected = [replies.plan, replies.ideation, replies.manage, replies.worker, replies.done];
   for (const [index, { role, receipts }] of roles.entries()) {
     const final = receipts.at(-1)!;
     assert.equal(typeof final.replyPath, "string", `${role} has a replyPath`);
@@ -47,13 +47,14 @@ test("every role session in a pi-gvs5h run has its reply saved, untrimmed, at th
   assert.equal(worker.receipts.length, 2);
   assert.equal("replyPath" in worker.receipts[0]!, false);
   assert.equal(worker.receipts[1]!.replyPath, "replies/000004-worker%3A1.txt");
-  assert.deepEqual((await readdir(join(run.result.directory, "replies"))).sort(), ["000001-planner.txt", "000002-brainstormer.txt",
-    "000003-manager.txt", "000004-worker%3A1.txt", "000005-manager.txt"]);
+  assert.deepEqual((await readdir(join(run.result.directory, "replies"))).sort(), ["000001-primary_plan.txt", "000002-ideation.txt",
+    "000003-primary_manage.txt", "000004-worker%3A1.txt", "000005-primary_manage.txt"]);
 });
 
 test("a model protocol error's replySha256 is the SHA-256 of the saved reply, trimmed", async () => {
   const reply = "  I will not answer in JSON.\n";
-  const run = await fixture.run("pi-gvs5h", {}, [say(reply)]);
+  // pi-task-driven's roles reply in JSON, so its planner's prose is a protocol error.
+  const run = await fixture.run("pi-task-driven", {}, [say(reply)]);
   assert.equal(run.summary.termination, "protocol_error", JSON.stringify(run.summary));
   const [error] = run.of("model_protocol_error");
   assert.ok(error);

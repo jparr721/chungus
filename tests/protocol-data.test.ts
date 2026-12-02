@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
-import { fill, protocol } from "../src/reference/protocol.ts";
+import { fill, protocol } from "../src/gvs5h/protocol.ts";
 
-const reference = new URL("../src/reference/", import.meta.url);
+const gvs5h = new URL("../src/gvs5h/", import.meta.url);
 
-/** Every src/reference/*.ts file, with concatenated literals joined ("a " + "b" reads "a b") and \x60 read as a backtick. */
+/** Every src/gvs5h/*.ts file, with concatenated literals joined ("a " + "b" reads "a b") and \x60 read as a backtick. */
 async function code(): Promise<string> {
-  const names = (await readdir(reference)).filter((name) => name.endsWith(".ts"));
-  const raw = (await Promise.all(names.map((name) => readFile(new URL(name, reference), "utf8")))).join("\n");
+  const names = (await readdir(gvs5h)).filter((name) => name.endsWith(".ts"));
+  const raw = (await Promise.all(names.map((name) => readFile(new URL(name, gvs5h), "utf8")))).join("\n");
   return raw.replace(/["'`]\s*\+\s*["'`]/g, "").replace(/\\x60/g, "`");
 }
 
@@ -51,7 +51,7 @@ test("fill inserts values verbatim in one pass and refuses a placeholder without
 
 test("the paper's per-role temperatures and limits", () => {
   assert.deepEqual(Object.fromEntries(Object.entries(protocol.roles).map(([role, { temperature }]) => [role, temperature])),
-    { single: 0.2, primary_plan: 0.3, ideation: 0.4, primary_manage: 0.2, worker: 0.2, finalize: 0.2, cutoff_summary: 0.2 });
-  assert.deepEqual(Object.entries(protocol.roles).flatMap(([role, { writes }]) => writes ? [role] : []), ["single", "worker", "finalize"]);
+    { primary_plan: 0.3, ideation: 0.4, primary_manage: 0.2, worker: 0.2, finalize: 0.2, cutoff_summary: 0.2 });
+  assert.deepEqual(Object.entries(protocol.roles).flatMap(([role, { writes }]) => writes ? [role] : []), ["worker", "finalize"]);
   assert.deepEqual(protocol.feedback.crop, { input: 600, expected: 400, got: 400 });
 });
