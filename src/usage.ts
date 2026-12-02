@@ -18,6 +18,30 @@ export interface UsageMetric {
   readonly unknown: number;
 }
 
+/** USD per million tokens, the unit of Pi's model catalog. */
+export interface PriceRates {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+}
+
+/** Where a receipt's cost comes from: the provider's own bill, a price given in settings, or Pi's model
+ * catalog. A model whose catalog lists no price (zero or missing) and has no price in settings is never
+ * treated as free: its tokens are recorded and its cost is unknown. */
+export const priceSources = ["provider", "settings", "catalog", "catalog lists no price"] as const;
+export type PriceSource = typeof priceSources[number];
+
+/** Each token category at its rate. Unknown (null) if any category was not measured: a price is applied
+ * to measured tokens only, never to a guess. */
+export function priceTokens(tokens: Readonly<Record<"inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens", number | null>>,
+  rates: PriceRates): number | null {
+  const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = tokens;
+  if (inputTokens === null || outputTokens === null || cacheReadTokens === null || cacheWriteTokens === null) return null;
+  return (inputTokens * rates.input + outputTokens * rates.output + cacheReadTokens * rates.cacheRead +
+    cacheWriteTokens * rates.cacheWrite) / 1e6;
+}
+
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
@@ -32,7 +56,8 @@ export function normalizeUsage(value: unknown) {
   const parts = [tokens.inputTokens, tokens.outputTokens, tokens.cacheReadTokens, tokens.cacheWriteTokens];
   if (tokens.totalTokens === null && parts.every(part => part !== null))
     tokens.totalTokens = parts.reduce<number>((sum, part) => sum + (part ?? 0), 0);
-  return { tokens, billedUsd: measurement(usage?.billedUsd), estimatedUsd: measurement(usage?.estimatedUsd) };
+  const priceSource = priceSources.find(source => source === usage?.priceSource) ?? null;
+  return { tokens, billedUsd: measurement(usage?.billedUsd), estimatedUsd: measurement(usage?.estimatedUsd), priceSource };
 }
 
 function observedText(value: unknown): string | null {
@@ -83,6 +108,9 @@ export function accountInferenceEvents(events: readonly unknown[]) {
   const tokens = Object.fromEntries(tokenMetrics.map(key => [key, { known: 0, unknown: 0 }])) as Record<TokenMetric, { known: number; unknown: number }>;
   let billedSubtotalUsd = 0, estimatedSubtotalUsd = 0, billedCalls = 0, estimatedCalls = 0, unknownCostReceipts = 0;
   let decisionCallsStarted = 0, unknownRoleCalls = 0, decisionCostUsd: number | null = 0;
+  // Settled receipts by where their cost comes from; "unrecorded" receipts predate price sources or have no usage.
+  const priceSourceCounts = Object.fromEntries([...priceSources, "unrecorded"].map(source => [source, 0])) as
+    Record<PriceSource | "unrecorded", number>;
   const byRole = new Map<string, { started: number; settled: number; failed: number }>();
   for (const [id, startRole] of starts) {
     const receipt = receipts.get(id);
@@ -99,6 +127,7 @@ export function accountInferenceEvents(events: readonly unknown[]) {
       decisionCostUsd = cost === null || decisionCostUsd === null ? null : decisionCostUsd + cost;
     }
     if (!receipt) continue;
+    priceSourceCounts[receipt.priceSource ?? "unrecorded"]++;
     if (receipt.billedUsd !== null) { billedCalls++; billedSubtotalUsd += receipt.billedUsd; }
     else if (receipt.estimatedUsd !== null) { estimatedCalls++; estimatedSubtotalUsd += receipt.estimatedUsd; }
     else unknownCostReceipts++;
@@ -112,5 +141,5 @@ export function accountInferenceEvents(events: readonly unknown[]) {
     unresolved: starts.size - receipts.size, byRole: Object.fromEntries(byRole) };
   return { dispatches, callsStarted: starts.size, callsSettled: receipts.size, callsPending: starts.size - receipts.size,
     tokens, billedSubtotalUsd, estimatedSubtotalUsd, billedCalls, estimatedCalls, unknownCostReceipts,
-    decisionCallsStarted, unknownRoleCalls, decisionCostUsd, role, state, runEnded, runEndValid, elapsedMs };
+    priceSources: priceSourceCounts, decisionCallsStarted, unknownRoleCalls, decisionCostUsd, role, state, runEnded, runEndValid, elapsedMs };
 }

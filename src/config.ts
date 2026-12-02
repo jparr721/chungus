@@ -49,6 +49,10 @@ export interface DecisionPolicy {
    * that request once with these headers added to `headers` (for example a provider's long-context opt-in).
    * Unset: that rejection is a provider failure. */
   readonly overflowRetryHeaders?: Readonly<Record<string, string>>;
+  /** The decision model's price in USD per million tokens (Pi's catalog unit), used instead of the catalog's.
+   * All four rates are required; none is assumed. Unset, and with no price in the catalog, the model's
+   * receipts report tokens with an unknown cost ("catalog lists no price"). */
+  readonly price?: { readonly input: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number };
 }
 
 export interface SchedulerPolicy {
@@ -228,7 +232,7 @@ function parseResearch(input: unknown): ResearchPolicy {
     entryRouting: boolean(s.entryRouting ?? defaultScheduler.entryRouting, "scheduler.entryRouting"),
     effort: choice(s.effort ?? defaultScheduler.effort, "scheduler.effort", ["fixed", "decision"]), effortLevels,
   };
-  const d = keys(row.decision ?? {}, "research.decision", ["mode", "model", "maxCalls", "threshold", "headers", "overflowRetryHeaders"]);
+  const d = keys(row.decision ?? {}, "research.decision", ["mode", "model", "maxCalls", "threshold", "headers", "overflowRetryHeaders", "price"]);
   const mode = choice(d.mode ?? "disabled", "decision.mode", ["disabled", "heuristic", "native-classifier", "chat-json"]);
   // Request headers are an RFC 9110 token name and a single-line value.
   const headerSet = (value: unknown, label: string) => Object.fromEntries(Object.entries(record(value, label)).map(([name, text]) => {
@@ -236,15 +240,22 @@ function parseResearch(input: unknown): ResearchPolicy {
     if (typeof text !== "string" || /[\0\r\n]/.test(text)) throw new Error(`${label}.${name} must be a single-line string`);
     return [name, text];
   }));
+  const priceRates = (value: unknown, label: string) => {
+    const rates = keys(value, label, ["input", "output", "cacheRead", "cacheWrite"]);
+    const rate = (name: "input" | "output" | "cacheRead" | "cacheWrite") => number(rates[name], `${label}.${name}`, 0, Number.MAX_SAFE_INTEGER);
+    return { input: rate("input"), output: rate("output"), cacheRead: rate("cacheRead"), cacheWrite: rate("cacheWrite") };
+  };
   const decision: DecisionPolicy = { mode,
     ...(d.maxCalls === undefined ? {} : { maxCalls: integer(d.maxCalls, "decision.maxCalls", 0, Number.MAX_SAFE_INTEGER) }),
     threshold: number(d.threshold ?? 0.5, "decision.threshold", 0, 1),
     ...(d.model === undefined ? {} : { model: parseModel(d.model, "decision.model") }),
     ...(d.headers === undefined ? {} : { headers: headerSet(d.headers, "decision.headers") }),
-    ...(d.overflowRetryHeaders === undefined ? {} : { overflowRetryHeaders: headerSet(d.overflowRetryHeaders, "decision.overflowRetryHeaders") }) };
+    ...(d.overflowRetryHeaders === undefined ? {} : { overflowRetryHeaders: headerSet(d.overflowRetryHeaders, "decision.overflowRetryHeaders") }),
+    ...(d.price === undefined ? {} : { price: priceRates(d.price, "decision.price") }) };
   if ((mode === "native-classifier" || mode === "chat-json") && !decision.model) throw new Error("Model-backed decisions require decision.model");
   if (mode === "native-classifier" && decision.model?.thinkingLevel !== undefined) throw new Error("A native classifier does not accept a thinking level");
-  if (decision.headers && mode !== "native-classifier" && mode !== "chat-json") throw new Error("decision.headers requires a model-backed decision mode");
+  if ((decision.headers || decision.price) && mode !== "native-classifier" && mode !== "chat-json")
+    throw new Error("decision.headers and decision.price require a model-backed decision mode");
   if (decision.overflowRetryHeaders && mode !== "native-classifier") throw new Error("decision.overflowRetryHeaders applies only to a native classifier");
   const c = row.context === undefined ? undefined : keys(row.context, "research.context", ["selection", "maxChars", "compaction",
     "observationChars", "recentObservations", "retrieve", "retrievalLimit", "minScore"]);
