@@ -6,8 +6,8 @@ import type { RunHandle } from "../src/run.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import { cancelRun, inspectRun, readStatus } from "../src/storage/runs.ts";
 import { BENCHMARK_SETTINGS_FILE, benchmarkSettingsFile, decisionModelsOf, describeHarborBenchmark, frozenKeys, inspectSweRebenchInventory,
-  isVersionLabel, resolveHarborSelection, resumeNativeHarborBenchmark, startNativeHarborBenchmark, startSweRebenchControls } from "./native-benchmark.ts";
-import type { SweRebenchControlHandle, HarborBenchmarkHandle } from "./native-benchmark.ts";
+  isVersionLabel, resolveHarborSelection, resumeNativeHarborBenchmark, startNativeHarborBenchmark } from "./native-benchmark.ts";
+import type { HarborBenchmarkHandle } from "./native-benchmark.ts";
 import { reviewSweRebenchDirectory } from "../research/round2/benchmark/swe-rebench-review.ts";
 
 function wordsOf(input: string): string[] {
@@ -27,7 +27,6 @@ function argumentsOf(input: string): { args: string[]; task?: string } {
 }
 
 export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebench?: typeof inspectSweRebenchInventory;
-  startControls?: typeof startSweRebenchControls;
   startBenchmarkFull?: typeof startNativeHarborBenchmark;
   startBenchmarkResume?: typeof resumeNativeHarborBenchmark;
   describeBenchmark?: typeof describeHarborBenchmark;
@@ -35,10 +34,8 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
   const describeBenchmark = dependencies.describeBenchmark ?? describeHarborBenchmark;
   let active: RunHandle | undefined;
   let recent: RunHandle | undefined;
-  let activeControls: SweRebenchControlHandle | undefined;
   let activeDiagnostic: HarborBenchmarkHandle | undefined;
   let recentDiagnostic: { directory: string; stage: string; report?: string } | undefined;
-  let recentControls: { directory: string; stage: string } | undefined;
   let starting = false;
   let shutdown = false;
 
@@ -107,7 +104,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
   async function trackHarborRun(ctx: ExtensionCommandContext, view: { stage: string; status: string; hint: string; kind: string;
     finished: (report: string) => string; failed: string }, start: (onStage: (line: string) => void) => Promise<HarborBenchmarkHandle>) {
     clearBenchmarkView(ctx.ui);
-    recent = undefined; recentControls = undefined;
+    recent = undefined;
     const state: NonNullable<typeof recentDiagnostic> = { directory: "", stage: view.stage };
     recentDiagnostic = state;
     const refresh = () => {
@@ -142,11 +139,12 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
     return describeBenchmark(benchmarkSettingsFile(ctx.cwd, values.settings));
   }
 
-  /** Every task × every setup in the benchmark settings × attempts, all with the model selected in Pi. */
-  async function startFullBenchmark(args: string, ctx: ExtensionCommandContext) {
+  /** Every task × every setup in the benchmark settings × attempts, all with the model selected in Pi. With
+   * `controlsOnly`, the run is prepared and only its no-model controls run; resume continues it with the paid trials. */
+  async function startFullBenchmark(args: string, ctx: ExtensionCommandContext, { controlsOnly }: { controlsOnly?: true } = {}) {
     const chosen = selectedModel(ctx);
     if (!chosen) return;
-    const usage = "Use /chungus benchmark swe-rebench full [--settings FILE] [--parallel N] [--version LABEL]. " +
+    const usage = `Use /chungus benchmark ${controlsOnly ? "controls" : "full"} [--settings FILE] [--parallel N] [--version LABEL]. ` +
       `The benchmark settings file (default ${BENCHMARK_SETTINGS_FILE} in Pi's folder, if there is one; otherwise the runner's defaults) ` +
       "says what runs; --parallel overrides its trials at a time.";
     await launching(ctx, "Harbor benchmark failed to start", async () => {
@@ -163,22 +161,33 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
       const settings = benchmarkSettingsFile(ctx.cwd, values.settings);
       const described = await describeBenchmark(settings);
       // Keys come from Pi's own logins for the selected provider, plus a decision model's provider only when a setup
-      // uses one. They reach only the paid phase.
-      const selection = await resolveHarborSelection(ctx.modelRegistry, chosen.model, chosen.thinking, decisionModelsOf(described));
+      // uses one. They reach only the paid phase, so the controls alone fetch none.
+      const selection = await resolveHarborSelection(ctx.modelRegistry, chosen.model, chosen.thinking, decisionModelsOf(described),
+        { keys: !controlsOnly });
       const decisions = selection.decisionModels.length
         ? ` · decision model ${selection.decisionModels.map(model => `${model.provider}/${model.id}`).join(", ")}` : "";
-      await trackHarborRun(ctx, { stage: "Preparing the full benchmark (no model calls)", status: `Chungus · SWE-rebench benchmark ${version}`,
-        hint: "Every setup on the same tasks · use /chungus-cancel to stop.", kind: "swe-rebench-benchmark",
-        finished: report => `Benchmark finished. Report: ${report}`, failed: "Harbor benchmark failed" },
+      const header = `Model: ${selection.model} · ${selection.thinking}${decisions}\nVersion: ${version}\n` +
+        `Settings: ${described.settings}\nRelease: ${described.release}\n`;
+      await trackHarborRun(ctx, { stage: controlsOnly ? "Preparing the benchmark controls (no model calls)" : "Preparing the full benchmark (no model calls)",
+        status: `Chungus · benchmark ${controlsOnly ? "controls " : ""}${version}`,
+        hint: controlsOnly ? "No model calls · use /chungus-cancel to stop." : "Every setup on the same tasks · use /chungus-cancel to stop.",
+        kind: controlsOnly ? "benchmark-controls" : "benchmark",
+        finished: report => controlsOnly ? `Controls finished. Results: ${report}. Resume continues this run with paid trials.`
+          : `Benchmark finished. Report: ${report}`,
+        failed: "Harbor benchmark failed" },
       async onStage => (dependencies.startBenchmarkFull ?? startNativeHarborBenchmark)({ ...(settings === undefined ? {} : { settings }),
         runs: described.runs, version, ...(parallel === undefined ? {} : { parallel }), selection, onStage,
-        confirm: async plan => !shutdown && await ctx.ui.confirm("Run the full SWE-rebench benchmark?",
-          `Model: ${selection.model} · ${selection.thinking}${decisions}\nVersion: ${version}\n` +
-          `Settings: ${described.settings}\nRelease: ${described.release}\nSetups: ${described.setups.map(setup => setup.id).join(", ")}\n` +
-          `${plan.tasks} tasks × ${plan.setups} setups × ${plan.attempts} attempts = ${plan.trials} trials, ${plan.parallel} at a time.\n` +
-          `First, ${plan.tasks * 2} official no-model controls run (the untouched checkout and the reference fix of each task); ` +
-          "tasks that fail them are left out, so the paid count can only be lower. " +
-          "There is no turn, time or dollar limit; each trial runs until it finishes. Proceed only with provider spending approval.") }));
+        ...(controlsOnly ? { controlsOnly } : {}),
+        confirm: async plan => !shutdown && (controlsOnly
+          ? await ctx.ui.confirm("Run the official no-model controls?", header +
+            `${plan.tasks} tasks × 2 controls = ${plan.tasks * 2} no-model trials, ${plan.parallel} at a time.\n` +
+            "Resume continues this run with paid trials.")
+          : await ctx.ui.confirm("Run the full benchmark?", header +
+            `Setups: ${described.setups.map(setup => setup.id).join(", ")}\n` +
+            `${plan.tasks} tasks × ${plan.setups} setups × ${plan.attempts} attempts = ${plan.trials} trials, ${plan.parallel} at a time.\n` +
+            `First, ${plan.tasks * 2} official no-model controls run (the untouched checkout and the reference fix of each task); ` +
+            "tasks that fail them are left out, so the paid count can only be lower. " +
+            "There is no turn, time or dollar limit; each trial runs until it finishes. Proceed only with provider spending approval.")) }));
     });
   }
 
@@ -190,65 +199,27 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
         strict: true, allowPositionals: true });
       const parallel = values.parallel === undefined ? undefined : Number(values.parallel);
       if (positionals.length > 1 || (parallel !== undefined && (!Number.isSafeInteger(parallel) || parallel < 1)))
-        throw new Error("Use /chungus benchmark swe-rebench resume [DIR | --settings FILE] [--parallel N]");
+        throw new Error("Use /chungus benchmark resume [DIR | --settings FILE] [--parallel N]");
       const directory = positionals[0] === undefined ? undefined : resolve(ctx.cwd, positionals[0]);
       // Without a run folder, look for the latest run in the folder the benchmark settings create runs in.
       const runs = directory === undefined ? (await describeBenchmark(benchmarkSettingsFile(ctx.cwd, values.settings))).runs : undefined;
       await trackHarborRun(ctx, { stage: "Checking the benchmark for resumption (no model calls)",
-        status: "Chungus · SWE-rebench benchmark", hint: "Use /chungus-cancel to stop.", kind: "swe-rebench-benchmark",
+        status: "Chungus · benchmark", hint: "Use /chungus-cancel to stop.", kind: "benchmark",
         finished: report => `Benchmark finished. Report: ${report}`, failed: "Harbor benchmark failed" },
       onStage => (dependencies.startBenchmarkResume ?? resumeNativeHarborBenchmark)({ directory, ...(runs === undefined ? {} : { runs }),
         parallel, onStage, selected: { model: `${chosen.model.provider}/${chosen.model.id}`, thinking: chosen.thinking },
         keys: plan => frozenKeys(ctx.modelRegistry, plan),
-        confirm: async plan => !shutdown && await ctx.ui.confirm("Resume the SWE-rebench benchmark?",
+        confirm: async plan => !shutdown && await ctx.ui.confirm("Resume the benchmark?",
           `Model: ${plan.model} · ${plan.thinking}\nVersion: ${plan.version}\n${plan.controlsPending ? "Finish the no-model controls, then run up to " : ""}${plan.remaining} remaining trials, ${plan.parallel} at a time. Proceed only with provider spending approval.`) }));
     });
   }
 
   async function startBenchmark(raw: string, ctx: ExtensionCommandContext) {
-    if (active || activeControls || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
-    if (/^swe-rebench full(?:\s|$)/.test(raw.trim())) return startFullBenchmark(raw.trim().slice("swe-rebench full".length), ctx);
-    if (/^swe-rebench resume(?:\s|$)/.test(raw.trim())) return resumeFullBenchmark(raw.trim().slice("swe-rebench resume".length), ctx);
-    if (/^swe-rebench controls(?:\s|$)/.test(raw.trim())) {
-      if (!ctx.hasUI) { ctx.ui.notify("Start Harbor controls from interactive Pi.", "warning"); return; }
-      starting = true;
-      try {
-        const described = await describeSettings(raw.trim().slice("swe-rebench controls".length), ctx);
-        if (!await ctx.ui.confirm("Validate the official SWE-rebench graders?",
-          `Release: ${described.release}\n` +
-          "Every task in the control cohort × two official Harbor controls (untouched base and reference solution). " +
-          "No paid model calls. Docker may pull the pinned task images; execution is network-disabled. " +
-          "The downloaded release is unchanged. These controls are not model benchmark results.") || shutdown) return;
-        clearBenchmarkView(ctx.ui);
-        recent = undefined; recentDiagnostic = undefined;
-        const state = { directory: "", stage: "Preparing network-disabled Harbor controls (no inference)" };
-        recentControls = state;
-        function refresh() {
-          if (shutdown) return;
-          ctx.ui.setStatus("chungus-benchmark", "Chungus · Harbor controls");
-          ctx.ui.setWidget("chungus-benchmark", [state.stage, "No inference. Use /chungus-cancel to stop."]);
-        }
-        refresh();
-        const handle = (dependencies.startControls ?? startSweRebenchControls)({ release: described.release, runs: described.runs,
-          onStage(line) { state.stage = line; refresh(); } });
-        state.directory = handle.directory;
-        activeControls = handle;
-        void handle.result.then(({ audit, cancelled, interrupted }) => {
-          const expected = audit.tasks.reduce((sum, task) => sum + task.checks.length, 0);
-          state.stage = `${audit.validTasks}/${audit.controlTasks} tasks passed both controls; ${audit.receipts}/${expected} native receipts. ` +
-            (interrupted ? "Partial control run; " : "") + "No inference started.";
-          if (!shutdown) ctx.ui.notify(`${state.stage}\nAudit: ${join(handle.directory, "control-audit.json")}`, cancelled || interrupted ? "warning" : "info");
-        }, error => {
-          state.stage = error instanceof Error ? error.message : "Harbor controls failed";
-          if (!shutdown) ctx.ui.notify(`${state.stage}\nArtifacts: ${handle.directory}`, "warning");
-        }).finally(() => {
-          if (activeControls === handle) activeControls = undefined;
-          if (!shutdown) clearBenchmarkView(ctx.ui);
-        }).catch(() => {});
-      } catch (error) { if (!shutdown) ctx.ui.notify(error instanceof Error ? error.message : "Harbor controls failed", "error"); }
-      finally { starting = false; }
-      return;
-    }
+    if (active || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
+    const [word = "", rest = ""] = raw.trim().split(/\s+(.*)/s);
+    if (word === "full") return startFullBenchmark(rest, ctx);
+    if (word === "controls") return startFullBenchmark(rest, ctx, { controlsOnly: true });
+    if (word === "resume") return resumeFullBenchmark(rest, ctx);
     if (raw.trim() === "swe-rebench" || raw.trim().startsWith("swe-rebench --")) {
       if (!ctx.hasUI || !ctx.model) { ctx.ui.notify("Select the study model in Pi first.", "warning"); return; }
       const model = ctx.model;
@@ -286,7 +257,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
       } finally { starting = false; }
       return;
     }
-    ctx.ui.notify("Use /chungus benchmark swe-rebench full for the full benchmark (set tasks in the benchmark settings to run a single task), swe-rebench resume to continue a cancelled benchmark, swe-rebench controls for no-model controls, or swe-rebench for readiness.", "info");
+    ctx.ui.notify("Use /chungus benchmark full|controls|resume|review [--settings FILE]. The settings file says which benchmark runs.", "info");
   }
 
   pi.registerCommand("chungus", {
@@ -294,10 +265,10 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
     async handler(raw, ctx) {
       const text = raw.trim();
       if (/^benchmark(?:\s|$)/.test(text)) return startBenchmark(text.slice("benchmark".length), ctx);
-      if (active || activeControls || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
+      if (active || activeDiagnostic || starting) { ctx.ui.notify("A Chungus run is already active", "warning"); return; }
       if (!raw.trim()) {
-        ctx.ui.notify("For the full SWE-rebench benchmark, run /chungus benchmark swe-rebench full.\n" +
-          "To continue a cancelled benchmark, run /chungus benchmark swe-rebench resume [DIR].\n" +
+        ctx.ui.notify("For a benchmark, run /chungus benchmark full [--settings FILE]; the settings file says which benchmark runs.\n" +
+          "For only its no-model controls, run /chungus benchmark controls; to continue either, run /chungus benchmark resume [DIR].\n" +
           "For the readiness review, run /chungus benchmark swe-rebench.\n" +
           "For a repository task, run /chungus TASK, or /chungus --mode MODE --config FILE -- TASK.\n" +
           "Without a settings file (--config, $CHUNGUS_CONFIG or .chungus.json) Chungus may edit any file and runs no checks.\n" +
@@ -310,7 +281,7 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
         const handle = await startChungus(args, { cwd: ctx.cwd, task,
           pi: ctx.model ? createPiSession(ctx.modelRegistry, ctx.model, ctx.thinkingLevel ?? pi.getThinkingLevel()) : undefined });
         if (shutdown) handle.cancel();
-        else { recentControls = undefined; recentDiagnostic = undefined; attach(handle, ctx); }
+        else { recentDiagnostic = undefined; attach(handle, ctx); }
       } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : "Chungus failed to start", "error"); }
       finally { starting = false; }
     },
@@ -318,19 +289,16 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
   pi.registerCommand("chungus-benchmark", { description: "Run, resume or review a benchmark", handler: startBenchmark });
   pi.registerCommand("chungus-status", { description: "Show Chungus progress", handler: (raw, ctx) => display(ctx, async () => {
     if (!raw.trim() && recentDiagnostic) return recentDiagnostic;
-    if (!raw.trim() && recentControls) return recentControls;
     const { id, output } = await resolveRun(raw, ctx);
     return readStatus(output, id);
   }) });
   pi.registerCommand("chungus-inspect", { description: "Show Chungus ledger and outcome", handler: (raw, ctx) => display(ctx, async () => {
     if (!raw.trim() && recentDiagnostic) return recentDiagnostic;
-    if (!raw.trim() && recentControls) return recentControls;
     const { id, output } = await resolveRun(raw, ctx);
     return inspectRun(output, id);
   }) });
   pi.registerCommand("chungus-cancel", { description: "Cancel a Chungus run", handler: (raw, ctx) => display(ctx, async () => {
     if (!raw.trim() && activeDiagnostic) { activeDiagnostic.cancel(); return "Cancelling the Harbor benchmark; settled receipts will be retained."; }
-    if (!raw.trim() && activeControls) { activeControls.cancel(); return "Cancelling Harbor controls; settled receipts will be retained."; }
     const { id, output } = await resolveRun(raw, ctx);
     if (active?.id === id && active.output === output) active.cancel();
     return cancelRun(output, id);
@@ -339,10 +307,8 @@ export default function chungus(pi: ExtensionAPI, dependencies: { inspectSweRebe
     shutdown = true;
     const handle = active;
     handle?.cancel();
-    const controls = activeControls;
-    controls?.cancel();
     const diagnostic = activeDiagnostic;
     diagnostic?.cancel();
-    await Promise.all([handle?.result.catch(() => {}), controls?.result.catch(() => {}), diagnostic?.result.catch(() => {})]);
+    await Promise.all([handle?.result.catch(() => {}), diagnostic?.result.catch(() => {})]);
   });
 }

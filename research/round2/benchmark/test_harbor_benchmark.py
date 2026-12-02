@@ -12,11 +12,14 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from harbor.models.task.task import Task
+
 import harbor_benchmark
-from harbor_benchmark import (TrialsNotRun, control_config, derived_package, prepare, run_trials, summarize, trial_config,
-                              trial_row, work_items)
-from inspect_swe_rebench import Task, sha, tree_digest
+from harbor_benchmark import (TrialsNotRun, control_config, prepare, run_trials, summarize, trial_config, trial_row,
+                              work_items)
 from outcomes import harbor_grade
+from release_files import sha, tree_digest
+from swe_rebench import derived_package
 
 SECRET = "sk-fixture-never-written"
 TASK_TOML = """schema_version = "1.3"
@@ -182,6 +185,35 @@ class RunTrialsTest(unittest.TestCase):
                             "a trial that never starts keeps its folder")
         self.assertEqual(finished, ["item-0"])
         self.assertEqual(skipped, ["item-1", "item-2"], "the later trials stay pending for resume")
+
+
+class FingerprintTest(unittest.TestCase):
+    def test_the_fingerprint_covers_every_built_file_and_every_runner_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("dist/src/cli.js", "dist/src/gvs5h/protocol.json", "package.json", "bun.lock"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(name)
+            before = harbor_benchmark.implementation_identity(root)
+            for hidden in ("dist/src/.DS_Store", "dist/src/.cache/cli.js"):
+                (root / hidden).parent.mkdir(parents=True, exist_ok=True)
+                (root / hidden).write_text("hidden")
+            self.assertEqual(harbor_benchmark.implementation_identity(root), before, "hidden files do not count")
+            (root / "dist/src/gvs5h/protocol.json").write_text("changed")
+            self.assertNotEqual(harbor_benchmark.implementation_identity(root), before, "built data files count")
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Path(directory)
+            for name in ("harbor_benchmark.py", "swe_rebench.py", "test_harbor_benchmark.py", "._swe_rebench.py", "notes.md"):
+                (runner / name).write_text(name)
+            with mock.patch.object(harbor_benchmark, "BENCHMARK", runner):
+                self.assertEqual(harbor_benchmark.runner_sources(), [runner / "harbor_benchmark.py", runner / "swe_rebench.py"])
+        self.assertEqual([p.name for p in harbor_benchmark.runner_sources() if "controls" in p.name], [], "one controls runner")
+
+    def test_tree_digest_has_no_size_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            big = Path(directory) / "big"
+            big.write_bytes(b"x" * (5 * 1024 * 1024))
+            self.assertEqual(len(tree_digest(Path(directory))), 64)
 
 
 class DerivedPackageTest(unittest.TestCase):

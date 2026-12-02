@@ -44,18 +44,15 @@ from harbor.trial.trial import Trial
 from benchmark_settings import HOST as HOST_PATTERN, MODEL as MODEL_PATTERN, load_settings, resolve_setups
 from benchmark_usage import chungus_calls, chungus_decisions, pi_calls, trial_usage
 from harbor_agent import chungus_argv, package_versions
-from inspect_swe_rebench import Task, read_regular, sha, tree_digest
 from outcomes import OUTCOMES, FINISHED_STATES, control_reward, harbor_grade, outcome
-from run_swe_rebench_controls import load_scope, materialize_control, require_docker, validate_source
+from release_files import read_regular, sha, tree_digest
+from swe_rebench import derived_package, load_scope, validate_source
 
 ROOT = Path(__file__).resolve().parents[3]
 BENCHMARK = ROOT / "research/round2/benchmark"
 PHASES = ("setups", "prepare", "controls", "live", "resume", "report", "cleanup")
 # Harbor agent and the name its receipts carry, for each kind of setup.
 AGENTS = {"pi": ("harbor_agent:NativePi", "pi"), "chungus": ("harbor_agent:ChungusPi", "chungus")}
-# The runner's own files; with the built Chungus package they make up the implementation a run is tied to.
-RUNNER_FILES = ("harbor_benchmark.py", "harbor_agent.py", "benchmark_settings.py", "benchmark_usage.py",
-                "inspect_swe_rebench.py", "run_swe_rebench_controls.py", "outcomes.py")
 # Why an attempt's folder was moved aside before it ran again; the suffix names the archive.
 ARCHIVES = {"interrupted": "interrupted", "provider failure": "provider-failure"}
 VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
@@ -74,45 +71,36 @@ def file_sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def hidden(path, root):
+    """A file a tool such as Finder may leave behind: some part of its path below `root` starts with a dot."""
+    return any(part.startswith(".") for part in path.relative_to(root).parts)
+
+
+def runner_sources():
+    """The runner's own source files; with the built Chungus package they are the implementation a run is tied to."""
+    return sorted(path for path in BENCHMARK.glob("*.py")
+                  if not path.name.startswith("test_") and not hidden(path, BENCHMARK))
+
+
 def implementation_identity(root):
-    """The built Chungus package, its lockfile, the runner and the installed Harbor. Resume needs the same identity."""
-    files = sorted((root / "dist/src").rglob("*.js"))
+    """Every built Chungus file, its lockfile, the runner's sources and the installed Harbor. Resume needs the same."""
     if not (root / "dist/src/cli.js").is_file():
         raise ValueError("Build Chungus first (npm run build)")
+    files = sorted(path for path in (root / "dist/src").rglob("*") if path.is_file() and not hidden(path, root / "dist/src"))
     entries = [[p.relative_to(root).as_posix(), file_sha256(p)] for p in files]
     entries += [[name, file_sha256(root / name)] for name in ("package.json", "bun.lock")]
-    entries += [[name, file_sha256(BENCHMARK / name)] for name in RUNNER_FILES]
+    entries += [[p.relative_to(BENCHMARK).as_posix(), file_sha256(p)] for p in runner_sources()]
     entries.append(["harbor", harbor_version()])
     return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
 
 
-def derived_package(release, destination, row, setup_hosts):
-    """The cohort task with its agent and verifier offline; the environment may reach only the setup hosts."""
-    package = materialize_control(release, destination, row)
-    config = package / "task.toml"
-    raw = read_regular(config)
-    for section in (b"[agent]\n", b"[verifier]\n"):
-        if raw.count(section) != 1:
-            raise ValueError("Unexpected task network configuration")
-        raw = raw.replace(section, section + b'network_mode = "no-network"\n')
-    hosts = json.dumps(list(setup_hosts)).encode()
-    raw = raw.replace(b'network_mode = "no-network"\nbuild_timeout_sec',
-                      b'network_mode = "allowlist"\nallowed_hosts = ' + hosts + b"\nbuild_timeout_sec")
-    config.write_bytes(raw)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        task = Task(package)
-        checksum = task.checksum
-    if (task.name != row["harborTaskName"] or tree_digest(package / "tests") != row["verifierSha256"]
-            or sha(read_regular(package / "instruction.md")) != row["statementSha256"]
-            or read_regular(package / "environment/Dockerfile") != read_regular(release / row["id"] / "environment/Dockerfile")
-            or task.config.agent.explicit_phase_policy().network_mode.value != "no-network"
-            or task.config.verifier.explicit_phase_policy().network_mode.value != "no-network"
-            or task.config.environment.network_mode.value != "allowlist"):
-        raise ValueError("The derived package changed the task's verification contract")
-    if sha(task.instruction.encode()) != row["instructionSha256"]:
-        raise ValueError("Harbor's instruction differs from the frozen task instruction")
-    return task, checksum
+def require_docker():
+    try:
+        subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=15)
+    except (subprocess.SubprocessError, FileNotFoundError) as exc:
+        raise RuntimeError("Docker is not accessible to the Pi process; no trials started") from exc
 
 
 def check_selection(model, thinking, allowed_hosts, key_env, decision_key_env, decision_models):
