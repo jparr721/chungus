@@ -410,7 +410,7 @@ class PrepareTest(unittest.TestCase):
                          [("q1", False, "solution.py", "tasks/q1/package")])
         values = plan["settings"]["values"]
         self.assertEqual(values["images"], {"task": "pinned"}, "a kind's own settings are recorded")
-        self.assertEqual(set(values), set(benchmark_settings.COMMON + ("images",)) - set(benchmark_settings.PI_COMMANDS_ONLY))
+        self.assertEqual(set(values), set(benchmark_settings.COMMON + ("images",)) - set(benchmark_settings.UNRECORDED))
 
     def test_a_task_filter_selects_cohort_tasks_and_refuses_unknown_ones(self):
         with tempfile.TemporaryDirectory() as directory:

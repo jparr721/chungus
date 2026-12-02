@@ -42,7 +42,7 @@ from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfi
 from harbor.models.trial.result import TrialResult
 from harbor.trial.trial import Trial
 
-from benchmark_settings import (COMMON, HOST as HOST_PATTERN, KIND_KEYS, MODEL as MODEL_PATTERN, PI_COMMANDS_ONLY,
+from benchmark_settings import (COMMON, HOST as HOST_PATTERN, KIND_KEYS, MODEL as MODEL_PATTERN, UNRECORDED,
                                 load_settings, resolve_setups)
 from benchmark_usage import chungus_calls, chungus_decisions, pi_calls, trial_usage
 from harbor_agent import chungus_argv, package_versions
@@ -188,7 +188,7 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
                                             repo="REPOSITORY", settings=None if setup["settings"] is None else "SETTINGS_FILE",
                                             output="OUTPUT")
         frozen.append(entry)
-    values = {key: loaded[key] for key in COMMON + KIND_KEYS[loaded["benchmark"]] if key not in PI_COMMANDS_ONLY}
+    values = {key: loaded[key] for key in COMMON + KIND_KEYS[loaded["benchmark"]] if key not in UNRECORDED}
     plan = {"schemaVersion": 3, "benchmark": loaded["benchmark"], "version": version, "runNamespace": uuid4().hex[:12],
             "implementationSha256": implementation, "harborVersion": harbor_version(), "piVersion": versions["pi"],
             "bunVersion": versions["bun"],
