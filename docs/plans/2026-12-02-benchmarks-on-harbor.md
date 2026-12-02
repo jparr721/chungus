@@ -1073,7 +1073,7 @@ def load(settings, fetch) -> dict
     """Check the release against its inventory and cohort; returns {"dataset", "revision", "rows", ...}.
     `fetch` allows downloads (prepare only)."""
 def package(source, row, destination, settings) -> dict
-    """Write one Harbor task folder at `destination`; return the plan's task entry."""
+    """Write one Harbor task folder at `destination`; return the plan's task entry. The runner adds `taskTreeSha256` and `package`."""
 def published(source) -> dict[str, list[str]]
     """Each cohort task's source publication dates (YYYY-MM-DD), for the readiness review (Task 6)."""
 ```
@@ -1195,7 +1195,12 @@ This review does only what the runner does not already do. The table below shows
 
 **Files:**
 - Modify: `research/round2/benchmark/harbor_benchmark.py` (`PHASES` 52; new `review`; `parser`; `run_phase`)
-- Modify: `research/round2/benchmark/benchmark_settings.py` (docstring: `cutoffs` is read by the review phase)
+- Modify: `research/round2/benchmark/benchmark_settings.py` (docstring: `cutoffs` is read by the review phase). Also remove the old readiness inputs that Task 5 left for this task (Task 5 review). Without this, Task 10's `livecodebench.json`, which has no `review` key, is refused by `load_settings`. Remove:
+  - the `review` setting from `COMMON`, from the `_apply` branch and from `harbor-benchmark.json`;
+  - the `review` and `cutoffs` fields from `describe_setups` in `harbor_benchmark.py`;
+  - the same two fields from `BenchmarkDescription` and its check in `extensions/native-benchmark.ts`;
+  - the tests that read them: `test_benchmark_settings.py`, `test_harbor_benchmark.py`, and `described()` plus the reply test in `tests/native-benchmark.test.ts`.
+  The `cutoffs` *setting* stays; the new review phase reads it from the settings in Python.
 - Delete: `research/round2/benchmark/swe-rebench-review.ts`, `tests/swe-rebench-review.test.ts`, `research/round2/benchmark/swe-rebench-workspace-audit.json`
 - Modify: `extensions/native-benchmark.ts` (delete `inspectSweRebenchInventory` 77-98, `checkReleaseIdentity` 102-110 and the import at 19; add `reviewHarborBenchmark`)
 - Modify: `extensions/index.ts` (delete the `swe-rebench` readiness branch 259-295, the import at 17, and the dependencies `inspectSweRebench` and `reviewSweRebench`; add `reviewBenchmark`)
@@ -1509,16 +1514,16 @@ Run: the Python suite. Expected: FAIL.
 - `load(settings, fetch)`:
   1. Reads `releaseInventory` (the manifest).
   2. For each shard in `liveCodeBench.dataset.shards`, calls `cached_shard(Path(settings["release"]), …, fetch)`.
-  3. Streams the shards and keeps the rows whose `question_id` is in the cohort. It refuses duplicates and missing IDs.
+  3. Streams the shards and keeps the rows whose `question_id` is in the cohort. It refuses duplicates and missing IDs. Each kept row also gets `id` = its `question_id`, because the kind interface requires every row in `load()["rows"]` to have an `id` (Task 5).
   4. Checks `liveCodeBench.expected` as in test 6.
   5. Fetches the evaluator files named in `liveCodeBench.evaluator.files` when `fetch` is true, from `https://raw.githubusercontent.com/<repo>/<commit>/<path>` into `release/evaluator/<commit>/`, and checks each file's sha256.
   6. Checks the image digests in `settings["images"]`.
   7. Returns `{"dataset", "revision", "rows", "evaluator", "protocol"}`.
-- `package(found, row, destination, settings)` writes the folder above from the templates in `livecodebench/`, loads it with `Task`, and returns the entry:
+- Match the kind interface as Task 5 built it (the docstrings in `swe_rebench.py`). Where this text differs from it, follow the built interface and report the difference.
+- `package(found, row, destination, settings)` writes the folder above from the templates in `livecodebench/`, loads it with `Task`, and returns the entry. The runner adds `taskTreeSha256` and `package`:
   - `taskName` and `taskChecksum` come from `Task`;
   - `instructionSha256` is `sha(task.instruction.encode())`;
   - `agentTimeoutSec` is `task.config.agent.timeout_sec`;
-  - `taskTreeSha256` is `tree_digest(destination)`;
   - `reference` is as above, and `answerFile` is `"solution.py"`.
 - `published(found)` returns `{row["question_id"]: [row["contest_date"][:10]]}`.
 
