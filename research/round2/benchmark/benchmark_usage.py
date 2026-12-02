@@ -21,7 +21,9 @@ def _number(value):
 
 
 def json_lines(text):
-    for line in (text or "").splitlines():
+    """The JSON objects in a log of one event per line. Only "\n" ends a line: JSON.stringify leaves U+2028, U+2029 and
+    U+0085 unescaped inside strings, and str.splitlines would split an event on them."""
+    for line in (text or "").split("\n"):
         try:
             value = json.loads(line)
         except json.JSONDecodeError:

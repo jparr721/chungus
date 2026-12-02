@@ -16,9 +16,10 @@ import shutil
 import tempfile
 
 from harbor.agents.capabilities import AgentCapabilities
+from harbor.agents.installed.base import NonZeroAgentExitCodeError
 from harbor.agents.installed.pi import Pi
 
-from benchmark_usage import chungus_calls, trial_usage
+from benchmark_usage import chungus_calls, json_lines, trial_usage
 
 # Where the built Chungus package is installed inside the trial container.
 REMOTE = "/tmp/chungus"
@@ -26,6 +27,8 @@ PI_PACKAGE = "@earendil-works/pi-coding-agent"
 # What Chungus records in its run folder, and the name each gets in the trial's agent logs.
 EVIDENCE = (("events.jsonl", "chungus-events.jsonl"), ("usage.json", "chungus-usage.json"),
             ("attempts/initial/candidate/change.patch", "chungus-candidate.patch"), ("status.json", "chungus-status.json"))
+# The folder of each role's saved reply text in Chungus's run folder, and its name in the trial's agent logs.
+REPLIES = ("replies", "chungus-replies")
 SHIPPED = ("package.json", "bun.lock")
 
 # SWE-rebench images set XDG_CONFIG_HOME, so nvm's installer puts nvm in
@@ -61,6 +64,36 @@ def chungus_argv(model_name, thinking, mode, *, cli, task_file, repo, settings, 
             "--task-file", task_file, "--repo", repo, *([] if settings is None else ["--config", settings]), "--output", output]
 
 
+def merged_settings(setup_text, task_text):
+    """The settings Chungus runs with: the setup's file plus the task's own facts (its `.chungus.json`), like a user who
+    writes one settings file for this problem. A key both define is refused, never silently chosen."""
+    if task_text is None or setup_text is None:
+        return setup_text  # no task facts, or Chungus reads the task's .chungus.json itself
+    setup, task = json.loads(setup_text), json.loads(task_text)
+    both = sorted(set(setup) & set(task))
+    if both:
+        raise ValueError(f"The setup settings and the task's .chungus.json both set {', '.join(both)}")
+    return json.dumps({**setup, **task}, indent=2) + "\n"
+
+
+def final_reply(log):
+    """The text of standalone Pi's final reply: the text parts of the last assistant message in its JSON event stream."""
+    text = ""
+    for event in json_lines(log):
+        message = event.get("message") or {}
+        if event.get("type") == "message_end" and message.get("role") == "assistant":
+            text = "".join(part.get("text", "") for part in message.get("content") or [] if part.get("type") == "text")
+    return text
+
+
+def last_code_block(text):
+    """The answer in a reply: the lines between its last two fence lines. This is LiveCodeBench's rule, the one
+    Chungus's `extractSubmission` (src/gvs5h/parse.ts:120-126) applies. No fenced block gives an empty answer."""
+    lines = text.split("\n")
+    fences = [index for index, line in enumerate(lines) if "```" in line]
+    return "\n".join(lines[fences[-2] + 1:fences[-1]]) if len(fences) >= 2 else ""
+
+
 class TaskChecks:
     """Refuse a task statement or checkout that differs from the frozen plan, the same way for both agents."""
 
@@ -82,18 +115,33 @@ class TaskChecks:
 
 
 class NativePi(TaskChecks, Pi):
-    """Harbor's standard Pi agent; only its installation is made image-compatible."""
+    """Harbor's standard Pi agent; only its installation is made image-compatible. On a task with an answer file
+    (LiveCodeBench), the answer is the last fenced code block of Pi's final reply, the rule every agent gets."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, answer_file=None, **kwargs):
         super().__init__(*args, **self._take_checks(kwargs))
+        self.answer_file = answer_file
 
     async def install(self, environment):
         await self.exec_as_agent(environment, command=NVM_HOME_LINK)
         await super().install(environment)
 
     async def run(self, instruction, environment, context):
-        await self._checked_repository(instruction, environment)
-        await super().run(instruction, environment, context)
+        repo = await self._checked_repository(instruction, environment)
+        try:
+            await super().run(instruction, environment, context)
+        finally:
+            if self.answer_file is not None:
+                await self._write_answer(environment, repo)
+
+    async def _write_answer(self, environment, repo):
+        """Replace the answer file with the final reply's last code block, whatever Pi's tools wrote there."""
+        log = shlex.quote(str(self.environment_logs_dir / self._OUTPUT_FILENAME))
+        reply = final_reply((await self.exec_as_agent(environment, command=f"cat {log} 2>/dev/null || true")).stdout)
+        with tempfile.TemporaryDirectory(prefix="pi-answer-") as temp:
+            answer = Path(temp) / "answer"
+            answer.write_text(last_code_block(reply))
+            await environment.upload_file(answer, f"{repo}/{self.answer_file}")
 
 
 class ChungusPi(TaskChecks, Pi):
@@ -111,6 +159,7 @@ class ChungusPi(TaskChecks, Pi):
         self.mode = mode
         self.settings_text = None if settings_file is None else Path(settings_file).read_text()
         self.settings_sha256 = None if self.settings_text is None else hashlib.sha256(self.settings_text.encode()).hexdigest()
+        self.run_settings_sha256 = None  # the hash of the settings Chungus ran with, once it runs
         self.command = self._command("dist/src/cli.js", "TASK_FILE", "REPOSITORY",
                                      None if settings_file is None else "SETTINGS_FILE", "OUTPUT")
 
@@ -148,6 +197,8 @@ class ChungusPi(TaskChecks, Pi):
         logs = str(self.environment_logs_dir)
         copies = "".join(f"if [ -f \"$run/{source}\" ]; then cp \"$run/{source}\" {shlex.quote(f'{logs}/{target}')}; fi; "
                          for source, target in EVIDENCE)
+        replies, target = REPLIES
+        copies += f"if [ -d \"$run/{replies}\" ]; then cp -R \"$run/{replies}\" {shlex.quote(f'{logs}/{target}')}; fi; "
         # The output folder is new for this trial, so Chungus's run folder is its only subfolder.
         return (f"runs=$(find {shlex.quote(output)} -mindepth 1 -maxdepth 1 -type d 2>/dev/null); "
                 f"[ -n \"$runs\" ] && [ \"$(printf '%s\\n' \"$runs\" | wc -l)\" -eq 1 ] || exit 0; run=$runs; {copies}")
@@ -165,18 +216,29 @@ class ChungusPi(TaskChecks, Pi):
     async def run(self, instruction, environment, context):
         env = self._run_env()
         repo = await self._checked_repository(instruction, environment)
+        try:
+            task_text = (await self.exec_as_agent(environment, command=f"cat {shlex.quote(f'{repo}/.chungus.json')}")).stdout
+        except NonZeroAgentExitCodeError:
+            task_text = None
+        # What Chungus runs with: the setup's settings plus the task's facts, or else the task's .chungus.json,
+        # which Chungus then reads itself.
+        merged = merged_settings(self.settings_text, task_text)
+        ran = task_text if merged is None else merged
+        if ran is not None:
+            (self.logs_dir / "chungus-settings.json").write_text(ran)
+            self.run_settings_sha256 = hashlib.sha256(ran.encode()).hexdigest()
         task_file, settings, output = f"{REMOTE}/task.md", f"{REMOTE}/settings.json", f"{REMOTE}/output"
         await self._upload_config_text(environment, content=instruction, remote_path=task_file, filename="task.md")
-        if self.settings_text is not None:
-            await self._upload_config_text(environment, content=self.settings_text, remote_path=settings, filename="settings.json")
-        argv = self._command(f"{REMOTE}/dist/src/cli.js", task_file, repo,
-                             None if self.settings_text is None else settings, output)
+        if merged is not None:
+            await self._upload_config_text(environment, content=merged, remote_path=settings, filename="settings.json")
+        argv = self._command(f"{REMOTE}/dist/src/cli.js", task_file, repo, None if merged is None else settings, output)
         log = shlex.quote(f"{self.environment_logs_dir}/chungus.txt")
         try:
             await self.exec_as_agent(environment, cwd=repo, env=env,
                                      command=f". ~/.nvm/nvm.sh; {shlex.join(argv)} 2>&1 | tee {log}")
         finally:
-            # Harbor grades the checkout as Chungus left it. Its recorded patch, events and usage are kept for the report.
+            # Harbor grades the checkout as Chungus left it. Its recorded patch, events, usage and saved replies are kept:
+            # the trial container is deleted afterwards.
             try:
                 await self.exec_as_agent(environment, command=self._evidence_command(output))
             except Exception:
@@ -195,7 +257,8 @@ class ChungusPi(TaskChecks, Pi):
         reported, status = (self._json_log(name) for name in ("chungus-usage.json", "chungus-status.json"))
         context.metadata = {**(context.metadata or {}), "chungus": {
             "command": self.command, "mode": self.mode, "model": self.model_name, "thinking": self.options.reasoning_effort,
-            "settingsSha256": self.settings_sha256, "models": sorted(usage["byModel"]), "usage": reported,
+            "settingsSha256": self.run_settings_sha256, "setupSettingsSha256": self.settings_sha256,
+            "models": sorted(usage["byModel"]), "usage": reported,
             "state": status.get("state") if isinstance(status, dict) else None}}
         context.n_input_tokens = usage["inputTokens"]
         context.n_cache_tokens = usage["cacheReadTokens"]
