@@ -1786,6 +1786,25 @@ git commit -m "docs: four modes, per-mode settings, the paper's LiveCodeBench se
 - **Role names (7):** (a), the paper's names.
 - **"one to twelve tasks" (8):** (a), unchanged.
 
+## Review amendments (from the Task 1 code review)
+
+These apply to the tasks named. Implementers of those tasks must apply them.
+
+- **Task 6: role settings combine.** `settingsForRole` combines field by field: `{ ...roles[base], ...roles[instance] }`. A field left out keeps the base value, and an explicit `null` still overrides. `parseRoles` refuses `tools` on instance keys such as `worker:1` or `standard:repair-2`, because tools decide where code is written and so are set per role, not per instance. Give the two lookups one shared helper: replace the model lookup in `src/pi/session.ts:45` and `settingsForRole` with one generic `forRole<T>(table, role)` plus `baseRole(role)`, using `Object.hasOwn` so a role named like a built-in property (`constructor`) can't resolve. Reuse `baseRole` where `split(":", 1)[0]` appears (`src/pi/task-driven.ts`, `src/usage.ts`).
+- **Task 6: replyFile checked before any model call.** Run `replyFile` through the workspace's own path rules (`accessPolicy`/`repositoryPath` in `src/pi/workspace.ts`; export one small `writable(policy, path)` helper if needed). Do this in `checkReplySettings`, before the first model call, so a protected or disallowed `replyFile` is refused without spending anything. Also check instance keys, not only base names.
+- **Task 6: tests.** Add one-line refusal tests for:
+  - an invalid model role name;
+  - `stdin`/`ignoreExitCode` type errors when `stdout` is present;
+  - a non-boolean `tools`;
+  - temperatures exactly 0 and 2 (accepted);
+  - a blank `systemPrompt`;
+  - `replyFile` set to `.git/x` or `/x`;
+  - `settingsForRole(undefined, ...)`.
+
+  Remove the double blank line at `tests/config.test.ts:82-83`.
+- **Task 7: missing replyFile.** The `shown()` helper must treat a missing `replyFile` as empty. `workspace.read` throws a plain `Error("Repository file does not exist")` with no `code` (`src/pi/workspace.ts`), so catching only `code === "ENOENT"` would throw on the first read.
+- **Task 12: docs.** Say that providers enforce their own temperature range; Chungus accepts 0-2.
+
 ## Open questions for the owner
 
 1. **Paper prompts on repositories.** The paper's prompts talk about "a self-contained Python program" and a CODE section, which is wrong on a repository.
