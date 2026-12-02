@@ -50,11 +50,12 @@ export interface GorillaPorts {
   /** One role call. A provider failure throws; the run then ends as an infrastructure failure. */
   call(request: ReferenceRequest, signal: AbortSignal): Promise<GorillaReply>;
   /** After a worker or finalizer reply: save `code` (the paper's CODE rule; "" when the reply had none)
-   * and record the candidate. Resolves true when the candidate changed. */
-  settle(role: ReferenceRole, code: string, signal: AbortSignal): Promise<boolean>;
+   * and record the candidate. Resolves whether the candidate changed, and whether the checks ran again: they also do when
+   * only a shell command changed what they see. */
+  settle(role: ReferenceRole, code: string, signal: AbortSignal): Promise<{ readonly changed: boolean; readonly checked: boolean }>;
   /** The current solution the roles are shown. */
   solution(signal: AbortSignal): Promise<string>;
-  /** Verify the current candidate. Called only when `hasChecks` and the worker wrote. */
+  /** Verify the current candidate. Called only when `hasChecks` and the worker wrote or the checks ran again. */
   verify(signal: AbortSignal): Promise<SampleResult>;
   checkpoint?(checkpoint: ReferenceCheckpoint): void | Promise<void>;
 }
@@ -188,7 +189,7 @@ export async function runGorilla(input: GorillaInput, ports: GorillaPorts): Prom
     const sections = parseSections(text);
     // A writer with tools made its changes with them: a fenced block in its reply is not code it wrote.
     const code = input.writerTools ? "" : extractPython(sections.get("CODE") ?? "") || extractPython(text);
-    const changed = await ports.settle(request.role, code, signal);
+    const { changed, checked } = await ports.settle(request.role, code, signal);
     signal.throwIfAborted();
     const solution = await ports.solution(signal);
     // A new candidate is a new revision even when the file the roles are shown did not change (an edit elsewhere).
@@ -216,8 +217,9 @@ export async function runGorilla(input: GorillaInput, ports: GorillaPorts): Prom
         digest: crop(stripThink(digest) || protocol.empty.digest, 0, protocol.cutoff.digestChars),
       });
     }
-    // The paper verifies whenever the reply carried code, so an identical write is verified again.
-    return { next, summary, wrote: Boolean(code) || changed };
+    // The paper verifies whenever the reply carried code, so an identical write is verified again; so is a folder a shell
+    // command changed, which the checks ran on again.
+    return { next, summary, verify: Boolean(code) || changed || checked };
   }
 
   await mark("init");
@@ -246,9 +248,9 @@ export async function runGorilla(input: GorillaInput, ports: GorillaPorts): Prom
     }
     previous = assignment;
     rounds += 1;
-    const { next, summary, wrote } = await worker({ id: rounds, desc: decision.next });
+    const { next, summary, verify } = await worker({ id: rounds, desc: decision.next });
     let samples = NO_SAMPLE_RESULT;
-    if (wrote && input.hasChecks) {
+    if (verify && input.hasChecks) {
       signal.throwIfAborted();
       samples = await ports.verify(signal);
       signal.throwIfAborted();

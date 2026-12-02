@@ -15,10 +15,11 @@ function memoryFile() {
   let file = "";
   return {
     get text(): string { return file; },
-    async settle(_role: string, code: string): Promise<boolean> {
+    async settle(_role: string, code: string): Promise<{ changed: boolean; checked: boolean }> {
       const changed = Boolean(code) && code !== file;
       if (code) file = code;
-      return changed;
+      // The paper's verifier runs on the file only when it is called: nothing here runs the checks.
+      return { changed, checked: false };
     },
     async solution(): Promise<string> { return file; },
   };
@@ -202,6 +203,11 @@ test("a writer's code block may name any language, and a later block in the note
   assert.equal(extractPython("### CODE\n```py\nprint(1)\n```\n### NOTES\n- **Fix:** use\n```\nx = 1\n```"), "print(1)");
   assert.equal(extractPython("```go\npackage main\n```"), "package main");
   assert.equal(extractPython("```\nbare\n```"), "bare");
+  // Backticks inside a line are prose, as upstream reads them; a fence opens a line.
+  assert.equal(extractPython("Wrap it in ``` fences.\n```py\nprint(2)\n```"), "print(2)");
+  assert.equal(extractPython("  ```rust\nfn main() {}\n  ```"), "fn main() {}");
+  // Whatever upstream takes, Chungus takes too.
+  assert.equal(extractPython("Here: ```python\nprint(3)\n```"), "print(3)");
 });
 
 test("crop slices by code point like a Python slice, and a slice at either end of a large text never walks all of it", () => {

@@ -85,7 +85,7 @@ function fakePi(approve: boolean, model = "fixture-luna", cwd = "/fixture", prov
   const confirmations: string[] = [], titles: string[] = [], notifications: string[] = [], widgets: string[][] = [], entries: unknown[] = [];
   const pi = {
     registerCommand(name: string, options: { handler: (raw: string, ctx: ExtensionCommandContext) => Promise<void> }) { handlers.set(name, options.handler); },
-    on() {}, getThinkingLevel() { return "medium"; }, appendEntry(_name: string, entry: unknown) { entries.push(entry); },
+    on() {}, getThinkingLevel() { return "medium"; }, getSettings() { return {}; }, appendEntry(_name: string, entry: unknown) { entries.push(entry); },
   } as unknown as ExtensionAPI;
   const ctx = { hasUI: true, cwd, thinkingLevel: "medium", model: { provider, id: model, baseUrl: fixtureProviders[provider]?.baseUrl },
     modelRegistry: fixtureRegistry(keyRequests),

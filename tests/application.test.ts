@@ -119,7 +119,7 @@ test("the same task through /chungus and through chungus run gives Chungus the s
   const result = new Promise<{ artifacts: string; state: string }>(resolve => { finished = resolve; });
   chungus({
     registerCommand(name: string, options: { handler: (raw: string, ctx: ExtensionCommandContext) => Promise<void> }) { handlers.set(name, options.handler); },
-    on() {}, getThinkingLevel() { return "medium"; },
+    on() {}, getThinkingLevel() { return "medium"; }, getSettings() { return {}; },
     appendEntry(name: string, entry: { artifacts: string; state: string }) { if (name === "chungus-result") finished(entry); },
   } as unknown as ExtensionAPI);
   const notices: string[] = [];
@@ -160,6 +160,34 @@ test("the same task through /chungus and through chungus run gives Chungus the s
   const patch = (directory: string) => readFile(join(directory, "attempts", "initial", "candidate", "change.patch"), "utf8");
   assert.equal(await patch(cli.directory), await patch(extension.artifacts));
   assert.match(await patch(cli.directory), /\+new/);
+});
+
+test("/chungus gives the roles' bash the shell settings of the Pi session it was typed in", async t => {
+  const { repo, output, taskFile, faux, registry, model } = await fixture(t);
+  const saved = process.env.CHUNGUS_CONFIG;
+  delete process.env.CHUNGUS_CONFIG;
+  t.after(() => { if (saved !== undefined) process.env.CHUNGUS_CONFIG = saved; });
+  let shown = "";
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("bash", { command: "echo \"mark=$CHUNGUS_MARK\"" }), { stopReason: "toolUse" }),
+    context => { shown = JSON.stringify(context.messages.at(-1)); return fauxAssistantMessage("Done."); },
+  ]);
+  const handlers = new Map<string, (raw: string, ctx: ExtensionCommandContext) => Promise<void>>();
+  let finished!: (entry: { state: string }) => void;
+  const result = new Promise<{ state: string }>(resolve => { finished = resolve; });
+  chungus({
+    registerCommand(name: string, options: { handler: (raw: string, ctx: ExtensionCommandContext) => Promise<void> }) { handlers.set(name, options.handler); },
+    on() {}, getThinkingLevel() { return "medium"; },
+    // Pi's effective settings: global and trusted project settings merged.
+    getSettings() { return { shellCommandPrefix: "export CHUNGUS_MARK=from-pi" }; },
+    appendEntry(name: string, entry: { state: string }) { if (name === "chungus-result") finished(entry); },
+  } as unknown as ExtensionAPI);
+  const notices: string[] = [];
+  const ctx = { hasUI: true, cwd: repo, model, modelRegistry: registry, thinkingLevel: "medium",
+    ui: { notify(text: string) { notices.push(text); }, setStatus() {} } } as unknown as ExtensionCommandContext;
+  await handlers.get("chungus")!(`--mode pi-standard --task-file ${taskFile} --output ${output}`, ctx);
+  assert.equal((await result).state, "completed", notices.join("\n"));
+  assert.match(shown, /mark=from-pi/);
 });
 
 test("chungus run works for every repository mode with no settings file", async t => {

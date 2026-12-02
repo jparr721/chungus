@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import test from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { featureFixture, json, say, TASK, write } from "./features-harness.ts";
+import { featureFixture, json, say, TASK, tool, write } from "./features-harness.ts";
 import { fill, protocol } from "../src/gorilla/protocol.ts";
 
 const fixture = await featureFixture();
@@ -39,7 +39,9 @@ test("chungus-gorilla runs the paper's roles: advisors without tools at the pape
   // reply, as in the paper, never in a file in the repository.
   assert.ok(run.requests[3]!.tools.includes("repo_write"));
   assert.ok(!run.requests[3]!.tools.includes("bash"), "the fixture's settings allow only src, which no shell can be held to");
-  assert.match(workerSystem, /Make ALL your code changes with repo_edit, repo_write and repo_remove, not with bash and not in your reply\. The notes are not a file in the repository: write them only in your reply's NOTES section\./);
+  assert.match(workerSystem, /Make ALL your code changes with repo_edit, repo_write and repo_remove, not in your reply\. The notes are not a file in the repository: write them only in your reply's NOTES section\./);
+  // The prompt is the same whether or not the worker has bash; bash's own description says how to use it.
+  assert.doesNotMatch(workerSystem, /bash/);
   assert.doesNotMatch(workerSystem, /### CODE/);
   assert.equal(run.requests[3]!.system, workerSystem);
   assert.equal(run.requests[4]!.system, workerSystem);
@@ -266,4 +268,17 @@ test("a worker with tools that edits nothing gets no CHECKS verdict, whatever it
   const managers = run.requests.filter(({ role }) => role === "primary_manage");
   assert.equal(managers.length, 2);
   assert.doesNotMatch(managers[1]!.prompt, /\[CHECKS:/);
+});
+
+// The checks judge the folder. A command can change what they see without changing the patch, so they run again after
+// one, and the manager is shown that verdict; the candidate itself, and so its revision, stays the same.
+test("a worker whose only change is a shell command's gets the checks' verdict on the folder it left", async () => {
+  const shell = tool("bash", { command: "printf 'value=GOOD\\n' > src/value.txt" });
+  const run = await fixture.run("chungus-gorilla", { reasoning: false, checks: true, maxRounds: 1, settings: { repo: { allowedPaths: ["*"] } } },
+    [plan, ideas, manage("continue"), shell, workerReply, manage("continue"), workerReply]);
+  const managers = run.requests.filter(({ role }) => role === "primary_manage");
+  assert.equal(managers.length, 2);
+  assert.match(managers[1]!.prompt, /\[CHECKS: PASSED all 1 checks/);
+  assert.doesNotMatch(run.patch, /value=GOOD/, "a command's change is not part of the patch");
+  assert.equal(run.unused, 0);
 });

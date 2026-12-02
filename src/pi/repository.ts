@@ -396,11 +396,11 @@ async function runRepository(mode: Mode, context: RunContext, source: Repository
         return { text: reply.text, finishReason: reply.stopReason };
       },
       async settle(role, code) {
-        const before = committed?.digest ?? baselineDigest;
+        const before = committed?.digest ?? baselineDigest, runs = checkRuns;
         // Only a writing role without tools writes its reply's code: one with tools has made its own edits.
         if (code && toolless(config, role)) await workspace.write(replyFile!, code);
         settled = (await checkCandidate(role))?.text;
-        return committed?.digest !== before;
+        return { changed: committed?.digest !== before, checked: checkRuns !== runs };
       },
       // The solution the roles are shown: replyFile's content (none yet while it does not exist), or else the candidate patch.
       async solution(signal) {

@@ -113,9 +113,10 @@ export function parseNext(text: string): string {
 }
 
 export function extractPython(text: string): string {
-  // Upstream accepts only ```python or a bare fence; Chungus asks for a block in the solution file's language, so any info
-  // string opens it, and the first fence is always the opening one.
-  const fence = new RegExp("\\x60{3}[^\\n]*\\n(.*?)\\x60{3}", "s");
+  // Upstream opens a block at ```python or a bare ```, wherever it stands. Chungus asks for a block in the solution file's
+  // language, so a fence that opens a line may also carry any info string without backticks, as in CommonMark; backticks
+  // inside a line stay prose. Every block upstream reads, Chungus reads the same.
+  const fence = new RegExp("(?:(?:^|\\n)[ \\t]*\\x60{3}[^\\n\\x60]*|\\x60{3}(?:python)?" + whitespace + "*)\\n(.*?)\\x60{3}", "s");
   return trimPython(fence.exec(stripThink(text))?.[1] ?? "");
 }
 

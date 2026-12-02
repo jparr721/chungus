@@ -267,10 +267,10 @@ export default function chungus(pi: ExtensionAPI, dependencies: {
       starting = true;
       try {
         const { args, task } = argumentsOf(raw);
-        // Pi gives an extension no settings, so Chungus reads them as `chungus run` does: global only, since a project's
-        // .pi/settings.json applies once Pi trusts the project. The roles' bash runs with their shell settings.
-        const { SettingsManager, getAgentDir } = await import("@earendil-works/pi-coding-agent");
-        const settings = SettingsManager.create(ctx.cwd, getAgentDir(), { projectTrusted: false });
+        // The roles' bash runs with the shell settings of this Pi session: Pi's effective settings, global and trusted
+        // project settings merged. SettingsManager reads them as Pi's own bash does, expanding a shell path's ~.
+        const { SettingsManager } = await import("@earendil-works/pi-coding-agent");
+        const settings = SettingsManager.inMemory(pi.getSettings());
         const handle = await startChungus(args, { cwd: ctx.cwd, task,
           pi: ctx.model ? createPiSession(ctx.modelRegistry, ctx.model, ctx.thinkingLevel ?? pi.getThinkingLevel(), settings) : undefined });
         if (shutdown) handle.cancel();
