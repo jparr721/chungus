@@ -43,7 +43,7 @@ export function stripThink(text: string): string {
 }
 
 export function stripCode(text: string): string {
-  return trimPython(text.replace(/\x60{3}.*?\x60{3}/gs, "[code omitted -- approach only]"));
+  return trimPython(text.replace(/\x60{3}.*?\x60{3}/gs, () => protocol.notes.codeOmitted));
 }
 
 export function parseSections(text: string): ReadonlyMap<string, string> {

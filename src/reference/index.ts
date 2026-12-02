@@ -234,7 +234,7 @@ export async function runReference(input: ReferenceInput, ports: ReferencePorts)
   const ideation = await generate(ideationRequest(problem, readText(ledger["plan.md"]), strict));
   const ideas = parseSections(ideation.text);
   const ideasNotes = crop(stripCode(ideas.get("NOTES") || trimPython(ideation.text)), 0, MAX_NOTES_CHARS);
-  ledger = { ...ledger, "notes.md": "\n## ideation\n" + ideasNotes + "\n" };
+  ledger = { ...ledger, "notes.md": protocol.notes.ideationHeading + ideasNotes + "\n" };
   const proposals = parseBullets(ideas.get("NEXT") ?? "").map(stripCode);
   await mark("ideation");
 

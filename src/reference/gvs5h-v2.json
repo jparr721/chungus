@@ -1,5 +1,5 @@
 {
-  "description": "GVS5H v2 protocol from codebase/v2-current/escalation at the commit pinned in reference/manifest.json: every prompt, temperature, limit, task string and feedback template, copied byte for byte. tests/reference-parity.test.ts checks them against that source.",
+  "description": "GVS5H v2 protocol from codebase/v2-current/escalation at the commit pinned in reference/manifest.json: prompts, temperatures, limits, task strings and feedback text. tests/reference-parity.test.ts checks the limits against upstream's defaults and the text and temperatures through replayed upstream runs. It does not check feedback.crop or roles.*.writes.",
   "maxRounds": 10,
   "maxTasks": 12,
   "maxPlanChars": 4000,
@@ -47,7 +47,14 @@
     "manage": "PROBLEM:\n{problem}\n\nCURRENT SOLUTION:\n{solution}\n\nNOTES:\n{notes}\n\nCURRENT TASK LIST:\n{tasks}\n\nLATEST WORKER RESULT: {summary}\n\nPROPOSED NEW STEPS:\n{proposals}",
     "worker": "PROBLEM:\n{problem}\n\nPLAN:\n{plan}\n\nNOTES:\n{notes}\n\nCURRENT WORK:\n{solution}\n\nYOUR TASK: {goal}",
     "cutoff": "TASK: {task}\n\nCUT-OFF ATTEMPT:\n{attempt}",
-    "cutoffOmitted": "\n...[middle omitted]...\n"
+    "cutoffOmitted": "\n...[middle omitted]...\n",
+    "taskDone": "- [done] {task}",
+    "taskTodo": "- [todo] {task}",
+    "proposal": "- {proposal}"
+  },
+  "notes": {
+    "ideationHeading": "\n## ideation\n",
+    "codeOmitted": "[code omitted -- approach only]"
   },
   "empty": {
     "solution": "(none yet)",

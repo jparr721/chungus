@@ -60,8 +60,8 @@ export function manageRequest({ problem, solution, notes, tasks, proposals, summ
   readonly summary: string;
   readonly strict: boolean;
 }): ReferenceRequest {
-  const taskLines = tasks.map((task) => "- [" + (task.status === "done" ? "done" : "todo") + "] " + task.desc).join("\n");
-  const proposalLines = proposals.map((proposal) => "- " + proposal).join("\n");
+  const taskLines = tasks.map((task) => fill(task.status === "done" ? user.taskDone : user.taskTodo, { task: task.desc })).join("\n");
+  const proposalLines = proposals.map((proposal) => fill(user.proposal, { proposal })).join("\n");
   const userText = fill(user.manage, {
     problem,
     solution: solution || empty.solution,
