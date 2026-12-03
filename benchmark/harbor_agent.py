@@ -39,6 +39,13 @@ NVM_HOME_LINK = (
     'if [ -n "${XDG_CONFIG_HOME:-}" ] && [ ! -e "$HOME/.nvm" ] && [ ! -L "$HOME/.nvm" ]; then '
     'mkdir -p "$XDG_CONFIG_HOME" && ln -s "$XDG_CONFIG_HOME/nvm" "$HOME/.nvm"; fi'
 )
+# Harbor's run commands load nvm in the agent's own shell, which puts the Node it installed for Pi before the image's
+# on PATH, so every command the agent ran used that Node, not the project's. Here nvm is loaded only in a subshell, to
+# find its Node: `pi` and `node` in the run command start on it, and the agent and its commands keep the image's
+# environment, as harnesses that run the agent outside the container give them (SWE-agent, mini-swe-agent).
+LOAD_NVM = ". ~/.nvm/nvm.sh; "
+AGENT_NODE = ('agent_node="$(. ~/.nvm/nvm.sh >/dev/null && command -v node)" || exit 1; '
+              'node() { "$agent_node" "$@"; }; pi() { "$agent_node" "${agent_node%/*}/pi" "$@"; }; ')
 
 
 def package_versions(root):
@@ -115,7 +122,8 @@ class TaskChecks:
 
 
 class NativePi(TaskChecks, Pi):
-    """Harbor's standard Pi agent; only its installation is made image-compatible. On a task with an answer file
+    """Harbor's standard Pi agent; its installation is made image-compatible and its commands keep the image's PATH
+    (AGENT_NODE). On a task with an answer file
     (LiveCodeBench), the answer is the last fenced code block of Pi's final reply, the rule every agent gets."""
 
     def __init__(self, *args, answer_file=None, **kwargs):
@@ -125,6 +133,14 @@ class NativePi(TaskChecks, Pi):
     async def install(self, environment):
         await self.exec_as_agent(environment, command=NVM_HOME_LINK)
         await super().install(environment)
+
+    async def exec_as_agent(self, environment, command, env=None, cwd=None, timeout_sec=None):
+        # Harbor's Pi run command, with nvm loaded only to find Pi's Node.
+        if "pi --print" in command:
+            if command.count(LOAD_NVM) != 1:
+                raise ValueError("Harbor's Pi command no longer loads nvm as this agent expects")
+            command = command.replace(LOAD_NVM, AGENT_NODE)
+        return await super().exec_as_agent(environment, command, env=env, cwd=cwd, timeout_sec=timeout_sec)
 
     async def run(self, instruction, environment, context):
         repo = await self._checked_repository(instruction, environment)
@@ -235,7 +251,7 @@ class ChungusPi(TaskChecks, Pi):
         log = shlex.quote(f"{self.environment_logs_dir}/chungus.txt")
         try:
             await self.exec_as_agent(environment, cwd=repo, env=env,
-                                     command=f". ~/.nvm/nvm.sh; {shlex.join(argv)} 2>&1 | tee {log}")
+                                     command=f"{AGENT_NODE}{shlex.join(argv)} 2>&1 | tee {log}")
         finally:
             # Harbor grades the checkout as Chungus left it. Its recorded patch, events, usage and saved replies are kept:
             # the trial container is deleted afterwards.
