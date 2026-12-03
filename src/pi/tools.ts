@@ -1,5 +1,6 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { createBashTool } from "@earendil-works/pi-coding-agent";
+import { relative } from "node:path";
+import { createBashTool, createReadTool, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
 import { RE2JS } from "re2js";
 import { Type } from "typebox";
 import type { TSchema } from "typebox";
@@ -9,7 +10,7 @@ import type { RepositoryWorkspace } from "./workspace.ts";
 /** One tool result, matching native Pi's own 50 KB tool-output truncation. Longer content is paged. */
 export const OUTPUT_LIMIT = 51_200;
 const PAGE_BODY_LIMIT = OUTPUT_LIMIT - 256;
-// Display width of one matching line; the full line is always available through repo_read.
+// Display width of one matching line; repo_read shows the whole line.
 const MATCH_LINE_CHARS = 400;
 const fileOffsetParameter = Type.Optional(Type.Integer({
   minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Zero-based index in the sorted files for this path",
@@ -54,6 +55,22 @@ export interface RoleShell {
   ran(): void;
 }
 
+/** Standalone Pi's own read, as repo_read: a 1-indexed line offset, a line limit, and Pi's truncation and continuation
+ * notices. It reads through the workspace, which refuses a path outside the checkout or a protected one and reads only text;
+ * so its description, unlike Pi's, offers no images. */
+function readTool(workspace: RepositoryWorkspace, admit: () => void): RoleTools[number] {
+  const read = createReadTool(workspace.directory, { operations: {
+    // Pi checks access before reading; the workspace read refuses whatever access would.
+    access: async () => undefined,
+    readFile: async (absolutePath) => Buffer.from(await workspace.read(relative(workspace.directory, absolutePath))),
+  } });
+  return { ...read, name: "repo_read", label: "Read file", executionMode: "sequential",
+    description: `Read the contents of one permitted text file. Output is truncated to ${DEFAULT_MAX_LINES} lines or ` +
+      `${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, ` +
+      "continue with offset until complete.",
+    async execute(...args) { admit(); return read.execute(...args); } };
+}
+
 /** Standalone Pi's own bash with the user's Pi shell settings, run in the project folder. As with Claude Code's
  * checkpoints, a file only a command changed is in no version or patch (see openRepository), so the tool sends file
  * changes to the file tools. */
@@ -90,25 +107,7 @@ export function repositoryTools(workspace: RepositoryWorkspace, writable: boolea
         if (fileOffset === 0 && end === files.length) return result(body);
         return result(`Files [${start}, ${end}) of ${files.length}. Next fileOffset ${nextOffset(end, files.length)}.\n${body}`);
       } }),
-    defineTool({ name: "repo_read", label: "Read file",
-      description: "Read one permitted text file. A paginated result shows the zero-based Unicode character range, total size, and next offset.",
-      parameters: Type.Object({
-        path: Type.String({ description: "Checkout-relative file path" }),
-        offset: Type.Optional(Type.Integer({
-          minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Zero-based Unicode character index to begin reading",
-        })),
-        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: OUTPUT_LIMIT, description: "Maximum file characters to return" })),
-      }),
-      executionMode: "sequential", async execute(_id, { path, offset = 0, limit = OUTPUT_LIMIT }) {
-        admit();
-        const text = await workspace.read(path);
-        const characters = Array.from(text);
-        if (offset === 0 && characters.length <= limit) return result(text);
-        const start = Math.min(offset, characters.length);
-        const end = Math.min(start + Math.min(limit, PAGE_BODY_LIMIT), characters.length);
-        const header = `Characters [${start}, ${end}) of ${characters.length}. Next offset ${nextOffset(end, characters.length)}.`;
-        return result(`${header}\n${characters.slice(start, end).join("")}`);
-      } }),
+    readTool(workspace, admit),
     defineTool({ name: "repo_search", label: "Search files",
       description: "Find every line matching literal text (or a regular expression in RE2 syntax when regex is true) in all permitted files. Results are path:line: text. Supply the next offset to continue a long result.",
       parameters: Type.Object({

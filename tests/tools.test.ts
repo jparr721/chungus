@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
+import { createReadTool } from "@earendil-works/pi-coding-agent";
 import { repositoryTools } from "../src/pi/tools.ts";
 import type { RoleShell } from "../src/pi/tools.ts";
 import { openRepository, resolveRepository } from "../src/pi/workspace.ts";
@@ -50,11 +51,27 @@ async function repositoryFixture(t: TestContext, extra: Readonly<Record<string, 
   };
 }
 
-test("one read returns a whole file up to native Pi's 50 KB tool-output size", async (t) => {
-  const text = Array.from({ length: 800 }, (_, i) => `line ${i} ${"x".repeat(50)}`).join("\n") + "\n";
-  assert.ok(text.length > 40_000 && text.length < 51_200);
-  const read = (await repositoryFixture(t, { "large.txt": text })).tool("repo_read");
-  assert.equal(await read({ path: "src/large.txt" }), text);
+// repo_search reports path:line, and models read by line, as with Pi's read and Claude Code's Read.
+test("repo_read reads as standalone Pi's read does: a 1-indexed line offset, a line limit, 2000 lines or 50 KB a call", async (t) => {
+  const long = Array.from({ length: 2500 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+  const wide = Array.from({ length: 800 }, (_, i) => `line ${i + 1} ${"x".repeat(80)}`).join("\n") + "\n";
+  const whole = Array.from({ length: 800 }, (_, i) => `line ${i} ${"x".repeat(50)}`).join("\n") + "\n";
+  assert.ok(wide.length > 51_200 && whole.length > 40_000 && whole.length < 51_200);
+  const fixture = await repositoryFixture(t, { "long.txt": long, "wide.txt": wide, "whole.txt": whole });
+  const read = fixture.tool("repo_read");
+  const pi = createReadTool(fixture.workspace.directory);
+  const piRead = async (params: Record<string, unknown>) =>
+    (await pi.execute("pi", params as never)).content.map((part) => part.type === "text" ? part.text : "").join("");
+  for (const params of [{ path: "src/long.txt" }, { path: "src/long.txt", offset: 650, limit: 90 }, { path: "src/long.txt", offset: 2400 },
+    { path: "src/wide.txt" }, { path: "src/wide.txt", offset: 700 }, { path: "src/whole.txt" }, { path: "src/file1.ts", limit: 2 }]) {
+    assert.equal(await read(params), await piRead(params), JSON.stringify(params));
+  }
+  assert.equal(await read({ path: "src/whole.txt" }), whole, "a file under both limits comes back whole");
+  assert.match(await read({ path: "src/long.txt", offset: 650, limit: 2 }), /^line 650\nline 651\n\n\[\d+ more lines in file\. Use offset=652 to continue\.\]$/);
+  assert.equal(await read({ path: join(fixture.workspace.directory, "src", "file1.ts") }), await read({ path: "src/file1.ts" }),
+    "an absolute path inside the checkout reads as its relative path, as in Pi");
+  await assert.rejects(read({ path: "/etc/hosts" }), "a path outside the checkout is refused");
+  assert.doesNotMatch(fixture.description("repo_read"), /image/i, "Chungus reads text files only");
 });
 
 const matches = (output: string) => output.split("\n").slice(1).filter(Boolean);
