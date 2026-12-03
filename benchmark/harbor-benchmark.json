@@ -1,0 +1,17 @@
+{
+  "benchmark": "swe-rebench",
+  "release": "~/.cache/chungus/benchmarks/swe-rebench-07-2026",
+  "releaseInventory": "swe-rebench-2026-07-r4-provenance.json",
+  "cohort": "swe-rebench-control-cohort.json",
+  "runs": "~/.cache/chungus/benchmarks/swe-rebench-runs",
+  "tasks": null,
+  "attempts": 1,
+  "parallel": 12,
+  "taskTimeLimits": false,
+  "setupHosts": ["registry.npmjs.org", "nodejs.org", "raw.githubusercontent.com", "github.com"],
+  "prices": {},
+  "cutoffs": {},
+  "setups": [
+    {"mode": "chungus-gorilla"}
+  ]
+}

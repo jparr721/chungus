@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { parseConfig } from "../src/config.ts";
-import { BudgetExhausted, startRun, waitForRun } from "../src/run.ts";
+import { BudgetExhausted, ProviderFailure, startRun, waitForRun } from "../src/run.ts";
 import type { RunHandle, RunOutcome } from "../src/run.ts";
 import { sha256 } from "../src/storage/runs.ts";
 
@@ -21,7 +21,7 @@ test("a run without a configured model-call budget is not stopped by a default c
 
 test("benchmark wait helper propagates an early cancellation and removes settled listeners", async () => {
   let cancelled = 0;
-  const outcome: RunOutcome = { state: "completed", id: "fixture", mode: "single", directory: "/fixture", summary: {} };
+  const outcome: RunOutcome = { state: "completed", id: "fixture", mode: "pi-standard", directory: "/fixture", summary: {} };
   const handle: RunHandle = { id: "fixture", directory: "/fixture", output: "/fixture",
     result: Promise.resolve(outcome), cancel() { cancelled++; } };
   const controller = new AbortController();
@@ -119,6 +119,17 @@ test("a malformed receipt remains an ambiguous paid attempt rather than known ze
   assert.equal(usage.calls, 1);
   const events = (await readFile(join(handle.directory, "events.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   assert.equal(events.filter(({ type }) => type === "inference_end").length, 1);
+});
+
+test("a thrown ProviderFailure ends the run as provider_error, in status.json too, with its message as the reason", async (t) => {
+  const output = await mkdtemp(join(tmpdir(), "chungus-provider-failure-"));
+  t.after(() => rm(output, { recursive: true, force: true }));
+  const handle = await startRun("pi-standard", parseConfig({ output }), {}, async () => { throw new ProviderFailure("x"); });
+  const result = await handle.result;
+  assert.equal(result.state, "provider_error");
+  assert.equal((result.summary as { reason?: unknown }).reason, "x");
+  const status = JSON.parse(await readFile(join(handle.directory, "status.json"), "utf8"));
+  assert.equal(status.state, "provider_error");
 });
 
 test("a budget stop can declare a frozen candidate without claiming public verification", async (t) => {

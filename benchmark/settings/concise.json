@@ -1,0 +1,38 @@
+{
+  "research": {
+    "rollback": false,
+    "scheduler": {
+      "order": "ordered",
+      "manager": "blocked",
+      "managerRetries": 1,
+      "finalizer": true,
+      "earlyStop": false,
+      "entryRouting": false,
+      "effort": "fixed",
+      "effortLevels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    "context": {
+      "selection": "full",
+      "maxChars": 1000000,
+      "compaction": "off",
+      "observationChars": 1000,
+      "recentObservations": 2,
+      "retrieve": false,
+      "retrievalLimit": 3,
+      "minScore": 0.6
+    },
+    "decision": {
+      "mode": "disabled",
+      "threshold": 0.6
+    },
+    "roleGuidance": {
+      "worker": "For downstream handoffs, aim for at most 600 characters of replacement notes and 300 characters of summary. Preserve relevant decisions, exact source references, checks, blockers and unresolved uncertainties; omit duplicate prose. Do not omit necessary evidence merely to meet the target.",
+      "manager": "For downstream handoffs, aim for at most 600 characters of replacement notes and 300 characters of summary. Preserve relevant decisions, exact source references, checks, blockers and unresolved uncertainties; omit duplicate prose. Do not omit necessary evidence merely to meet the target.",
+      "finalizer": "For downstream handoffs, aim for at most 600 characters of replacement notes and 300 characters of summary. Preserve relevant decisions, exact source references, checks, blockers and unresolved uncertainties; omit duplicate prose. Do not omit necessary evidence merely to meet the target."
+    }
+  }
+}

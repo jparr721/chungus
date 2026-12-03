@@ -1,33 +1,21 @@
 # Chungus
 
-Chungus is an extension for Pi, a program that lets an AI read and edit code. We test whether giving the AI a guide to the files or breaking a bug fix into smaller steps helps it fix more bugs.
+Chungus is an extension for Pi, a program that lets an AI read and edit code. It runs the GVS5H paper's loop on a repository: a planner, an ideation role and a manager direct worker sessions, which edit the code, run the project's tests and report back.
 
-## Benchmark results
+## Results
 
-**With a file guide, Chungus Standard fixed 10 of 24 bugs, up from 7. Pi on its own also fixed 10, for $0.33 in AI costs. Standard with the guide spent at least $41.22.** Building the guides accounted for $39.84.
+We gave standalone Pi and Chungus the same 24 bugs from SWE-rebench's July 2026 release. Both used the same model (`openai/gpt-6-luna`, medium thinking) and made one attempt per bug. Each bug's own tests graded the result.
 
-We gave six setups the same 24 SWE-rebench bug reports. Luna wrote the code in every setup. For setups with a **map**, Luna described project files and a second AI, Jev, suggested which files to read for that bug. A fix counted when it passed the benchmark’s official check.
+| Setup | Bugs fixed (of 24) | AI cost, 24 bugs | Time per bug |
+|---|---:|---:|---:|
+| Standalone Pi | 10 | $0.33 | 5.3 min |
+| Chungus (`chungus-gorilla`) | 11 | $0.90 | 8.5 min |
 
-| Setup | How it tackled each bug | Bugs fixed / graded | AI cost for graded runs |
-|---|---|---:|---:|
-| Standalone Pi | One conversation using Pi’s usual tools | 10 / 24 | $0.33 |
-| Standard | One conversation using Chungus’s instructions and tools | 7 / 24 | $0.47 |
-| Standard + map | Same as Standard, with a file guide | 10 / 24 | ≥$41.22 |
-| Task-driven | One session plans the fix. Fresh sessions carry out the steps. | 9 / 24 | $0.87 |
-| Task-driven + map | The planner and workers also get a file guide | 8 / 23 | ≥$31.13 |
-| Task-driven + map + handoff | Jev also picks useful findings from earlier steps for the next worker | 9 / 24 | ≥$44.26 |
+- **One attempt per bug cannot separate 11 from 10.** A single attempt varies from run to run; telling the two apart needs several attempts per bug.
+- **They fix different bugs.** Chungus fixed four that Pi missed and missed three that Pi fixed.
+- **One Chungus miss came from the benchmark, not the model.** In both setups, the agent's shell commands used the Node.js the benchmark installs to run the agent, not the project's own. In `mikro-orm-7799` that led Chungus to rebuild a native module for the wrong Node version, which broke the grader's tests. Pi ran under the same condition.
 
-**December 1, 2026 snapshot.** Harbor graded 143 of the 144 runs, including nine retries after we fixed problems in Chungus. The Task-driven + map retry on `typescript-go-4062` was still pending. Each completed setup counts once per bug. Costs include failed fixes, and **≥** means some call prices were missing.
-
-## Where we are
-
-- **The setups solve different bugs.** Standalone Pi and Standard + map shared eight of their ten fixes. The map setup alone fixed `marimo-9766` and `typescript-go-4062` in that comparison. Pi alone fixed `fallow-913` and `gleam-5797`. Across all six setups, 15 bugs were solved at least once and nine were missed every time.
-- **Splitting up the work helped on some tasks.** Without a map, Task-driven fixed four bugs Standard missed and missed two that Standard fixed. That took it from seven solves to nine. We have one graded attempt per setup on each of those 24 bugs, so the repeatability of that gain is still open.
-- **The next experiment is a cheaper map.** The full map was built afresh for each bug. We propose using the bug report to choose a smaller set of files to describe. We would start on four previously graded bugs, keep the model and tools the same, and compare the fixes, cost and time with their saved runs.
-
-- [Bug-by-bug results grid](research/round2/benchmark/snapshots/2026-12-01/README.md#which-setups-solved-each-bug) · Compare all six setups on each of the 24 challenges.
-- [Full results](research/round2/benchmark/snapshots/2026-12-01/README.md) · See what each setup tests, which retries count, and how long it took.
-- [Research tracker](research/STATUS.md) · See what changed between setups and which experiment we propose next.
+[Bug-by-bug results](docs/results.md)
 
 ## Load the plugin
 
@@ -39,4 +27,15 @@ bun run build
 pi -e "$PWD/dist/extensions/index.js"
 ```
 
-[Usage guide](docs/usage.md) · Run Chungus on your own repository, configure it, or start and resume a benchmark.
+[Usage guide](docs/usage.md) · Run Chungus on your own repository, configure it, or run, resume and review a benchmark.
+
+## Modes
+
+`/chungus TASK` works on the Git repository Pi is open in, in one of four modes (`--mode`):
+
+- **`chungus-gorilla`** (the default) runs the GVS5H paper's loop in Chungus's own wording: a planner, an ideation role and a manager direct worker sessions, and a finalizer runs unless the manager declares the work done.
+- **`pi-standard`** runs one session.
+- **`pi-single-budgeted`** runs one role, with fresh sessions to repair failing checks or to review its first candidate once.
+- **`pi-task-driven`** has a planner split the work into dependent tasks, a worker session for each, a manager for blocked tasks and a finalizer for failing checks.
+
+Its prompts, temperatures and limits are in [`src/gorilla/protocol.json`](src/gorilla/protocol.json).

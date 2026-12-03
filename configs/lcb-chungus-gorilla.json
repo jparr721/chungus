@@ -1,0 +1,11 @@
+{
+  "replyFile": "solution.py",
+  "roles": {
+    "worker": {
+      "tools": false
+    },
+    "finalize": {
+      "tools": false
+    }
+  }
+}

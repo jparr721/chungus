@@ -11,24 +11,10 @@ export interface ContextPolicy {
   readonly minScore: number;
 }
 
-export interface ContextArtifactOrigin {
-  readonly role: string;
-  readonly revision: string;
-  readonly taskId?: string;
-  readonly source?: {
-    readonly path: string;
-    readonly startLine: number;
-    readonly endLine: number;
-    readonly sha256: string;
-    readonly quote: string;
-  };
-}
-
 export interface ContextArtifact {
   readonly id: string;
   readonly text: string;
   readonly semanticText?: string;
-  readonly origin?: ContextArtifactOrigin;
 }
 
 export type ContextRanker = (purpose: "context_relevance" | "context_compaction", query: string,
@@ -43,9 +29,8 @@ export interface ContextProjection {
   readonly projectedChars: number;
 }
 
-export function contextArtifact(text: string, semanticText?: string, origin?: ContextArtifactOrigin): ContextArtifact {
-  return { id: createHash("sha256").update(text).digest("hex"), text,
-    ...(semanticText === undefined ? {} : { semanticText }), ...(origin === undefined ? {} : { origin }) };
+export function contextArtifact(text: string, semanticText?: string): ContextArtifact {
+  return { id: createHash("sha256").update(text).digest("hex"), text, ...(semanticText === undefined ? {} : { semanticText }) };
 }
 
 function distinct(artifacts: readonly ContextArtifact[]): ContextArtifact[] {
@@ -77,9 +62,7 @@ function relevance(query: string, candidates: readonly ContextArtifact[]): { art
   const wanted = terms(query);
   return candidates.map((artifact, index) => {
     const exact = query.includes(artifact.id);
-    const text = artifact.semanticText ?? artifact.text;
-    const source = artifact.origin?.source;
-    return { artifact, exact, score: exact ? 1 : overlap(wanted, source ? `${source.path} ${text}` : text), index };
+    return { artifact, exact, score: exact ? 1 : overlap(wanted, artifact.semanticText ?? artifact.text), index };
   }).sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score || b.index - a.index);
 }
 
@@ -145,7 +128,7 @@ export async function selectContext(required: string, query: string, available: 
 type MessageLike = { readonly role: string; readonly content: unknown };
 
 /** Pi's auto-compaction reserve: act only when a request would exceed contextWindow - reserveTokens. */
-export const CONTEXT_RESERVE_TOKENS = 16_384;
+const CONTEXT_RESERVE_TOKENS = 16_384;
 
 /** Conservative token estimate for request data, about four characters per token as Pi estimates text. */
 export function estimateRequestTokens(value: unknown): number {

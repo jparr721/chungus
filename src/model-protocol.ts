@@ -23,8 +23,3 @@ export function parseModelJson(text: string, role: string): Record<string, unkno
   return modelReplyRecord(modelJsonValue(text, role), `${role} reply`);
 }
 
-export function parseModelJsonArray(text: string, role: string): unknown[] {
-  const value = modelJsonValue(text, role);
-  if (!Array.isArray(value)) throw new ModelProtocolError(`${role} reply must be an array`);
-  return value;
-}

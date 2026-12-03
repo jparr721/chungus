@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseConfig, parseMode } from "../src/config.ts";
+import { modes, parseConfig, parseMode } from "../src/config.ts";
 import type { ResearchPolicy } from "../src/config.ts";
 import { parseTaskPlan, runTaskDriven } from "../src/pi/task-driven.ts";
 
@@ -42,7 +42,14 @@ function fixture(replies: readonly Record<string, unknown>[], candidates: readon
 const changed = (digest: string, checks = pass): Candidate => ({ digest, changed: true, checks });
 
 test("experimental mode is explicit and other modes remain valid", () => {
-  for (const mode of ["single", "gvs5h-v2", "pi-standard", "pi-gvs5h", "pi-task-driven", "pi-single-budgeted"]) assert.equal(parseMode(mode), mode);
+  for (const mode of ["pi-standard", "chungus-gorilla", "pi-task-driven", "pi-single-budgeted"]) assert.equal(parseMode(mode), mode);
+});
+
+test("Chungus has exactly four modes", () => {
+  assert.deepEqual([...modes], ["pi-standard", "chungus-gorilla", "pi-task-driven", "pi-single-budgeted"]);
+  for (const old of ["single", "gvs5h-v2", "single-budgeted", "task-driven-raw", "single-best-of-n"]) assert.throws(() => parseMode(old));
+  assert.throws(() => parseConfig({ bestOfN: 3 }), /Unknown config field bestOfN/);
+  assert.throws(() => parseConfig({ publicSamplePolicy: "strict" }), /Unknown config field publicSamplePolicy/);
 });
 
 test("planner rejects invalid, duplicate and cyclic dependencies", () => {

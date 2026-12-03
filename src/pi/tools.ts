@@ -1,13 +1,16 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { relative } from "node:path";
+import { createBashTool, createReadTool, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@earendil-works/pi-coding-agent";
+import { RE2JS } from "re2js";
 import { Type } from "typebox";
 import type { TSchema } from "typebox";
-import type { RoleTools } from "./session.ts";
+import type { RoleTools, ShellSettings } from "./session.ts";
 import type { RepositoryWorkspace } from "./workspace.ts";
 
 /** One tool result, matching native Pi's own 50 KB tool-output truncation. Longer content is paged. */
 export const OUTPUT_LIMIT = 51_200;
 const PAGE_BODY_LIMIT = OUTPUT_LIMIT - 256;
-// Display width of one matching line; the full line is always available through repo_read.
+// Display width of one matching line; repo_read shows the whole line.
 const MATCH_LINE_CHARS = 400;
 const fileOffsetParameter = Type.Optional(Type.Integer({
   minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Zero-based index in the sorted files for this path",
@@ -25,13 +28,66 @@ function nextOffset(end: number, total: number): number | "none" {
   return end < total ? end : "none";
 }
 
+/** A search pattern, compiled by RE2, the engine family of ripgrep's default engine and so of Pi's own grep: it runs in
+ * time linear in the line, so no pattern can block the process the way a backtracking engine can. Its syntax is RE2's,
+ * close to ripgrep's (a Unicode escape is \x{e9}, not \u00e9), which has no
+ * backreferences or lookaround. */
+function compileSearch(text: string) {
+  try { return RE2JS.compile(text); } catch (error) {
+    throw new Error(`Invalid regular expression: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 function defineTool<T extends TSchema>(tool: AgentTool<T>): AgentTool<T> {
   return tool;
 }
 
+/** Keys stay out of a role's shell, so a command cannot print one into a transcript: a variable whose name contains KEY,
+ * SECRET or TOKEN, in any case, is left out, as Codex CLI does with its opt-in secret-name exclusion
+ * (shell_environment_policy.ignore_default_excludes = false). The filter goes by name only: a command can still read a
+ * file that holds a key. */
+const SECRET_NAME = /KEY|SECRET|TOKEN/i;
+
+/** The shell a writing role gets: Pi's settings for it, and a call before each command, which can change the folder
+ * without changing the patch. */
+export interface RoleShell {
+  readonly settings?: ShellSettings;
+  ran(): void;
+}
+
+/** Standalone Pi's own read, as repo_read: a 1-indexed line offset, a line limit, and Pi's truncation and continuation
+ * notices. It reads through the workspace, which refuses a path outside the checkout or a protected one and reads only text;
+ * so its description, unlike Pi's, offers no images. */
+function readTool(workspace: RepositoryWorkspace, admit: () => void): RoleTools[number] {
+  const read = createReadTool(workspace.directory, { operations: {
+    // Pi checks access before reading; the workspace read refuses whatever access would.
+    access: async () => undefined,
+    readFile: async (absolutePath) => Buffer.from(await workspace.read(relative(workspace.directory, absolutePath))),
+  } });
+  return { ...read, name: "repo_read", label: "Read file", executionMode: "sequential",
+    description: `Read the contents of one permitted text file. Output is truncated to ${DEFAULT_MAX_LINES} lines or ` +
+      `${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, ` +
+      "continue with offset until complete.",
+    async execute(...args) { admit(); return read.execute(...args); } };
+}
+
+/** Standalone Pi's own bash with the user's Pi shell settings, run in the project folder. As with Claude Code's
+ * checkpoints, a file only a command changed is in no version or patch (see openRepository), so the tool sends file
+ * changes to the file tools. */
+function shellTool(directory: string, admit: () => void, shell: RoleShell): RoleTools[number] {
+  const { commandPrefix, shellPath } = shell.settings ?? {};
+  const bash = createBashTool(directory, { ...(commandPrefix ? { commandPrefix } : {}), ...(shellPath ? { shellPath } : {}),
+    exposeSessionEnvironment: false,
+    spawnHook: (spawn) => ({ ...spawn, env: Object.fromEntries(Object.entries(spawn.env).filter(([name]) => !SECRET_NAME.test(name))) }) });
+  return { ...bash, executionMode: "sequential",
+    description: `${bash.description} The working directory is the project folder. Use it to run commands such as the project's tests or build. Change files with repo_write, repo_edit and repo_remove: a file only a command changed is not part of the patch.`,
+    async execute(...args) { admit(); shell.ran(); return bash.execute(...args); } };
+}
+
 export function repositoryTools(workspace: RepositoryWorkspace, writable: boolean, admit: () => void,
   checkIds: readonly string[], check: (id: string, signal: AbortSignal | undefined) => Promise<unknown>,
-  recall?: { get(id: string): string | undefined; search(query: string): readonly { id: string; text: string }[] }): RoleTools {
+  recall?: { get(id: string): string | undefined; search(query: string): readonly { id: string; text: string }[] },
+  shell?: RoleShell): RoleTools {
   const definitions: RoleTools = [
     defineTool({ name: "repo_list", label: "List files", description: "List permitted checkout-relative files. Supply the next fileOffset to continue a paginated list.",
       parameters: Type.Object({ path: Type.Optional(Type.String()), fileOffset: fileOffsetParameter }),
@@ -51,36 +107,18 @@ export function repositoryTools(workspace: RepositoryWorkspace, writable: boolea
         if (fileOffset === 0 && end === files.length) return result(body);
         return result(`Files [${start}, ${end}) of ${files.length}. Next fileOffset ${nextOffset(end, files.length)}.\n${body}`);
       } }),
-    defineTool({ name: "repo_read", label: "Read file",
-      description: "Read one permitted text file. A paginated result shows the zero-based Unicode character range, total size, and next offset.",
-      parameters: Type.Object({
-        path: Type.String({ description: "Checkout-relative file path" }),
-        offset: Type.Optional(Type.Integer({
-          minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Zero-based Unicode character index to begin reading",
-        })),
-        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: OUTPUT_LIMIT, description: "Maximum file characters to return" })),
-      }),
-      executionMode: "sequential", async execute(_id, { path, offset = 0, limit = OUTPUT_LIMIT }) {
-        admit();
-        const text = await workspace.read(path);
-        const characters = Array.from(text);
-        if (offset === 0 && characters.length <= limit) return result(text);
-        const start = Math.min(offset, characters.length);
-        const end = Math.min(start + Math.min(limit, PAGE_BODY_LIMIT), characters.length);
-        const header = `Characters [${start}, ${end}) of ${characters.length}. Next offset ${nextOffset(end, characters.length)}.`;
-        return result(`${header}\n${characters.slice(start, end).join("")}`);
-      } }),
+    readTool(workspace, admit),
     defineTool({ name: "repo_search", label: "Search files",
-      description: "Find every line matching literal text (or a JavaScript regular expression when regex is true) in all permitted files. Results are path:line: text. Supply the next offset to continue a long result.",
+      description: "Find every line matching literal text (or a regular expression in RE2 syntax when regex is true) in all permitted files. Results are path:line: text. Supply the next offset to continue a long result.",
       parameters: Type.Object({
         text: Type.String({ minLength: 1 }), path: Type.Optional(Type.String()),
-        regex: Type.Optional(Type.Boolean({ description: "Treat text as a JavaScript regular expression" })),
+        regex: Type.Optional(Type.Boolean({ description: "Treat text as a regular expression in RE2 syntax, close to ripgrep's: no backreferences or lookaround, and a Unicode escape is \\x{e9}" })),
         offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Zero-based index of the first match to return" })),
       }),
       executionMode: "sequential", async execute(_id, input) {
         admit();
-        const pattern = input.regex ? new RegExp(input.text, "u") : undefined;
-        const matches = pattern ? (line: string) => pattern.test(line) : (line: string) => line.includes(input.text);
+        const pattern = input.regex ? compileSearch(input.text) : undefined;
+        const matches = pattern ? (line: string) => pattern.matcher(line).find() : (line: string) => line.includes(input.text);
         const files = await workspace.list(input.path);
         const start = input.offset ?? 0;
         const found: string[] = [];
@@ -144,9 +182,10 @@ export function repositoryTools(workspace: RepositoryWorkspace, writable: boolea
       executionMode: "sequential", async execute(_id, { path }) {
         admit(); await workspace.remove(path); return result(`Removed ${path}`);
       } }),
+    ...(shell ? [shellTool(workspace.directory, admit, shell)] : []),
   );
   if (checkIds.length) definitions.push(defineTool({ name: "repo_check", label: "Run declared check",
-    description: `Run a configured check in isolation. IDs: ${checkIds.join(", ")}`,
+    description: `Run a configured check in the project folder. IDs: ${checkIds.join(", ")}`,
     parameters: Type.Object({ id: Type.String() }), executionMode: "sequential", async execute(_id, { id }, signal) {
       admit(); return result(JSON.stringify(await check(id, signal)));
     } }));

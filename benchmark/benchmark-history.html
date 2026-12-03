@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chungus benchmark history</title>
+<style>
+:root{color-scheme:light dark;--paper:#fbfaf7;--ink:#182524;--dim:#4d6260;--line:#cdd8d2;--teal:#086756;--soft:#dfede6;--orange:#a95915;font:15px/1.5 system-ui,sans-serif}
+@media(prefers-color-scheme:dark){:root{--paper:#18201f;--ink:#f0f3ed;--dim:#b3c5bf;--line:#43524c;--teal:#7ed9b7;--soft:#28483d;--orange:#ffc280}}
+*{box-sizing:border-box}body{background:var(--paper);color:var(--ink);margin:0}main{max-width:1180px;margin:auto;padding:28px clamp(14px,4vw,48px) 48px}h1{font-size:clamp(26px,4vw,40px);margin:0}h2{font-size:21px;margin:32px 0 6px}p{margin:5px 0 12px;color:var(--dim)}.controls{display:flex;flex-wrap:wrap;gap:12px;align-items:end}label{display:grid;gap:3px;color:var(--dim)}select,button{font:inherit;background:var(--paper);color:var(--ink);border:1px solid var(--line);border-radius:5px;padding:5px 9px;max-width:100%}button{cursor:pointer}select:focus,button:focus{outline:2px solid var(--teal)}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:13px}th,td{text-align:right;border-bottom:1px solid var(--line);padding:6px;vertical-align:middle}th:first-child,td:first-child{text-align:left}th{font-weight:600}.yes{color:var(--teal);background:var(--soft)}.note{font-size:13px}.partial{color:var(--orange)}.chart{width:100%;max-width:820px;height:auto;display:block}.chart text{fill:var(--ink);font:13px system-ui}.chart .grid{stroke:var(--line)}.point{fill:var(--teal);stroke:var(--paper);stroke-width:1}.baseline{fill:var(--orange)}.bar{fill:var(--teal)}.axisTitle{font-weight:600}a{color:var(--teal)}#status{color:var(--ink)}details{margin-top:16px}summary{cursor:pointer}#raw td{white-space:nowrap}code{overflow-wrap:anywhere}#figure{overflow:auto}.stamp{font-size:13px}
+</style></head>
+<body><main><h1>Chungus benchmark history</h1><p class="stamp" id="stamp"></p>
+<div class="controls"><label>Benchmark version<select id="version"></select></label><button id="export" type="button">Export trial measurements (CSV)</button></div>
+<p id="status"></p>
+<details><summary>What do the setups test?</summary>
+<p>Each run prepared by <code>harbor_benchmark.py</code> gives every setup the same tasks, model and thinking level, and Harbor grades each attempt with the task's official check. Standalone Pi is Harbor's Pi agent. Every other setup runs Chungus's own command line in one of its modes, with or without a settings file; the table below names each setup's mode, and the run's <code>plan.json</code> holds each settings file.</p>
+<p id="setupList"></p></details>
+<p class="note">“Solved / settled” counts tasks that passed the official check out of all attempts Harbor finished. An unsolved attempt is a model failure (the agent ended normally and Harbor graded it 0), a harness failure (Harbor gave no grade, Harbor recorded an error for standalone Pi, or the agent's own run ended in an error that was not the provider's), or a provider failure (the model provider kept failing until the agent's retries ran out). Resume runs provider failures again; every other finished attempt is final. Attempts not finished yet are left out of both numbers.</p>
+<h2>Cost and solve rate</h2><p>One point per setup with settled attempts and a measured cost. Horizontal positions use a logarithmic USD scale. Numbered points match the table.</p>
+<div id="figure"></div><div class="scroll"><table id="summary"></table></div>
+<p class="note">Settled spend counts each finished attempt, solved or not. Recorded spend also counts attempts interrupted or failed on the provider before they ran again. ≥ marks a priced subtotal with unpriced calls. Runs in progress can accrue additional spend.</p>
+<details><summary>Tokens, calls and price coverage by setup</summary><div class="scroll"><table id="telemetry"></table></div><p class="note">Means use the settled attempts that reported each metric. Coverage counts attempts whose every model call is priced.</p></details>
+<h2>Measurements by version</h2>
+<div class="controls"><label>Setup<select id="arm"></select></label><label>Metric<select id="metric"></select></label><label>Task<select id="task"></select></label><label>Match versions<select id="matching"><option value="pairwise">Each against selected version</option><option value="all">Same pairs across all versions</option></select></label></div>
+<p id="historyNote"></p><div id="history"></div>
+<h2>Task outcomes</h2>
+<p>✓ solved · × model failure · ! harness failure · ? provider failure · … not finished. Repeated attempts show solves / settled. Select a cell for the attempt costs.</p>
+<div class="scroll"><table id="matrix"></table></div><p id="detail" aria-live="polite"></p>
+<label>Solved and missed bugs for<select id="outcomeSetup"></select></label>
+<div id="outcomeLists" aria-live="polite"></div>
+<details><summary>Measurement definitions and provenance</summary><p id="provenance"></p>
+<p>Costs are the runner's: each model call is priced from the provider's bill, then a price in the benchmark settings, then Pi's catalog price; a call with none of these is unpriced and its tokens are still counted. Decision-model spend is the part of each Chungus attempt spent on calls in a decision role. These are inference costs in USD; infrastructure, energy and in-flight calls are outside them.</p>
+<p id="prices"></p>
+<p>History uses identical task checksums and attempt numbers under the same dataset revision, model, thinking level, Pi version and time-limit setting. Versions with no finished attempts for the selected setup are excluded. The common sample can be small for interrupted runs. A missing metric never counts as zero. Agent time excludes Harbor setup and grading; attempts over the task's declared agent limit are counted per setup. Input includes cache reads and writes. Cache reads are also displayed separately. The CSV includes per-attempt provenance and coverage.</p></details>
+</main><script type="application/json" id="data"><!-- HISTORY_DATA --></script>
+<script>
+"use strict";
+const data=JSON.parse(document.getElementById("data").textContent),runs=data.runs;
+const by=id=>document.getElementById(id);
+const esc=v=>String(v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const label=k=>k;
+const number=(n,d=2)=>Number.isFinite(n)?n.toLocaleString("en-US",{maximumFractionDigits:d}):"—";
+const money=(n,partial=false)=>Number.isFinite(n)?(partial?"≥":"")+"$"+n.toFixed(n<0.1?4:2):"—";
+const opts=(el,options)=>el.replaceChildren(...options.map(([id,text])=>new Option(text,id)));
+const table=(heads,rows)=>"<thead><tr>"+heads.map(h=>"<th>"+esc(h)+"</th>").join("")+"</tr></thead><tbody>"+rows.map(r=>"<tr>"+r.map(x=>"<td>"+x+"</td>").join("")+"</tr>").join("")+"</tbody>";
+const metricNames={grade:"Solve rate",usd:"Mean cost per settled attempt (USD)",minutes:"Mean agent time (minutes)",input:"Mean input tokens",output:"Mean output tokens",cacheRead:"Mean cache-read tokens",calls:"Mean model calls",decisionUsd:"Mean decision-model spend (USD)"};
+const tag=r=>runs.some(other=>other!==r&&other.version===r.version)?r.directory:r.version;
+const svg=(width,height,body,title)=>'<svg class="chart" role="img" aria-label="'+esc(title)+'" viewBox="0 0 '+width+' '+height+'"><title>'+esc(title)+'</title>'+body+'</svg>';
+let idx=runs.length-1;
+function scatter(run){
+  const points=run.setups.filter(c=>c.settled>0&&c.settledUsd>0);
+  if(!points.length){by("figure").textContent="No settled measurements available.";return;}
+  const costs=points.map(c=>c.settledUsd/c.settled);
+  const low=Math.floor(Math.log10(Math.min(...costs))), high=Math.max(low+1,Math.ceil(Math.log10(Math.max(...costs))));
+  const x=v=>66+(Math.log10(v)-low)/(high-low)*662,y=v=>210-v*174;
+  let picture="";
+  for(const q of [0,.25,.5,.75,1])picture+='<line class="grid" x1="66" x2="728" y1="'+y(q)+'" y2="'+y(q)+'"/><text text-anchor="end" x="58" y="'+(y(q)+4)+'">'+(100*q)+'%</text>';
+  for(let i=low;i<=high;i++){const at=x(10**i);picture+='<line class="grid" y1="36" y2="210" x1="'+at+'" x2="'+at+'"/><text x="'+at+'" y="232" text-anchor="middle">'+number(10**i,6)+'</text>';}
+  picture+='<text x="66" y="18">Official solve rate on settled attempts</text><text x="395" y="258" text-anchor="middle">Mean inference USD per settled attempt · log scale</text>';
+  for(const c of points){const cx=x(c.settledUsd/c.settled),cy=y(c.solved/c.settled);const title=label(c.id)+" · "+c.solved+"/"+c.settled+" · "+money(c.settledUsd/c.settled,c.partial);
+    picture+='<circle class="point '+(c.agent==="pi"?"baseline":"")+'" cx="'+cx+'" cy="'+cy+'" r="7"><title>'+esc(title)+'</title></circle><text x="'+(cx+6)+'" y="'+(cy-9)+'">'+(run.setups.indexOf(c)+1)+'</text>';}
+  by("figure").innerHTML=svg(770,270,picture,"Inference cost and solve rate");
+}
+function matchedHistory(){
+  const current=runs[idx],arm=by("arm").value,metric=by("metric").value,task=by("task").value;
+  const versions=runs.filter(r=>r.comparison===current.comparison&&r.slots.some(s=>s.setup===arm&&s.effective?.grade!=null&&(task==="*"||s.task===task)));
+  const lists=versions.map(r=>new Map(r.slots.filter(s=>s.setup===arm&&s.effective?.grade!=null&&(task==="*"||s.task===task)).map(s=>[JSON.stringify([s.task,r.taskIdentities[s.task],s.attempt]),s.effective])));
+  const target=lists[versions.indexOf(current)], strict=by("matching").value==="all";
+  if(!target){by("historyNote").textContent="The selected version has no finished attempt for this choice.";by("history").textContent="";return;}
+  const measured=(m,k)=>Number.isFinite(m.get(k)?.[metric]);
+  const keys=[...target.keys()].filter(k=>measured(target,k)&&(!strict||lists.every(m=>measured(m,k))));
+  const pairs=lists.map(m=>keys.filter(k=>measured(m,k)));
+  by("historyNote").textContent=strict?"All versions use the same settled pairs.":"Each row compares a version with the selected version on their common settled pairs. Rows can cover different tasks.";
+  if(!pairs.some(p=>p.length)){by("history").textContent="No shared settled pairs with this measurement.";return;}
+  const average=(map,group)=>group.length?group.reduce((v,k)=>v+map.get(k)[metric],0)/group.length:null;
+  const vals=lists.map((m,i)=>average(m,pairs[i])), refs=pairs.map(group=>average(target,group));
+  const max=Math.max(...vals,...refs,1e-12);let b="";
+  versions.forEach((v,i)=>{const y=18+i*32,n=vals[i],isCost=["usd","decisionUsd"].includes(metric);
+    const fmt=(value,map)=>isCost?money(value,pairs[i].some(k=>!map.get(k).complete)):metric==="grade"&&value!==null?number(value*100,1)+"%":number(value);
+    const txt=fmt(n,lists[i])+" / "+fmt(refs[i],target)+"  (n="+pairs[i].length+")";
+    const name=tag(v).replace(/^chungus-/,"");
+    b+='<text x="4" y="'+y+'">'+esc(name)+'</text><rect class="bar" x="226" y="'+(y-12)+'" width="'+(250*n/max)+'" height="11"/><text x="493" y="'+y+'">'+esc(txt)+'</text>';});
+  by("historyNote").textContent+=" Values show row version / selected version.";
+  by("history").innerHTML=svg(750,versions.length*32+4,b,metricNames[metric]+" across matched versions");
+}
+function showOutcomeLists(){
+ const run=runs[idx], setup=by("outcomeSetup").value;
+ const content=document.createDocumentFragment();
+ for(let attempt=1;attempt<=run.attempts;attempt++){
+   const lists={Solved:[],"Model failure":[],"Harness failure":[],"Provider failure":[],"Not finished":[]};
+   for(const slot of run.slots){
+     if(slot.setup!==setup || slot.attempt!==attempt)continue;
+     const o=slot.effective?.outcome;
+     const outcome=o==="solved"?"Solved":o==="model failure"?"Model failure":o==="harness failure"?"Harness failure":o==="provider failure"?"Provider failure":"Not finished";
+     lists[outcome].push(slot.task);
+   }
+   if(run.attempts>1){
+     const heading=document.createElement("h3");
+     heading.textContent="Attempt "+attempt;
+     content.append(heading);
+   }
+   for(const [outcome,bugs] of Object.entries(lists)){
+     if(!bugs.length && (outcome==="Harness failure" || outcome==="Provider failure" || outcome==="Not finished"))continue;
+     const line=document.createElement("p"), title=document.createElement("strong");
+     title.textContent=outcome+" ("+bugs.length+")";
+     line.append(title," · "+(bugs.sort().join(", ")||"None"));
+     content.append(line);
+   }
+ }
+ by("outcomeLists").replaceChildren(content);
+}
+function show(){
+ const r=runs[idx];const cs=r.setups,pi=cs.find(c=>c.agent==="pi"),base=pi?r.slots.filter(s=>s.setup===pi.id):[];
+ const setup=by("outcomeSetup"), previous=setup.value;
+ opts(setup,cs.map(c=>[c.id,label(c.id)]));
+ if(cs.some(c=>c.id===previous))setup.value=previous;
+ showOutcomeLists();
+ const pairs=new Map(base.map(s=>[JSON.stringify([s.task,s.attempt]),s.effective]));
+ by("status").textContent=r.model+" · thinking "+r.thinking+" · "+r.controls+" control-qualified tasks · "+r.attempts+" attempt(s) per task · "+cs.reduce((n,c)=>n+c.settled,0)+" of "+r.slots.length+" settled · "+(r.taskTimeLimits?"task time limits on":"no time limit");
+ by("setupList").textContent=cs.map(c=>c.id+": "+(c.agent==="pi"?"standalone Pi":"Chungus "+c.mode+(c.settings?" with settings "+c.settings.slice(0,12):" without settings"))).join(" · ");
+ by("prices").textContent="Price settings for this run: "+(Object.entries(r.prices||{}).map(([m,p])=>m+" "+Object.entries(p).map(([k,v])=>k+" $"+v+"/M").join(", ")).join("; ")||"none")+". Decision models: "+((r.decisionModels||[]).join(", ")||"none")+".";
+ by("provenance").textContent=r.dataset+" · "+r.revision+" · implementation "+r.sha+(data.skipped?.length?" · not shown: "+data.skipped.map(x=>x.directory+" ("+x.reason+")").join(", "):"");
+ by("summary").innerHTML=table(["Setup","Solved / settled","Model failures","Harness failures","Provider failures","Settled spend","USD / attempt","vs Pi¹","USD / solve","Decision-model USD","Recorded spend","Min / attempt","Over time limit"],cs.map((c,i)=>{
+   const matched=r.slots.filter(s=>s.setup===c.id&&s.effective&&Number.isFinite(s.effective.usd)&&pairs.get(JSON.stringify([s.task,s.attempt]))&&Number.isFinite(pairs.get(JSON.stringify([s.task,s.attempt])).usd));
+   const piSum=matched.reduce((n,s)=>n+pairs.get(JSON.stringify([s.task,s.attempt])).usd,0), ratio=piSum&&c.agent!=="pi"?matched.reduce((n,s)=>n+s.effective.usd,0)/piSum:null;
+   const lower=matched.some(s=>!s.effective.complete),unknownBase=matched.some(s=>!pairs.get(JSON.stringify([s.task,s.attempt])).complete);
+   const ratioText=ratio==null||unknownBase?"—":(lower?"≥":"")+number(ratio,1)+"×";
+   return [esc((i+1)+". "+label(c.id)),c.solved+" / "+c.settled,c.modelFailures,c.harnessFailures,c.providerFailures,money(c.priced?c.settledUsd:null,c.partial),money(c.priced?c.settledUsd/c.settled:null,c.partial),'<span title="'+matched.length+' matched pairs">'+ratioText+'</span>',money(c.solved&&c.priced?c.settledUsd/c.solved:null,c.partial),money(c.priced?c.decisionUsd:null,c.partial),money(c.pricedAll?c.allUsd:null,c.partialAll),number(c.minutes,1),c.overLimit];}));
+ const summary=by("summary");summary.createCaption().textContent="¹ Spend ratio on the same settled task/attempt pairs as standalone Pi.";
+ const telemetry=r.slots.filter(s=>s.effective);
+ by("telemetry").innerHTML=table(["Setup","Mean input","Mean output","Mean cache read","Mean calls","Price coverage","Recorded USD / solve"],cs.map(c=>{
+   const rows=telemetry.filter(s=>s.setup===c.id);
+   const covered=k=>number(c[k],1)+" ("+rows.filter(s=>Number.isFinite(s.effective[k])).length+"/"+c.settled+")";
+   return [esc(label(c.id)),covered("input"),covered("output"),covered("cacheRead"),covered("calls"),(c.settled-c.partial)+"/"+c.settled,money(c.solved&&c.pricedAll?c.allUsd/c.solved:null,c.partialAll)];
+ }));
+ scatter(r);
+ const prevArm=by("arm").value,prevTask=by("task").value;opts(by("arm"),cs.map(c=>[c.id,label(c.id)]));
+ by("arm").value=cs.some(c=>c.id===prevArm)?prevArm:cs[0]?.id;
+ opts(by("task"),[["*","All matched tasks"],...Object.keys(r.taskIdentities).map(t=>[t,t])]);if(prevTask in r.taskIdentities)by("task").value=prevTask;
+ const groups=new Map();for(const s of r.slots){const k=JSON.stringify([s.task,s.setup]);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(s);}
+ by("matrix").innerHTML=table(["Task",...cs.map(c=>label(c.id))],Object.keys(r.taskIdentities).map((t,ti)=>[esc(t.split("__").at(-1)),...cs.map((c,ci)=>{
+   const matches=groups.get(JSON.stringify([t,c.id]))||[],settled=matches.filter(s=>s.effective),wins=settled.filter(s=>s.effective.outcome==="solved").length;
+   const o=matches.length===1?matches[0].effective?.outcome:null;
+   const mark=matches.length===1?(o==="solved"?"✓":o==="model failure"?"×":o==="harness failure"?"!":o==="provider failure"?"?":"…"):wins+"/"+settled.length;
+   return '<button type="button" class="'+(wins?"yes":"")+'" data-t="'+ti+'" data-c="'+ci+'" aria-label="'+esc(t+" "+label(c.id)+" "+mark)+'">'+mark+'</button>';})]));
+ by("matrix").onclick=e=>{const el=e.target.closest("[data-t]");if(!el)return;const t=Object.keys(r.taskIdentities)[+el.dataset.t],c=cs[+el.dataset.c].id;
+   const a=groups.get(JSON.stringify([t,c]));by("detail").textContent=t+" · "+label(c)+" · "+a.map(s=>"Attempt "+s.attempt+" — "+(s.records.map(v=>v.source+(v.outcome===v.source?"":" "+(v.outcome??"not finished"))+(v.error?" ("+v.error+")":"")+" "+money(v.usd,!v.complete)).join(", ")||"not finished")).join(" / ");};
+ by("detail").textContent="";matchedHistory();
+}
+function exportCsv(){
+ const head=["version","implementation","task","setup","attempt","source","outcome","error","known_usd","cost_complete","cost_sources","decision_known_usd","unpriced_calls","calls","input_tokens","output_tokens","cache_read_tokens","agent_minutes","over_declared_limit"];
+ const rows=[head];for(const r of runs)for(const s of r.slots){for(const v of s.records)rows.push([r.version,r.sha,s.task,s.setup,s.attempt,v.source,v.outcome,v.error,v.usd,v.complete,v.sources.join(" "),v.decisionUsd,v.unpriced,v.calls,v.input,v.output,v.cacheRead,v.minutes,v.overLimit]);
+ if(!s.effective)rows.push([r.version,r.sha,s.task,s.setup,s.attempt,"not finished",...Array(head.length-6).fill(null)]);}
+ const cell=v=>'"'+String(v??"").replaceAll('"','""')+'"';const blob=new Blob([rows.map(r=>r.map(cell).join(",")).join("\r\n")],{type:"text/csv;charset=utf-8"});const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="benchmark-history.csv";a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
+}
+by("stamp").textContent="Runs read "+new Date(data.generatedAt).toLocaleString();
+opts(by("version"),runs.map((r,i)=>[i,tag(r)]));by("version").value=String(idx);
+opts(by("metric"),Object.entries(metricNames));by("version").onchange=()=>{idx=Number(by("version").value);show();};
+for(const id of ["arm","metric","task","matching"])by(id).onchange=matchedHistory;
+by("outcomeSetup").onchange=showOutcomeLists;
+by("export").onclick=exportCsv;show();
+</script></body></html>
