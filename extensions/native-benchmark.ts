@@ -17,7 +17,7 @@ function benchmarkRoot(moduleDirectory: string, files: readonly string[]) {
 
 /** The installed Harbor benchmark runner. It checks its own dependencies. */
 export function harborRunner(moduleDirectory = import.meta.dirname) {
-  const script = "research/round2/benchmark/harbor_benchmark.py";
+  const script = "benchmark/harbor_benchmark.py";
   const root = benchmarkRoot(moduleDirectory, [script]);
   return { root, script: join(root, script) };
 }

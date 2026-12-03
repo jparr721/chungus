@@ -14,7 +14,7 @@ interface Manifest {
   };
 }
 
-const root = new URL("../../../", import.meta.url);
+const root = new URL("../", import.meta.url);
 const manifest = JSON.parse(readFileSync(new URL("reference/manifest.json", root), "utf8")) as Manifest;
 
 test("the paper's LCB-100 ordered IDs are a byte-exact copy of the pinned upstream list", () => {

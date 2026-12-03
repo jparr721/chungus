@@ -4,7 +4,7 @@ These are the research variants as ordinary Chungus settings files. Pass one to 
 file:
 
 ```
-/chungus --mode pi-task-driven --config research/round2/benchmark/settings/selected.json -- TASK
+/chungus --mode pi-task-driven --config benchmark/settings/selected.json -- TASK
 ```
 
 Every value the variant depends on is written out: none of them falls back to a `src/config.ts` default.

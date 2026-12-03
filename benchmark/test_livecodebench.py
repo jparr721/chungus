@@ -22,7 +22,7 @@ from harbor.models.task.verifier_mode import resolve_task_verifier_mode, resolve
 import benchmark_settings
 import livecodebench
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "https://huggingface.co/datasets/livecodebench/code_generation_lite"
 REVISION = "0fe84c3912ea0c4d4a78037083943e8f0c4dd505"
 SHARD = "test6.jsonl"

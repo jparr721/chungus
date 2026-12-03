@@ -58,8 +58,8 @@ test("history reads runs prepared by the runner and lists the runs it cannot rea
   assert.equal(history.runs.length, 1);
   assert.deepEqual(history.skipped, [
     { directory: "newer", reason: "not prepared by this version of harbor_benchmark.py" },
-    { directory: "old", reason: "prepared before failures were classified three ways (plan schema 2); see snapshots/2026-12-01" },
-    { directory: "older", reason: "prepared before failures were classified three ways (plan schema 1); see snapshots/2026-12-01" },
+    { directory: "old", reason: "prepared before failures were classified three ways (plan schema 2)" },
+    { directory: "older", reason: "prepared before failures were classified three ways (plan schema 1)" },
     { directory: "unknown", reason: "not prepared by this version of harbor_benchmark.py" }]);
   const [loaded] = history.runs;
   assert.deepEqual([loaded.dataset, loaded.revision], ["d", "r"], "the plan records its source under source");

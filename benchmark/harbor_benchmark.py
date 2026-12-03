@@ -56,8 +56,8 @@ from release_files import read_regular, sha, tree_digest
 import livecodebench
 import swe_rebench
 
-ROOT = Path(__file__).resolve().parents[3]
-BENCHMARK = ROOT / "research/round2/benchmark"
+ROOT = Path(__file__).resolve().parents[1]
+BENCHMARK = ROOT / "benchmark"
 # The built Chungus command, relative to the package root: every Chungus trial runs it.
 BUILT_CLI = "dist/src/cli.js"
 # Each benchmark kind's module. The runner reads a kind only through these four functions:

@@ -29,12 +29,12 @@ test("native preparation does not forward API credentials", () => {
 test("the Harbor benchmark needs only the installed runner script; the runner checks its own dependencies", async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "chungus-runner-assets-")));
   t.after(() => rm(root, { recursive: true, force: true }));
-  await mkdir(join(root, "research/round2/benchmark"), { recursive: true });
+  await mkdir(join(root, "benchmark"), { recursive: true });
   await mkdir(join(root, "dist/extensions"), { recursive: true });
   assert.throws(() => harborRunner(join(root, "dist/extensions")), /assets are missing/);
-  await writeFile(join(root, "research/round2/benchmark/harbor_benchmark.py"), "fixture");
+  await writeFile(join(root, "benchmark/harbor_benchmark.py"), "fixture");
   assert.deepEqual(harborRunner(join(root, "dist/extensions")),
-    { root, script: join(root, "research/round2/benchmark/harbor_benchmark.py") });
+    { root, script: join(root, "benchmark/harbor_benchmark.py") });
 });
 
 // A fixture Pi catalog: each provider's API key environment variable is known only to its own auth resolver.
@@ -661,9 +661,9 @@ test("contract: the real runner's setups reply is what the extension reads", asy
     setups: [{ id: "pi", decisionModel: null }, { id: "pi-task-driven_ranked", decisionModel: { mode: "native-classifier", provider: "acme", id: "ranker" } }],
     tasks: 2, attempts: 2, parallel: 5, trials: 8 });
   const defaults = await describeHarborBenchmark();
-  assert.equal(defaults.settings, join(harborRunner().root, "research/round2/benchmark/harbor-benchmark.json"));
+  assert.equal(defaults.settings, join(harborRunner().root, "benchmark/harbor-benchmark.json"));
   assert.deepEqual(defaults.setups.map(setup => setup.id), ["chungus-gorilla"]);
-  const livecodebench = await describeHarborBenchmark(join(harborRunner().root, "research/round2/benchmark/livecodebench.json"));
+  const livecodebench = await describeHarborBenchmark(join(harborRunner().root, "benchmark/livecodebench.json"));
   assert.deepEqual([livecodebench.benchmark, livecodebench.setups.map(setup => setup.id), livecodebench.tasks],
     ["livecodebench", ["pi", "pi-standard_lcb-single", "chungus-gorilla_lcb-chungus-gorilla"], 100]);
   await writeFile(join(root, "old.json"), json({ output: "runs" }));
@@ -704,7 +704,7 @@ test("contract: the real runner's argument parser accepts every command the exte
   assert.deepEqual([...new Set(commands.map(([phase]) => phase))].sort(), ["cleanup", "controls", "live", "prepare", "report", "resume"]);
   const check = "import json, sys\nsys.path.insert(0, sys.argv[1])\nimport harbor_benchmark\n" +
     "for argv in json.loads(sys.argv[2]):\n    harbor_benchmark.parser().parse_args(argv)\nprint('ok')";
-  const { stdout } = await promisify(execFile)(python, ["-B", "-c", check, join(harborRunner().root, "research/round2/benchmark"),
+  const { stdout } = await promisify(execFile)(python, ["-B", "-c", check, join(harborRunner().root, "benchmark"),
     JSON.stringify(commands)], { env: preparationEnvironment(), encoding: "utf8" });
   assert.equal(stdout.trim(), "ok");
 });

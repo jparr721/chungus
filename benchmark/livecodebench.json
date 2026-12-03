@@ -1,7 +1,7 @@
 {
   "benchmark": "livecodebench",
   "release": "~/.cache/chungus/benchmarks/livecodebench",
-  "releaseInventory": "../../../reference/manifest.json",
+  "releaseInventory": "../reference/manifest.json",
   "cohort": "lcb100_hardest_v6.json",
   "runs": "~/.cache/chungus/benchmarks/livecodebench-runs",
   "tasks": null,
@@ -16,7 +16,7 @@
   "sampleCheckTimeoutMs": 10000,
   "setups": [
     {"id": "pi", "agent": "pi"},
-    {"mode": "pi-standard", "settings": "../../../configs/lcb-single.json"},
-    {"mode": "chungus-gorilla", "settings": "../../../configs/lcb-chungus-gorilla.json"}
+    {"mode": "pi-standard", "settings": "../configs/lcb-single.json"},
+    {"mode": "chungus-gorilla", "settings": "../configs/lcb-chungus-gorilla.json"}
   ]
 }

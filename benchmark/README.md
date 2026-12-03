@@ -11,7 +11,7 @@ From the Chungus checkout, with Harbor's Python (here in Harbor's uv tool enviro
 ```sh
 bun run build
 PY=~/.local/share/uv/tools/harbor/bin/python
-B=research/round2/benchmark/harbor_benchmark.py
+B=benchmark/harbor_benchmark.py
 $PY $B setups [--settings FILE]
 $PY $B prepare --output RUN [--settings FILE] --model PROVIDER/ID --thinking LEVEL \
   --allow-host HOST [--allow-host HOST] --key-env NAME [--decision-key-env NAME] [--version LABEL]
@@ -42,7 +42,7 @@ A settings file names its kind with `benchmark` (default `swe-rebench`). The kin
 | --- | --- | --- | --- |
 | `benchmark` | `swe-rebench` | `livecodebench` | The benchmark kind |
 | `release` | `~/.cache/chungus/benchmarks/swe-rebench-07-2026` | `~/.cache/chungus/benchmarks/livecodebench` | SWE-rebench: the downloaded release folder. LiveCodeBench: where `prepare` caches the dataset shards and evaluator files |
-| `releaseInventory` | `swe-rebench-2026-07-r4-provenance.json` | `../../../reference/manifest.json` | What the source is checked against. SWE-rebench: the release's dataset, revision, tree hash, Harbor version, languages, network-required tasks and each task's publication dates. LiveCodeBench: the manifest's `liveCodeBench` section, which pins the dataset shards, LCB-100's expected counts and the evaluator |
+| `releaseInventory` | `swe-rebench-2026-07-r4-provenance.json` | `../reference/manifest.json` | What the source is checked against. SWE-rebench: the release's dataset, revision, tree hash, Harbor version, languages, network-required tasks and each task's publication dates. LiveCodeBench: the manifest's `liveCodeBench` section, which pins the dataset shards, LCB-100's expected counts and the evaluator |
 | `cohort` | `swe-rebench-control-cohort.json` | `lcb100_hardest_v6.json` | The tasks to run. SWE-rebench: each with its frozen statement, instruction and verifier hashes. LiveCodeBench: a JSON array of problem IDs |
 | `tasks` | `null` | `null` | `null` for every cohort task, or a list of cohort task IDs |
 | `attempts` | `1` | `3` | Attempts per task and setup |
@@ -61,7 +61,7 @@ The default SWE-rebench run is `chungus-gorilla` with no settings file, one atte
 
 [livecodebench-smoke.json](livecodebench-smoke.json) sets only `benchmark`, `cohort` ([lcb-smoke-cohort.json](lcb-smoke-cohort.json), five problems) and `references` ([lcb-smoke-references.json](lcb-smoke-references.json)), so its controls run both `nop` and `oracle`. LCB-100 has no references: its tasks run only `nop`, and a task whose empty `solution.py` scores 0 is eligible.
 
-The shipped `livecodebench.json` names its images by tag, and `reference/manifest.json` leaves the evaluator's `files`, `requirements` and `timeoutSec` empty, so `prepare` and `review` refuse it. Filling them in needs Docker and the network: steps 1 and 3 of the plan's [steps that cost money or need Docker](../../../docs/plans/2026-12-02-benchmarks-on-harbor.md#steps-that-cost-money-or-need-docker-each-needs-the-owners-approval).
+The shipped `livecodebench.json` names its images by tag, and `reference/manifest.json` leaves the evaluator's `files`, `requirements` and `timeoutSec` empty, so `prepare` and `review` refuse it. Filling them in needs Docker and the network; the [usage guide](../docs/usage.md#benchmarks) lists both steps.
 
 ## What a run records
 
@@ -71,20 +71,12 @@ The shipped `livecodebench.json` names its images by tag, and `reference/manifes
 - An attempt about to run again is first moved aside as `*.interrupted-<id>` or `*.provider-failure-<id>`. `trials.json` lists these under `archived`, each with its `reason` (`interrupted` or `provider failure`) and its spend.
 - `summary.json`, `trials.json` and `report.html`, rewritten after every settled trial and by `report`.
 
-Each trial's `outcome` is `solved`, `model failure`, `harness failure` or `provider failure`, as `outcomes.py` defines them; the [usage guide](../../../docs/usage.md#benchmarks) quotes the definitions. For a Chungus trial with a grade, Chungus's recorded state decides, not the error Harbor recorded. Every finished trial counts in the solve rate.
+Each trial's `outcome` is `solved`, `model failure`, `harness failure` or `provider failure`, as `outcomes.py` defines them; the [usage guide](../docs/usage.md#benchmarks) quotes the definitions. For a Chungus trial with a grade, Chungus's recorded state decides, not the error Harbor recorded. Every finished trial counts in the solve rate.
 
 For each setup the report shows the solve rate, the four outcome counts, the mean cost and how many trials are fully priced, the cost sources, decision-model spend, mean tokens, agent time, trials over the task's declared agent limit, and the rerun attempts with their spend; `summary.json` also counts harness failures by reason. Each Chungus setup is compared with standalone Pi and, for a setup with a settings file, with its mode without settings, on the same task and attempt. Each model call's cost comes from the provider's bill, then a `prices` entry, then Pi's catalog; a call with none of these is unpriced, its tokens are still counted, and the trial's cost is marked incomplete. The report also lists the tasks eligible without a reference control.
 
 ## History
 
-The [December 1 snapshot](snapshots/2026-12-01/README.md), corrected on December 2, has the published six-setup comparison. It counts Harbor's grade for every run of the published run, including the ten that ended in an error (each graded 0), and counts no retries. Standalone Pi solved 10 of 24 bugs; the best Chungus setups solved 9.
+The results so far, bug by bug, are in [docs/results.md](../docs/results.md).
 
-**These results are superseded.** The benchmark path ran a different Chungus from the one a user runs, and the run had other limits: benchmark-only settings; no checks or compaction in any setup and the context-selection setting `full` (nothing excluded), and no decision model in Standard and Task-driven; one attempt per setup; the 3,000-second agent time limit lifted; and the same 24 bugs also used to debug and tune Chungus. See the [audit](../../../docs/audit/2026-12-02-what-went-wrong.md). The snapshot's cost plot, PNG grid and dashboard are from the December 1 version, which counted retries, and are superseded too.
-
-The published run differs from what this page describes:
-
-- It used six setups with one attempt each, not the default setups. The planned run of every ablation (`chungus-2026-11-29T05-40-30-039Z`, 21 setups × 3 attempts) stopped after about 130 trials.
-- Two of its trials stopped because Jev rejected a request as too large, although requests were already split using an estimate of Jev's window. Re-splitting a request after Jev rejects it was added afterwards (commit `3e308da`) and was not part of the published run.
-- The runner and dashboard it used treated a run that ended in an error as ungraded. The corrected snapshot counts Harbor's recorded grade of 0 for those runs instead.
-
-Run `node research/round2/benchmark/benchmark-history.mjs RUNS_FOLDER [OUTPUT.html]` to build a history page (default `RUNS_FOLDER/history.html`) from every run `harbor_benchmark.py` prepared in that folder; add `--watch` to refresh it as trials settle. The page reads each run's own `plan.json`, `controls.json` and `trials.json` and adds no pricing of its own. Runs with an earlier plan schema, or prepared by another runner, are listed as not shown. For each setup it shows solved, model, harness and provider failures, spend, decision-model spend and time over the declared limit; its CSV export includes the rerun attempts. For historical comparisons, choose a setup and metric, then optionally a task. By default, each version is compared with the selected version on their shared settled attempts. Choose "Same pairs across all versions" to use one common sample throughout the chart.
+Run `node benchmark/benchmark-history.mjs RUNS_FOLDER [OUTPUT.html]` to build a history page (default `RUNS_FOLDER/history.html`) from every run `harbor_benchmark.py` prepared in that folder; add `--watch` to refresh it as trials settle. The page reads each run's own `plan.json`, `controls.json` and `trials.json` and adds no pricing of its own. Runs with an earlier plan schema, or prepared by another runner, are listed as not shown. For each setup it shows solved, model, harness and provider failures, spend, decision-model spend and time over the declared limit; its CSV export includes the rerun attempts. For historical comparisons, choose a setup and metric, then optionally a task. By default, each version is compared with the selected version on their shared settled attempts. Choose "Same pairs across all versions" to use one common sample throughout the chart.

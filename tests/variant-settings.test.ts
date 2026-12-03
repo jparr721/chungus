@@ -1,4 +1,4 @@
-// The research variants as ordinary settings files (research/round2/benchmark/settings/*.json): each loads
+// The research variants as ordinary settings files (benchmark/settings/*.json): each loads
 // through the normal config loader and states every value. These files are the one list of variants.
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { loadConfig } from "../src/config.ts";
 
-const directory = join(import.meta.dirname, "..", "research", "round2", "benchmark", "settings");
+const directory = join(import.meta.dirname, "..", "benchmark", "settings");
 const files = (await readdir(directory)).filter((name) => name.endsWith(".json")).sort();
 const schedulerFields = ["order", "manager", "managerRetries", "finalizer", "earlyStop", "entryRouting", "effort", "effortLevels"];
 const contextFields = ["selection", "maxChars", "compaction", "observationChars", "recentObservations", "retrieve", "retrievalLimit", "minScore"];

@@ -81,7 +81,7 @@ test("loadConfig refuses an unknown or invalid setting with parseConfig's messag
 
 test("every shipped settings file is accepted by the mode it is used with", async () => {
   const root = join(import.meta.dirname, "..");
-  const variants = join(root, "research", "round2", "benchmark", "settings");
+  const variants = join(root, "benchmark", "settings");
   // configs/repo-v2.json is the example policy for any mode; the others name their mode in their name or tests.
   const uses: [string, readonly Mode[]][] = [
     ["configs/repo-v2.json", modes],
@@ -89,9 +89,9 @@ test("every shipped settings file is accepted by the mode it is used with", asyn
     ["configs/lcb-task-driven-raw.json", ["pi-task-driven"]],
     ["configs/lcb-chungus-gorilla.json", ["chungus-gorilla"]],
     ["configs/lcb-single.json", ["pi-standard"]],
-    // research/round2/benchmark/harbor-benchmark.json runs this folder with pi-task-driven.
+    // benchmark/harbor-benchmark.json runs this folder with pi-task-driven.
     ...(await readdir(variants)).filter((name) => name.endsWith(".json")).sort()
-      .map((name): [string, readonly Mode[]] => [join("research/round2/benchmark/settings", name), ["pi-task-driven"]]),
+      .map((name): [string, readonly Mode[]] => [join("benchmark/settings", name), ["pi-task-driven"]]),
   ];
   assert.deepEqual((await readdir(join(root, "configs"))).filter((name) => name.endsWith(".json")).sort(),
     uses.filter(([path]) => path.startsWith("configs/")).map(([path]) => path.slice("configs/".length)).sort());

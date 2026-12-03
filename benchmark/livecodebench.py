@@ -27,7 +27,7 @@ from harbor.models.task.task import Task
 
 from release_files import read_regular, sha
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[1]
 # The task folder templates: the environment and verifier Dockerfiles, the verifier's test.sh and grade.py, and the
 # oracle's solve.sh.
 TEMPLATES = Path(__file__).resolve().parent / "livecodebench"

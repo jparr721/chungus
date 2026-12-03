@@ -31,7 +31,7 @@ Run a benchmark from interactive Pi with the model and thinking level to test se
 /chungus benchmark review [DIR] [--settings FILE]
 ```
 
-The benchmark settings file chooses the benchmark and what runs: `--settings FILE` (a relative path is resolved from Pi's folder), else `.chungus-benchmark.json` in Pi's folder if there is one, else the runner's defaults, SWE-rebench ([harbor-benchmark.json](../research/round2/benchmark/harbor-benchmark.json)): `chungus-gorilla` on every cohort bug, one attempt each. `--settings research/round2/benchmark/livecodebench.json` is LiveCodeBench's LCB-100, the paper's 100 problems, with standalone Pi and Chungus-worded versions of the paper's two arms: `pi-standard` with [configs/lcb-single.json](../configs/lcb-single.json) and `chungus-gorilla` with [configs/lcb-chungus-gorilla.json](../configs/lcb-chungus-gorilla.json). `livecodebench-smoke.json` beside it runs the same setups on five problems that have reference programs. Chungus hands the file to the Harbor runner, its only reader; the [benchmark settings](../research/round2/benchmark/README.md#benchmark-settings) table lists every key.
+The benchmark settings file chooses the benchmark and what runs: `--settings FILE` (a relative path is resolved from Pi's folder), else `.chungus-benchmark.json` in Pi's folder if there is one, else the runner's defaults, SWE-rebench ([harbor-benchmark.json](../benchmark/harbor-benchmark.json)): `chungus-gorilla` on every cohort bug, one attempt each. `--settings benchmark/livecodebench.json` is LiveCodeBench's LCB-100, the paper's 100 problems, with standalone Pi and Chungus-worded versions of the paper's two arms: `pi-standard` with [configs/lcb-single.json](../configs/lcb-single.json) and `chungus-gorilla` with [configs/lcb-chungus-gorilla.json](../configs/lcb-chungus-gorilla.json). `livecodebench-smoke.json` beside it runs the same setups on five problems that have reference programs. Chungus hands the file to the Harbor runner, its only reader; the [benchmark settings](../benchmark/README.md#benchmark-settings) table lists every key.
 
 - `full` prepares every task and setup (no model calls), then asks for confirmation with the exact trial count (tasks × setups × attempts). The official no-model controls run next: each task as given must score 0, and its reference solution, when it has one, must score 1. Only tasks that pass get paid trials. `--parallel N` overrides the trials at a time, and `--version LABEL` names the run, which is created in the settings' `runs` folder.
 - `controls` prepares a run the same way and runs only its no-model controls, with no keys. `resume` continues it with the paid trials.
@@ -47,7 +47,7 @@ Each finished trial has one of four outcomes (`outcomes.py`):
 - model failure: the agent ended normally and Harbor graded the result 0. For Chungus this is the run state `completed` or `budget_exhausted`, whatever error Harbor recorded; for standalone Pi, Harbor recorded no error and Pi's last reply ended normally.
 - harness failure: everything else, so that every trial counts. Harbor gave no grade; Chungus ended `infra_error`, `unsupported` or `cancelled`, or left no state; or, for standalone Pi, Harbor recorded an error, or Pi's last reply ended in an error (a 401, a 400, a context overflow, retries that stopped early) or was aborted, or Pi recorded no reply.
 
-Every trial counts in the solve rate: solved trials out of every finished trial. Open the reported `report.html`, or `summary.json` and `trials.json` beside it, for each setup's solve rate, outcomes, cost and tokens, and every comparison against standalone Pi on the same task and attempt. The runner rewrites them after every settled trial. Each Chungus trial keeps its saved role replies in the trial's agent logs (`chungus-replies/`). `node research/round2/benchmark/benchmark-history.mjs RUNS_FOLDER` builds a page of every run in a runs folder.
+Every trial counts in the solve rate: solved trials out of every finished trial. Open the reported `report.html`, or `summary.json` and `trials.json` beside it, for each setup's solve rate, outcomes, cost and tokens, and every comparison against standalone Pi on the same task and attempt. The runner rewrites them after every settled trial. Each Chungus trial keeps its saved role replies in the trial's agent logs (`chungus-replies/`). `node benchmark/benchmark-history.mjs RUNS_FOLDER` builds a page of every run in a runs folder.
 
 ### LiveCodeBench
 
@@ -55,7 +55,7 @@ Each problem is a Harbor task. The folder the agents work in holds the problem a
 
 The problem's `.chungus.json` has one output check per stdin public sample, and Chungus runs with the setup's settings plus this file. Chungus's sample checks run in the task container, the project folder, as on your own machine; a LiveCodeBench task needs no Docker inside it. A separate verifier image grades `solution.py` on every official test, with the official evaluator and the paper's corrected grader. LCB-100 has no reference programs, so its tasks run only the untouched-task control, and the report lists the tasks eligible without a reference control.
 
-LiveCodeBench cannot run yet. `full`, `controls` and `review` refuse a LiveCodeBench settings file whose images are not pinned by digest, or whose evaluator has no pinned files or no `timeoutSec`. Pinning them is two of the owner's approval steps (steps 1 and 3 of the benchmark plan in the source repository, [docs/plans/2026-12-02-benchmarks-on-harbor.md](plans/2026-12-02-benchmarks-on-harbor.md#steps-that-cost-money-or-need-docker-each-needs-the-owners-approval)):
+LiveCodeBench cannot run yet. `full`, `controls` and `review` refuse a LiveCodeBench settings file whose images are not pinned by digest, or whose evaluator has no pinned files or no `timeoutSec`. Pinning them needs Docker and the network:
 
 1. Pin `images.task` and `images.verifier` in `livecodebench.json` by digest (`NAME@sha256:DIGEST`).
 2. Pin the evaluator in `reference/manifest.json` under `liveCodeBench.evaluator`: its files with their SHA-256, the verifier's pip requirements with their hashes, and `timeoutSec`.
@@ -198,7 +198,7 @@ Run `bun run test` for offline fixtures (core and research tests) and `bun run t
 
 ```sh
 bun run build
-cd research/round2/benchmark && ~/.local/share/uv/tools/harbor/bin/python -B -m unittest discover -p 'test_*.py'
+cd benchmark && ~/.local/share/uv/tools/harbor/bin/python -B -m unittest discover -p 'test_*.py'
 ```
 
 Tests never make live model requests. The real Pi faux integration test explicitly skips only when the required packages are absent.

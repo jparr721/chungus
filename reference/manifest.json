@@ -30,7 +30,7 @@
     "release": "release_v6",
     "split": "hard",
     "orderedIds": {
-      "path": "research/round2/benchmark/lcb100_hardest_v6.json",
+      "path": "benchmark/lcb100_hardest_v6.json",
       "upstream": "codebase/v2-current/escalation/lcb100_hardest_v6.json"
     },
     "dataset": {
