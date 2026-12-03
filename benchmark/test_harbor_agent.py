@@ -16,8 +16,8 @@ from unittest import mock
 
 from harbor.agents.installed.base import NonZeroAgentExitCodeError
 from harbor.agents.installed.pi import Pi
-from harbor_agent import (NVM_HOME_LINK, REMOTE, ChungusPi, NativePi, final_reply, last_code_block, merged_settings,
-                          package_versions)
+from harbor_agent import (AGENT_NODE, NVM_HOME_LINK, REMOTE, ChungusPi, NativePi, final_reply, last_code_block,
+                          merged_settings, package_versions)
 
 INSTRUCTION = "Fix the bug.\n"
 BASE = "b" * 40
@@ -173,6 +173,32 @@ class SameChecksTest(unittest.TestCase):
             native_run.assert_awaited_once()
             self.assertEqual(NativePi.name(), "pi")
 
+    def test_standalone_pi_runs_harbors_pi_command_with_nvm_loaded_only_to_find_its_node(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent = NativePi(**agent_options(directory, model_api_key_name="ACME_KEY"))
+            container = FakeContainer()
+            with mock.patch.object(Pi, "exec_as_agent", container.exec_as_agent), \
+                    mock.patch.dict(os.environ, {"ACME_KEY": "fixture-acme"}, clear=True):
+                asyncio.run(agent.run(INSTRUCTION, SimpleNamespace(), None))
+        command = next(command for command, _, _ in container.calls if "pi --print" in command)
+        self.assertNotIn(". ~/.nvm/nvm.sh; ", command.replace(AGENT_NODE, ""))
+        self.assertEqual(command.count(AGENT_NODE), 1)
+        self.assertLess(command.index(AGENT_NODE), command.index("pi --print"))
+
+    def test_a_pi_command_that_does_not_load_nvm_as_harbor_did_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent = NativePi(**agent_options(directory))
+            container = FakeContainer()
+
+            async def pi_run(_instruction, environment, _context):
+                await agent.exec_as_agent(environment, command="source ~/.nvm/nvm.sh; pi --print")
+
+            with mock.patch.object(Pi, "exec_as_agent", container.exec_as_agent), \
+                    mock.patch.object(Pi, "run", new=mock.AsyncMock(side_effect=pi_run)), \
+                    self.assertRaisesRegex(ValueError, "nvm"):
+                asyncio.run(agent.run(INSTRUCTION, SimpleNamespace(), None))
+            self.assertFalse(any("pi --print" in command for command, _, _ in container.calls))
+
 
 class StandalonePiAnswerTest(unittest.TestCase):
     def run_pi(self, log, answer_file="solution.py", pi_error=None):
@@ -225,6 +251,45 @@ class StandalonePiAnswerTest(unittest.TestCase):
         self.assertFalse(any("pi.txt" in command for command, _, _ in container.calls))
 
 
+def script(path, body):
+    path.write_text("#!/bin/sh\n" + body + "\n")
+    path.chmod(0o755)
+
+
+class AgentNodeTest(unittest.TestCase):
+    """The agent runs on the Node Harbor installed with nvm; the commands it runs see the image's own PATH and Node."""
+
+    def run_in_image(self, command, nvm=True):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        nvm_bin, image_bin = home / "nvm/bin", home / "image/bin"
+        nvm_bin.mkdir(parents=True)
+        image_bin.mkdir(parents=True)
+        if nvm:
+            (home / ".nvm").mkdir()
+            (home / ".nvm/nvm.sh").write_text(f'export PATH="{nvm_bin}:$PATH" NVM_BIN="{nvm_bin}"\n')
+        # nvm's Node says it runs, then runs its script; each script reports what its own commands see.
+        script(nvm_bin / "node", 'echo "on nvm node"; exec /bin/sh "$@"')
+        script(nvm_bin / "pi", 'echo "pi $*"; node; echo "NVM_BIN=${NVM_BIN-unset}"')
+        script(image_bin / "node", 'echo "image node"')
+        script(home / "cli.js", 'echo "chungus $*"; node')
+        return subprocess.run(["bash", "-c", AGENT_NODE + command], cwd=home,
+                              env={"HOME": str(home), "PATH": f"{image_bin}:/usr/bin:/bin"},
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True)
+
+    def test_pi_runs_on_nvm_s_node_and_its_shell_commands_on_the_image_s(self):
+        result = self.run_in_image("pi --print")
+        self.assertEqual(result.stdout.splitlines(), ["on nvm node", "pi --print", "image node", "NVM_BIN=unset"])
+
+    def test_chungus_s_command_line_runs_on_nvm_s_node_and_its_shell_commands_on_the_image_s(self):
+        result = self.run_in_image("node cli.js run")
+        self.assertEqual(result.stdout.splitlines(), ["on nvm node", "chungus run", "image node"])
+
+    def test_without_nvm_nothing_runs_not_even_on_the_image_s_node(self):
+        result = self.run_in_image("node cli.js run", nvm=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
+
 class ChungusRunTest(unittest.TestCase):
     def run_chungus(self, settings=None, fail=None, environ=None, task_settings=None, **options):
         """Run Chungus on a task whose checkout holds `task_settings` as .chungus.json (None: no such file). The agent's
@@ -254,7 +319,8 @@ class ChungusRunTest(unittest.TestCase):
         agent, container, error = self.run_chungus(settings='{"research": {}}')
         self.assertIsNone(error)
         command, cwd, env = next(call for call in container.calls if "cli.js" in call[0])
-        argv = shlex.split(command.split(";", 1)[1].split(" 2>&1 |", 1)[0])
+        self.assertTrue(command.startswith(AGENT_NODE))
+        argv = shlex.split(command.removeprefix(AGENT_NODE).split(" 2>&1 |", 1)[0])
         self.assertEqual(argv, ["node", f"{REMOTE}/dist/src/cli.js", "run", "--provider", "acme", "--model", "big",
                                 "--thinking", "high", "--mode", "pi-task-driven", "--task-file", f"{REMOTE}/task.md",
                                 "--repo", "/repo", "--config", f"{REMOTE}/settings.json", "--output", f"{REMOTE}/output"])

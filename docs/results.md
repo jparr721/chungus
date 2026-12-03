@@ -45,7 +45,7 @@ Both fixed 7 bugs. Pi alone fixed 3, Chungus alone 4.
 
 Of Chungus's 13 misses, 12 are the model's: the code built and the bug's tests ran, but the fix was wrong or incomplete. In `fallow-rs__fallow-821`, for example, 7 of 8 tests passed; the fix did not treat the `@vercel/config` package alone as a sign of a Vercel project.
 
-The other, `mikro-orm__mikro-orm-7799`, came from the benchmark. The agent's shell commands used the Node.js the benchmark installs to run the agent (v22), not the project's Node 24. The worker's tests failed before it changed anything, so it rebuilt the `better-sqlite3` native module for Node 22. The grader runs Node 24, so every test failed, including 25 that pass on the untouched code. Harbor's Pi agent starts Pi the same way, so Pi ran under the same condition.
+The other, `mikro-orm__mikro-orm-7799`, came from the benchmark. The agent's shell commands used the Node.js the benchmark installs to run the agent (v22), not the project's Node 24. The worker's tests failed before it changed anything, so it rebuilt the `better-sqlite3` native module for Node 22. The grader runs Node 24, so every test failed, including 25 that pass on the untouched code. Harbor's Pi agent starts Pi the same way, so Pi ran under the same condition. The benchmark has since been fixed: Pi and Chungus still run on the Node.js it installs, but their shell commands get the image's own `PATH`, so they use the project's Node.
 
 ## Run it again
 

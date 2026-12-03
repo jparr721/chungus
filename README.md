@@ -13,7 +13,7 @@ We gave standalone Pi and Chungus the same 24 bugs from SWE-rebench's July 2026 
 
 - **One attempt per bug cannot separate 11 from 10.** A single attempt varies from run to run; telling the two apart needs several attempts per bug.
 - **They fix different bugs.** Chungus fixed four that Pi missed and missed three that Pi fixed.
-- **One Chungus miss came from the benchmark, not the model.** In both setups, the agent's shell commands used the Node.js the benchmark installs to run the agent, not the project's own. In `mikro-orm-7799` that led Chungus to rebuild a native module for the wrong Node version, which broke the grader's tests. Pi ran under the same condition.
+- **One Chungus miss came from the benchmark, not the model.** In both setups, the agent's shell commands used the Node.js the benchmark installs to run the agent, not the project's own. In `mikro-orm-7799` that led Chungus to rebuild a native module for the wrong Node version, which broke the grader's tests. Pi ran under the same condition. The benchmark has been fixed since.
 
 [Bug-by-bug results](docs/results.md)
 
