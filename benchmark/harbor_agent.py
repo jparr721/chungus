@@ -123,8 +123,8 @@ class TaskChecks:
 
 class NativePi(TaskChecks, Pi):
     """Harbor's standard Pi agent; its installation is made image-compatible and its commands keep the image's PATH
-    (AGENT_NODE). On a task with an answer file
-    (LiveCodeBench), the answer is the last fenced code block of Pi's final reply, the rule every agent gets."""
+    (AGENT_NODE). On a task with an answer file (LiveCodeBench), the answer is the last fenced code block of Pi's
+    final reply, the rule every agent gets."""
 
     def __init__(self, *args, answer_file=None, **kwargs):
         super().__init__(*args, **self._take_checks(kwargs))
