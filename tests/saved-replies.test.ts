@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
@@ -7,7 +6,6 @@ import { featureFixture, say, write } from "./features-harness.ts";
 import type { Event } from "./features-harness.ts";
 
 const fixture = await featureFixture();
-const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
 /** Each role session's model request receipts, in order. Role sessions here run one after another. */
 function sessions(events: readonly Event[]): { role: string; receipts: Event[] }[] {
@@ -49,18 +47,4 @@ test("every role session in a chungus-gorilla run has its reply saved, untrimmed
   assert.equal(worker.receipts[1]!.replyPath, "replies/000004-worker%3A1.txt");
   assert.deepEqual((await readdir(join(run.result.directory, "replies"))).sort(), ["000001-primary_plan.txt", "000002-ideation.txt",
     "000003-primary_manage.txt", "000004-worker%3A1.txt", "000005-primary_manage.txt"]);
-});
-
-test("a model protocol error's replySha256 is the SHA-256 of the saved reply, trimmed", async () => {
-  const reply = "  I will not answer in JSON.\n";
-  // pi-task-driven's roles reply in JSON, so its planner's prose is a protocol error.
-  const run = await fixture.run("pi-task-driven", {}, [say(reply)]);
-  assert.equal(run.summary.termination, "protocol_error", JSON.stringify(run.summary));
-  const [error] = run.of("model_protocol_error");
-  assert.ok(error);
-  const { receipts } = sessions(run.events)[0]!;
-  const saved = await readFile(join(run.result.directory, String(receipts.at(-1)!.replyPath)), "utf8");
-  assert.equal(saved, reply);
-  assert.equal(error.replySha256, sha256(saved.trim()));
-  assert.equal((run.summary.protocolError as { replySha256: string }).replySha256, sha256(saved.trim()));
 });

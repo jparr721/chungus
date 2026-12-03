@@ -5,7 +5,7 @@ import { locateRun, startChungus } from "../src/application.ts";
 import type { RunHandle } from "../src/run.ts";
 import { createPiSession } from "../src/pi/session.ts";
 import { cancelRun, inspectRun, readStatus } from "../src/storage/runs.ts";
-import { BENCHMARK_SETTINGS_FILE, benchmarkSettingsFile, decisionModelsOf, describeHarborBenchmark, frozenKeys, isVersionLabel,
+import { BENCHMARK_SETTINGS_FILE, benchmarkSettingsFile, describeHarborBenchmark, frozenKeys, isVersionLabel,
   resolveHarborSelection, resumeNativeHarborBenchmark, reviewHarborBenchmark, startNativeHarborBenchmark } from "./native-benchmark.ts";
 import type { BenchmarkReview, HarborBenchmarkHandle } from "./native-benchmark.ts";
 
@@ -164,13 +164,10 @@ export default function chungus(pi: ExtensionAPI, dependencies: {
       }
       const settings = benchmarkSettingsFile(ctx.cwd, values.settings);
       const described = await describeBenchmark(settings);
-      // Keys come from Pi's own logins for the selected provider, plus a decision model's provider only when a setup
-      // uses one. They reach only the paid phase, so the controls alone fetch none.
-      const selection = await resolveHarborSelection(ctx.modelRegistry, chosen.model, chosen.thinking, decisionModelsOf(described),
-        { keys: !controlsOnly });
-      const decisions = selection.decisionModels.length
-        ? ` · decision model ${selection.decisionModels.map(model => `${model.provider}/${model.id}`).join(", ")}` : "";
-      const header = `Model: ${selection.model} · ${selection.thinking}${decisions}\nVersion: ${version}\n` +
+      // The key comes from Pi's own login for the selected provider. It reaches only the paid phase, so the controls
+      // alone fetch none.
+      const selection = await resolveHarborSelection(ctx.modelRegistry, chosen.model, chosen.thinking, { keys: !controlsOnly });
+      const header = `Model: ${selection.model} · ${selection.thinking}\nVersion: ${version}\n` +
         `Settings: ${described.settings}\nRelease: ${described.release}\n`;
       await trackHarborRun(ctx, { stage: controlsOnly ? "Preparing the benchmark controls (no model calls)" : "Preparing the full benchmark (no model calls)",
         status: `Chungus · benchmark ${controlsOnly ? "controls " : ""}${version}`,

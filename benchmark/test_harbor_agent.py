@@ -302,7 +302,7 @@ class ChungusRunTest(unittest.TestCase):
         if settings is not None:
             settings_file = Path(directory) / "variant.json"
             settings_file.write_text(settings)
-        agent = ChungusPi(**agent_options(directory, package_root=root, mode="pi-task-driven", settings_file=settings_file,
+        agent = ChungusPi(**agent_options(directory, package_root=root, mode="chungus-gorilla", settings_file=settings_file,
                                           model_api_key_name="ACME_KEY", **options))
         container = FakeContainer(fail=fail, files={} if task_settings is None else {"/repo/.chungus.json": task_settings})
         with mock.patch.object(ChungusPi, "exec_as_agent", container.exec_as_agent), \
@@ -316,30 +316,27 @@ class ChungusRunTest(unittest.TestCase):
         return agent, container, error
 
     def test_chungus_runs_the_command_a_user_runs(self):
-        agent, container, error = self.run_chungus(settings='{"research": {}}')
+        agent, container, error = self.run_chungus(settings='{"maxRounds": 3}')
         self.assertIsNone(error)
         command, cwd, env = next(call for call in container.calls if "cli.js" in call[0])
         self.assertTrue(command.startswith(AGENT_NODE))
         argv = shlex.split(command.removeprefix(AGENT_NODE).split(" 2>&1 |", 1)[0])
         self.assertEqual(argv, ["node", f"{REMOTE}/dist/src/cli.js", "run", "--provider", "acme", "--model", "big",
-                                "--thinking", "high", "--mode", "pi-task-driven", "--task-file", f"{REMOTE}/task.md",
+                                "--thinking", "high", "--mode", "chungus-gorilla", "--task-file", f"{REMOTE}/task.md",
                                 "--repo", "/repo", "--config", f"{REMOTE}/settings.json", "--output", f"{REMOTE}/output"])
         self.assertEqual(cwd, "/repo")
         self.assertEqual(env, {"ACME_KEY": "fixture-acme"}, "only the selected key, and only to the run")
         self.assertNotIn("fixture-acme", command)
         self.assertTrue(all(env is None for c, _, env in container.calls if "cli.js" not in c))
         self.assertIn((f"{REMOTE}/task.md", INSTRUCTION), container.uploads)
-        self.assertIn((f"{REMOTE}/settings.json", '{"research": {}}'), container.uploads)
+        self.assertIn((f"{REMOTE}/settings.json", '{"maxRounds": 3}'), container.uploads)
         self.assertFalse(any("git apply" in command for command, _, _ in container.calls), "Chungus edits the checkout itself")
         self.assertEqual(agent.command[:3], ["node", "dist/src/cli.js", "run"])
 
-    def test_a_decision_model_key_is_forwarded_by_name_only_to_the_run(self):
-        _, container, _ = self.run_chungus(settings="{}", decision_key_env="RANKER_KEY",
-                                           environ={"ACME_KEY": "a", "RANKER_KEY": "r", "OTHER_SECRET": "x"})
+    def test_only_the_model_key_reaches_the_run(self):
+        _, container, _ = self.run_chungus(settings="{}", environ={"ACME_KEY": "a", "OTHER_SECRET": "x"})
         env = next(call[2] for call in container.calls if "cli.js" in call[0])
-        self.assertEqual(env, {"ACME_KEY": "a", "RANKER_KEY": "r"})
-        with self.assertRaisesRegex(ValueError, "RANKER_KEY"):
-            self.run_chungus(settings="{}", decision_key_env="RANKER_KEY", environ={"ACME_KEY": "a"})
+        self.assertEqual(env, {"ACME_KEY": "a"})
 
     def test_without_a_settings_file_chungus_gets_no_config(self):
         agent, container, _ = self.run_chungus()
@@ -359,10 +356,10 @@ class ChungusRunTest(unittest.TestCase):
         self.assertEqual((receipt["settingsSha256"], receipt["setupSettingsSha256"]), (sha256(merged), sha256(setup)))
 
     def test_setup_settings_alone_are_what_chungus_runs_with(self):
-        agent, _, _ = self.run_chungus(settings='{"research": {}}')
-        self.assertEqual((agent.logs_dir / "chungus-settings.json").read_text(), '{"research": {}}')
+        agent, _, _ = self.run_chungus(settings='{"maxRounds": 3}')
+        self.assertEqual((agent.logs_dir / "chungus-settings.json").read_text(), '{"maxRounds": 3}')
         receipt = receipt_of(agent)
-        self.assertEqual((receipt["settingsSha256"], receipt["setupSettingsSha256"]), (sha256('{"research": {}}'),) * 2)
+        self.assertEqual((receipt["settingsSha256"], receipt["setupSettingsSha256"]), (sha256('{"maxRounds": 3}'),) * 2)
 
     def test_without_setup_settings_chungus_reads_the_task_s_chungus_json_itself(self):
         task = '{"repo": {"allowedPaths": ["solution.py"]}}\n'
@@ -425,7 +422,7 @@ class ChungusRunTest(unittest.TestCase):
             agent.populate_context_post_run(context)
         self.assertEqual((context.n_input_tokens, context.n_cache_tokens, context.n_output_tokens, context.cost_usd), (16, 5, 2, 0.5))
         receipt = context.metadata["chungus"]
-        self.assertEqual((receipt["mode"], receipt["model"], receipt["thinking"]), ("pi-task-driven", "acme/big", "high"))
+        self.assertEqual((receipt["mode"], receipt["model"], receipt["thinking"]), ("chungus-gorilla", "acme/big", "high"))
         self.assertEqual(receipt["models"], ["acme/big"])
         self.assertEqual(receipt["usage"], {"calls": 1, "totalCostUsd": 0.5})
         self.assertEqual(receipt["command"], agent.command)
@@ -437,7 +434,7 @@ class ChungusInstallTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = package_root(Path(directory))
             (root / "configs").mkdir()
-            (root / "configs/research.json").write_text("{}")
+            (root / "configs/repo-v2.json").write_text("{}")
             agent = ChungusPi(**agent_options(directory, package_root=root, mode="pi-standard"))
             container, staged = FakeContainer(), []
 

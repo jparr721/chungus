@@ -227,7 +227,7 @@ test("a request that withholds a recorded tool result from the model names the c
     parameters: { type: "object", properties: {}, additionalProperties: false },
     execute: async (id) => ({ content: [{ type: "text", text: `${id} ` + "y".repeat(40_000) }], details: undefined }) }];
   const requests = script(faux, ["w1", "w2", "w3"].map((id) => toolUse(fauxToolCall("big_read", {}, { id }))).concat(fauxAssistantMessage("read")));
-  const run = await startRun("pi-task-driven", parseConfig({ output }), {}, async (context) =>
+  const run = await startRun("chungus-gorilla", parseConfig({ output }), {}, async (context) =>
     createPiRoleRunner(pi, context, { roles: { worker: { provider, id: "small-window" } } })({ role: "worker:1",
       prompt: "Read the files", instructions: [], tools, signal: context.signal }));
   const result = await run.result;
@@ -268,7 +268,6 @@ async function repository(t: TestContext): Promise<{ repo: string; output: strin
   return { repo, output: join(root, "runs") };
 }
 
-const json = (value: unknown) => fauxAssistantMessage(JSON.stringify(value));
 const say = (text: string) => fauxAssistantMessage(text);
 const read = (id: string, path = "src/value.txt") => fauxToolCall("repo_read", { path }, { id });
 const write = (id: string, text: string) => fauxToolCall("repo_write", { path: "src/value.txt", text }, { id });
@@ -281,12 +280,6 @@ const modes: readonly { mode: Mode; config?: Record<string, unknown>; script: ()
       fauxToolCall("repo_list", { path: "src", fileOffset: 0 }, { id: "l1" }), write("w1", "after\n")) },
     { role: "standard", reply: fauxAssistantMessage("Changed the value") },
   ] },
-  { mode: "pi-single-budgeted", script: () => [
-    { role: "standard", reply: toolUse(write("w1", "after\n")) },
-    { role: "standard", reply: fauxAssistantMessage("Changed the value") },
-    { role: "standard:review-2", reply: toolUse(read("r1")) },
-    { role: "standard:review-2", reply: fauxAssistantMessage("The change is correct") },
-  ] },
   // The paper's planning roles have no tools; its workers and finalizer have the file tools.
   { mode: "chungus-gorilla", config: { maxRounds: 1 }, script: () => [
     { role: "primary_plan", reply: say("### PLAN\nUpdate the value.\n### TASKS\n- Update value") },
@@ -297,22 +290,10 @@ const modes: readonly { mode: Mode; config?: Record<string, unknown>; script: ()
     { role: "worker:1", reply: say("### CODE\n```python\nprint(1)\n```\n### NOTES\n- **Value:** updated\n### NEXT\nnone\n### STATUS\nsolved") },
     { role: "primary_manage", reply: say("### STATUS\ndone\n### NEXT\n\n### TASKS\n- [done] Update value") },
   ] },
-  { mode: "pi-task-driven", script: () => [
-    { role: "planner", reply: toolUse(fauxToolCall("repo_list", {}, { id: "l1" })) },
-    { role: "planner", reply: json({ plan: "Update the file", tasks: [{ id: "update", description: "Update value", dependsOn: [] }] }) },
-    { role: "worker:1", reply: toolUse(read("r1"), write("w1", "after\n")) },
-    { role: "worker:1", reply: json({ status: "done", notes: "Updated", summary: "Changed the value" }) },
-  ] },
-  { mode: "pi-task-driven", config: { research: { context: { selection: "heuristic", retrieve: true } } }, script: () => [
-    { role: "planner", reply: toolUse(fauxToolCall("repo_list", {}, { id: "l1" })) },
-    { role: "planner", reply: json({ plan: "Update the file", tasks: [{ id: "update", description: "Update value", dependsOn: [] }] }) },
-    { role: "worker:1", reply: toolUse(read("r1"), read("r2"), write("w1", "after\n")) },
-    { role: "worker:1", reply: json({ status: "done", notes: "Updated", summary: "Changed the value" }) },
-  ] },
 ];
 
 for (const { mode, config = {}, script: plan } of modes) {
-  test(`${mode}${config.research ? " with research context" : ""} records every tool call of every role, and the model sees the same bytes without the recorder`, async (t) => {
+  test(`${mode} records every tool call of every role, and the model sees the same bytes without the recorder`, async (t) => {
     const { faux, pi } = await fauxPi();
     async function trial() {
       const { repo, output } = await repository(t);

@@ -2,21 +2,20 @@ import { randomUUID } from "node:crypto";
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentEvent, AgentInitialState, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { clampThinkingLevel, getSupportedThinkingLevels, retryDelayMs } from "@earendil-works/pi-ai";
-import type { Api, AssistantMessage, AssistantMessageEventStream, Context, Model, StopReason } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEventStream, Context, Model, ModelCost, StopReason } from "@earendil-works/pi-ai";
 import type { ModelRegistry, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { forRole } from "../config.ts";
 import type { ModelPolicy, ModelSpec } from "../config.ts";
-import { estimateRequestTokens, fitContextWindow } from "../context.ts";
-import { describePiReply, redactCredentials, replyText } from "../decision.ts";
+import { estimateRequestTokens, fitContextWindow } from "../context-window.ts";
 import { abortableDelay, isTransientFailure, PI_RECOVERY } from "../provider-recovery.ts";
 import type { ProviderRecovery } from "../provider-recovery.ts";
 import { ProviderFailure } from "../run.ts";
 import type { RunContext } from "../run.ts";
 import type { RunStore } from "../storage/runs.ts";
+import { describeUsage } from "../usage.ts";
 
-export { describePiReply } from "../decision.ts";
 export type RoleTools = NonNullable<AgentInitialState["tools"]>;
-type Registry = Pick<ModelRegistry, "find" | "findOfType" | "classify" | "streamSimple">;
+type Registry = Pick<ModelRegistry, "find" | "streamSimple">;
 
 /** Pi's own shell settings (shellCommandPrefix and shellPath), which its bash runs with. */
 export interface ShellSettings {
@@ -29,7 +28,6 @@ export interface PiSession {
   readonly thinkingLevel: ThinkingLevel;
   readonly stream: ModelRegistry["streamSimple"];
   readonly registry?: Registry;
-  readonly supportedThinkingLevels?: (model: Model<Api>) => readonly ThinkingLevel[];
   readonly shell?: ShellSettings;
 }
 
@@ -37,7 +35,6 @@ export function createPiSession(registry: Registry, model: Model<Api>, thinkingL
   settings?: Pick<SettingsManager, "getShellCommandPrefix" | "getShellPath">): PiSession {
   const commandPrefix = settings?.getShellCommandPrefix(), shellPath = settings?.getShellPath();
   return { model, thinkingLevel, stream: registry.streamSimple.bind(registry), registry,
-    supportedThinkingLevels: getSupportedThinkingLevels,
     ...(commandPrefix || shellPath ? { shell: { ...(commandPrefix ? { commandPrefix } : {}), ...(shellPath ? { shellPath } : {}) } } : {}) };
 }
 
@@ -66,8 +63,6 @@ export interface RoleSessionInput {
   readonly instructions: readonly string[];
   readonly tools: readonly RoleTools[number][];
   readonly signal: AbortSignal;
-  readonly projectContext?: (context: Context, signal: AbortSignal) => Context | Promise<Context>;
-  readonly thinkingLevel?: ThinkingLevel;
   /** Sampling temperature requested from Pi; the provider adapter may drop it (e.g. Anthropic with thinking). */
   readonly temperature?: number;
   /** Why the mode's default temperature was not requested, for the run record. */
@@ -90,26 +85,6 @@ export interface RoleReply {
 
 export type RunRole = (input: RoleSessionInput) => Promise<RoleReply>;
 
-/** The request projection may mask tool observations, never rewrite instructions or break tool-call pairing. */
-function validateProjection(original: Context, projected: Context): boolean {
-  if (original.systemPrompt !== projected.systemPrompt || JSON.stringify(original.tools) !== JSON.stringify(projected.tools) ||
-    original.messages.length !== projected.messages.length) throw new Error("Invalid request context projection");
-  let changed = false;
-  for (const [index, message] of original.messages.entries()) {
-    const replacement = projected.messages[index];
-    if (message.role === "toolResult" && replacement?.role === "toolResult") {
-      const { content: _before, ...before } = message;
-      const { content: _after, ...after } = replacement;
-      if (JSON.stringify(before) === JSON.stringify(after)) {
-        changed ||= JSON.stringify(message.content) !== JSON.stringify(replacement.content);
-        continue;
-      }
-    } else if (JSON.stringify(message) === JSON.stringify(replacement)) continue;
-    throw new Error("Request context projection changed protected transcript metadata");
-  }
-  return changed;
-}
-
 /** A tool result exactly as the model receives it: its one text part as text, any other content as its JSON. */
 function resultText(content: unknown): { text: string; format: "text" | "json" } {
   const [part] = Array.isArray(content) && content.length === 1 ? content as unknown[] : [];
@@ -117,6 +92,26 @@ function resultText(content: unknown): { text: string; format: "text" | "json" }
     return { text: part.text, format: "text" };
   }
   return { text: JSON.stringify(content ?? []), format: "json" };
+}
+
+/** Provider error text for diagnostics, with anything key- or token-like removed and bounded in length. */
+function redactCredentials(text: string): string {
+  return text.replace(/\b(sk|pk|rk)-[A-Za-z0-9_*.-]+/g, "$1-[redacted]")
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [redacted]").slice(0, 500);
+}
+
+/** An assistant message's text parts, untrimmed. */
+function replyText(message: AssistantMessage): string {
+  return message.content.flatMap((content) => content.type === "text" ? [content.text] : []).join("");
+}
+
+/** One model call's receipt: the model that answered, how the reply ended, and its usage. */
+export function describePiReply(message: AssistantMessage, catalogCost?: ModelCost): Record<string, unknown> {
+  return { model: message.model, provider: message.provider, responseModel: message.responseModel ?? null,
+    responseId: message.responseId ?? null, finishReason: message.stopReason, durationMs: message.durationMs ?? null,
+    errorMessage: message.errorMessage ? redactCredentials(message.errorMessage) : null,
+    reportedThinkingLevel: message.thinkingLevel ?? null, providerThinkingLevel: message.providerThinkingLevel ?? null,
+    usage: describeUsage(message.usage, catalogCost) };
 }
 
 function errorText(error: unknown): string {
@@ -210,9 +205,7 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
   return async (input) => {
     const roleSignal = AbortSignal.any([run.signal, input.signal]);
     roleSignal.throwIfAborted();
-    const roleSession = sessionForRole(host, models, input.role);
-    const selected = input.thinkingLevel ? resolvePiSession(roleSession, { provider: roleSession.model.provider,
-      id: roleSession.model.id, thinkingLevel: input.thinkingLevel }) : roleSession;
+    const selected = sessionForRole(host, models, input.role);
     const systemPrompt = [...(input.systemPrompt === undefined ? [] : [input.systemPrompt]), ...input.instructions].join("\n\n");
     const prompt = input.prompt;
     // A role without a temperature requests none, and no record carries one: the provider default applies.
@@ -233,17 +226,13 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
         await settlement;
         if (dispatchFailure) throw dispatchFailure.error;
         const signal = options?.signal ? AbortSignal.any([roleSignal, options.signal]) : roleSignal;
-        // Agent's StreamFn receives a normalized TranscriptContext; a clone keeps the Agent's full history immutable.
+        // Agent's StreamFn receives a normalized TranscriptContext; the Agent's full history is never changed.
         let projected: Context = context;
         let changed = false;
         try {
           signal.throwIfAborted();
-          if (input.projectContext) {
-            projected = await input.projectContext(structuredClone(context), signal);
-            changed = validateProjection(context, projected);
-          }
           // Like Pi's auto-compaction trigger: only a request that would overflow the window is changed.
-          const fitted = await fitContextWindow(projected.messages, model.contextWindow, signal,
+          const fitted = fitContextWindow(projected.messages, model.contextWindow,
             estimateRequestTokens([projected.systemPrompt ?? "", projected.tools ?? []]));
           if (fitted.changed) {
             projected = { ...projected, messages: [...fitted.messages] };
@@ -265,7 +254,7 @@ export function createPiRoleRunner(host: PiSession, run: RunContext, models?: Mo
             let message: AssistantMessage;
             try {
               const stream = selected.stream(model, projected, { ...options, signal, ...temperature,
-                ...(disableRetries || input.projectContext ? { maxRetries: 0 } : {}),
+                ...(disableRetries ? { maxRetries: 0 } : {}),
                 ...(changed ? { disableContinuation: true } : {}) });
               resolve(stream);
               message = await stream.result();

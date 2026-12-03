@@ -1,8 +1,7 @@
 import { readFile } from "node:fs/promises";
-import type { ContextPolicy } from "./context.ts";
 import { refuseUnusedSettings } from "./modes.ts";
 
-export const modes = ["pi-standard", "chungus-gorilla", "pi-task-driven", "pi-single-budgeted"] as const;
+export const modes = ["pi-standard", "chungus-gorilla"] as const;
 export type Mode = typeof modes[number];
 export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type ThinkingLevel = typeof thinkingLevels[number];
@@ -78,53 +77,9 @@ export function settingsForRole(roles: Config["roles"], role: string): RoleSetti
   return own === base ? base : { ...base, ...own };
 }
 
-export interface DecisionPolicy {
-  readonly mode: "disabled" | "heuristic" | "native-classifier" | "chat-json";
-  readonly model?: ModelSpec;
-  /** Opt-in cap on decision-model requests; when absent every decision goes to the model. */
-  readonly maxCalls?: number;
-  readonly threshold: number;
-  /** Extra HTTP headers sent with every decision-model request, such as a provider's opt-in or routing header.
-   * Run configurations are recorded with each run, so never put credentials here. */
-  readonly headers?: Readonly<Record<string, string>>;
-  /** Native classifiers only. When the classifier rejects a single candidate as too long for its context, retry
-   * that request once with these headers added to `headers` (for example a provider's long-context opt-in).
-   * Unset: that rejection is a provider failure. */
-  readonly overflowRetryHeaders?: Readonly<Record<string, string>>;
-  /** The decision model's price in USD per million tokens (Pi's catalog unit), used instead of the catalog's.
-   * All four rates are required; none is assumed. Unset, and with no price in the catalog, the model's
-   * receipts report tokens with an unknown cost ("catalog lists no price"). */
-  readonly price?: { readonly input: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number };
-}
-
-export interface SchedulerPolicy {
-  readonly order: "ordered" | "unblock" | "decision";
-  readonly manager: "blocked" | "never";
-  readonly managerRetries: number;
-  readonly finalizer: boolean;
-  readonly earlyStop: boolean;
-  readonly entryRouting: boolean;
-  readonly effort: "fixed" | "decision";
-  readonly effortLevels: readonly ThinkingLevel[];
-}
-
-export interface ResearchPolicy {
-  readonly rollback: boolean;
-  readonly scheduler: SchedulerPolicy;
-  readonly context?: ContextPolicy;
-  readonly decision: DecisionPolicy;
-  readonly roleGuidance?: Readonly<Partial<Record<"planner" | "worker" | "manager" | "finalizer", string>>>;
-}
-
-export const defaultScheduler: SchedulerPolicy = {
-  order: "ordered", manager: "blocked", managerRetries: 1, finalizer: true, earlyStop: false, entryRouting: false,
-  effort: "fixed", effortLevels: ["low", "medium", "high"],
-};
-
 export interface Config {
   readonly repo: RepoPolicy | undefined;
-  /** Optional round cap. Unset: the task-driven modes run until every task is settled; the GVS5H and
-   * budgeted single-role modes use the paper's protocol.maxRounds. */
+  /** Optional round cap for chungus-gorilla. Unset: the paper's protocol.maxRounds. */
   readonly maxRounds?: number;
   /** Optional model-call budget. Unset means the run continues until the agents finish. */
   readonly maxCalls?: number;
@@ -136,11 +91,9 @@ export interface Config {
   /** Checkout-relative file that a role without tools writes the code in its reply to.
    * chungus-gorilla also shows it to its roles as the current solution. */
   readonly replyFile?: string;
-  readonly research?: ResearchPolicy;
   // Settled-usage limits stop subsequent dispatches; maxCalls, when set, is the hard dispatch cap.
   readonly maxCostUsd?: number;
   readonly maxTokens?: number;
-  readonly singleReview?: boolean;
 }
 
 export function record(value: unknown, label: string): Record<string, unknown> {
@@ -236,72 +189,6 @@ function anyText(value: unknown, label: string): string {
   return value;
 }
 
-function parseResearch(input: unknown): ResearchPolicy {
-  const row = keys(input, "research", ["rollback", "scheduler", "context", "decision", "roleGuidance"]);
-  const s = keys(row.scheduler ?? {}, "research.scheduler", ["order", "manager", "managerRetries", "finalizer", "earlyStop", "entryRouting", "effort", "effortLevels"]);
-  const effortLevels = s.effortLevels === undefined ? defaultScheduler.effortLevels :
-    strings(s.effortLevels, "scheduler.effortLevels").map((level) => choice(level, "scheduler.effortLevels", thinkingLevels));
-  if (!effortLevels.length || new Set(effortLevels).size !== effortLevels.length) throw new Error("scheduler.effortLevels must be nonempty and unique");
-  const scheduler: SchedulerPolicy = {
-    order: choice(s.order ?? defaultScheduler.order, "scheduler.order", ["ordered", "unblock", "decision"]),
-    manager: choice(s.manager ?? defaultScheduler.manager, "scheduler.manager", ["blocked", "never"]),
-    managerRetries: integer(s.managerRetries ?? defaultScheduler.managerRetries, "scheduler.managerRetries", 0, 5),
-    finalizer: boolean(s.finalizer ?? defaultScheduler.finalizer, "scheduler.finalizer"),
-    earlyStop: boolean(s.earlyStop ?? defaultScheduler.earlyStop, "scheduler.earlyStop"),
-    entryRouting: boolean(s.entryRouting ?? defaultScheduler.entryRouting, "scheduler.entryRouting"),
-    effort: choice(s.effort ?? defaultScheduler.effort, "scheduler.effort", ["fixed", "decision"]), effortLevels,
-  };
-  const d = keys(row.decision ?? {}, "research.decision", ["mode", "model", "maxCalls", "threshold", "headers", "overflowRetryHeaders", "price"]);
-  const mode = choice(d.mode ?? "disabled", "decision.mode", ["disabled", "heuristic", "native-classifier", "chat-json"]);
-  // Request headers are an RFC 9110 token name and a single-line value.
-  const headerSet = (value: unknown, label: string) => Object.fromEntries(Object.entries(record(value, label)).map(([name, text]) => {
-    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) throw new Error(`${label} has an invalid header name "${name}"`);
-    if (typeof text !== "string" || /[\0\r\n]/.test(text)) throw new Error(`${label}.${name} must be a single-line string`);
-    return [name, text];
-  }));
-  const priceRates = (value: unknown, label: string) => {
-    const rates = keys(value, label, ["input", "output", "cacheRead", "cacheWrite"]);
-    const rate = (name: "input" | "output" | "cacheRead" | "cacheWrite") => number(rates[name], `${label}.${name}`, 0, Number.MAX_SAFE_INTEGER);
-    return { input: rate("input"), output: rate("output"), cacheRead: rate("cacheRead"), cacheWrite: rate("cacheWrite") };
-  };
-  const decision: DecisionPolicy = { mode,
-    ...(d.maxCalls === undefined ? {} : { maxCalls: integer(d.maxCalls, "decision.maxCalls", 0, Number.MAX_SAFE_INTEGER) }),
-    threshold: number(d.threshold ?? 0.5, "decision.threshold", 0, 1),
-    ...(d.model === undefined ? {} : { model: parseModel(d.model, "decision.model") }),
-    ...(d.headers === undefined ? {} : { headers: headerSet(d.headers, "decision.headers") }),
-    ...(d.overflowRetryHeaders === undefined ? {} : { overflowRetryHeaders: headerSet(d.overflowRetryHeaders, "decision.overflowRetryHeaders") }),
-    ...(d.price === undefined ? {} : { price: priceRates(d.price, "decision.price") }) };
-  if ((mode === "native-classifier" || mode === "chat-json") && !decision.model) throw new Error("Model-backed decisions require decision.model");
-  if (mode === "native-classifier" && decision.model?.thinkingLevel !== undefined) throw new Error("A native classifier does not accept a thinking level");
-  if ((decision.headers || decision.price) && mode !== "native-classifier" && mode !== "chat-json")
-    throw new Error("decision.headers and decision.price require a model-backed decision mode");
-  if (decision.overflowRetryHeaders && mode !== "native-classifier") throw new Error("decision.overflowRetryHeaders applies only to a native classifier");
-  const c = row.context === undefined ? undefined : keys(row.context, "research.context", ["selection", "maxChars", "compaction",
-    "observationChars", "recentObservations", "retrieve", "retrievalLimit", "minScore"]);
-  const context: ContextPolicy | undefined = c === undefined ? undefined : {
-    selection: choice(c.selection ?? "full", "context.selection", ["full", "heuristic", "decision"]),
-    maxChars: integer(c.maxChars ?? 32000, "context.maxChars", 1, Number.MAX_SAFE_INTEGER),
-    compaction: choice(c.compaction ?? "off", "context.compaction", ["off", "mask", "decision"]),
-    observationChars: integer(c.observationChars ?? 1000, "context.observationChars", 160, 100_000),
-    recentObservations: integer(c.recentObservations ?? 2, "context.recentObservations", 0, 100),
-    retrieve: boolean(c.retrieve ?? false, "context.retrieve"),
-    retrievalLimit: integer(c.retrievalLimit ?? 3, "context.retrievalLimit", 0, 16),
-    minScore: number(c.minScore ?? decision.threshold, "context.minScore", 0, 1),
-  };
-  if (mode === "disabled" && (scheduler.order === "decision" || scheduler.earlyStop || scheduler.entryRouting || scheduler.effort === "decision" ||
-      context?.selection === "decision" || context?.compaction === "decision")) {
-    throw new Error("Decision-backed policies require a non-disabled decision mode");
-  }
-  const guidance = row.roleGuidance === undefined ? undefined : keys(row.roleGuidance, "research.roleGuidance", ["planner", "worker", "manager", "finalizer"]);
-  const roleGuidance = guidance === undefined ? undefined : Object.fromEntries(Object.entries(guidance).map(([role, value]) => {
-    const text = requiredText(value, `roleGuidance.${role}`);
-    if (text.length > 4000) throw new Error(`roleGuidance.${role} exceeds 4000 characters`);
-    return [role, text];
-  }));
-  return { rollback: boolean(row.rollback ?? true, "research.rollback"), scheduler, decision, ...(context === undefined ? {} : { context }),
-    ...(roleGuidance === undefined ? {} : { roleGuidance }) };
-}
-
 function repositoryPaths(value: unknown, label: string): string[] {
   return strings(value, label).map((path) => {
     if (path.includes("\\") || path.includes("\0") || path.split("/").some((part) => !part || [".", "..", ".git"].includes(part))) {
@@ -345,7 +232,7 @@ function parseRepository(input: unknown): RepoPolicy {
 }
 
 export function parseConfig(input: unknown): Config {
-  const row = keys(input, "config", ["repo", "maxRounds", "maxCalls", "timeoutMs", "output", "models", "roles", "replyFile", "research", "maxCostUsd", "maxTokens", "singleReview"]);
+  const row = keys(input, "config", ["repo", "maxRounds", "maxCalls", "timeoutMs", "output", "models", "roles", "replyFile", "maxCostUsd", "maxTokens"]);
   const timeoutMs = optionalDeadline(row.timeoutMs, "timeoutMs");
   const maxCalls = optionalCount(row.maxCalls, "maxCalls");
   const maxRounds = optionalCount(row.maxRounds, "maxRounds");
@@ -358,10 +245,8 @@ export function parseConfig(input: unknown): Config {
     ...(row.models === undefined ? {} : { models: parseModels(row.models) }),
     ...(row.roles === undefined ? {} : { roles: parseRoles(row.roles) }),
     ...(row.replyFile === undefined ? {} : { replyFile: repositoryPaths([requiredText(row.replyFile, "replyFile")], "replyFile")[0]! }),
-    ...(row.research === undefined ? {} : { research: parseResearch(row.research) }),
     ...(row.maxCostUsd === undefined ? {} : { maxCostUsd: number(row.maxCostUsd, "maxCostUsd", 0, 1_000_000) }),
     ...(row.maxTokens === undefined ? {} : { maxTokens: integer(row.maxTokens, "maxTokens", 0, 1_000_000_000) }),
-    ...(row.singleReview === undefined ? {} : { singleReview: boolean(row.singleReview, "singleReview") }),
   };
 }
 

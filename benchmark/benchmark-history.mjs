@@ -21,7 +21,7 @@ export function measurement(row, source = "final") {
   const value = v => known(v) ? v : null;
   return { source, outcome: row.outcome ?? null, grade: row.outcome ? (row.outcome === "solved" ? 1 : 0) : null,
     error: row.error ?? null, usd: value(u.costUsd), complete: u.costComplete === true, sources: u.costSources ?? [],
-    unpriced: value(u.unpricedCalls), decisionUsd: value(u.decisionCostUsd), calls: value(u.calls), input: value(u.inputTokens),
+    unpriced: value(u.unpricedCalls), calls: value(u.calls), input: value(u.inputTokens),
     output: value(u.outputTokens), cacheRead: value(u.cacheReadTokens), minutes: known(row.agentSec) ? row.agentSec / 60 : null,
     overLimit: row.overDeclaredLimit ?? null };
 }
@@ -41,7 +41,7 @@ export function summarizeSlots(slots) {
     settledUsd: total(settled, "usd"), allUsd: total(all, "usd"), allRecords: all.length,
     partial: count(settled, r => !r.complete), partialAll: count(all, r => !r.complete),
     priced: count(settled, r => known(r.usd)), pricedAll: count(all, r => known(r.usd)),
-    decisionUsd: total(settled, "decisionUsd"), minutes: mean(settled, "minutes"), overLimit: count(settled, r => r.overLimit === true),
+    minutes: mean(settled, "minutes"), overLimit: count(settled, r => r.overLimit === true),
     input: mean(settled, "input"), output: mean(settled, "output"), cacheRead: mean(settled, "cacheRead"),
     calls: mean(settled, "calls"), unpriced: total(all, "unpriced") };
 }
@@ -67,7 +67,7 @@ async function loadRun(dir, root, plan) {
   return { version: plan.version, preparedAt: (await stat(join(dir, "plan.json"))).mtime.toISOString(), directory: relative(root, dir),
     dataset: plan.source.dataset, revision: plan.source.revision, model: plan.model, thinking: plan.thinking, attempts: plan.attempts,
     sha: plan.implementationSha256, comparison: sha(JSON.stringify(comparison)), controls: tasks.length, prices: plan.prices,
-    decisionModels: plan.decisionModels, taskTimeLimits: plan.taskTimeLimits,
+    taskTimeLimits: plan.taskTimeLimits,
     taskIdentities: Object.fromEntries(tasks.map(t => [t.id, t.taskChecksum])),
     setups: plan.setups.map(s => ({ id: s.id, agent: s.agent, mode: s.mode, settings: s.settingsSha256,
       ...summarizeSlots(slots.filter(slot => slot.setup === s.id)) })), slots };

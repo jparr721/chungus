@@ -2,9 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { baseRole, forRole, parseConfig, settingsForRole } from "../src/config.ts";
 
-test("existing policy configurations do not enable research interventions or override models", () => {
+test("a settings file that sets no models or cost limit overrides none", () => {
   const config = parseConfig({ maxCalls: 3 });
-  assert.equal(config.research, undefined);
   assert.equal(config.models, undefined);
   assert.equal(config.maxCostUsd, undefined);
 });
@@ -28,11 +27,11 @@ test("a repository policy that names no allowed paths may edit the whole reposit
   assert.deepEqual(parseConfig({ repo: { allowedPaths: ["src"] } }).repo?.allowedPaths, ["src"]);
 });
 
-test("explicit deadlines, tool budgets and handoff budgets have no arbitrary ceilings", () => {
+test("explicit deadlines and tool budgets have no arbitrary ceilings", () => {
   const day = 24 * 60 * 60 * 1000;
   assert.equal(parseConfig({ maxCalls: 5000 }).maxCalls, 5000);
   assert.equal(parseConfig({ maxRounds: 500 }).maxRounds, 500);
-  const config = parseConfig({ timeoutMs: day, research: { context: { maxChars: 5_000_000 } },
+  const config = parseConfig({ timeoutMs: day,
     repo: { allowedPaths: ["src"], roleTimeoutMs: day, maxToolCallsPerRole: 5000, maxToolCalls: 100_000,
       checks: [{ id: "unit", argv: ["make", "test"], timeoutMs: day }] } });
   assert.equal(config.timeoutMs, day);
@@ -41,43 +40,25 @@ test("explicit deadlines, tool budgets and handoff budgets have no arbitrary cei
   assert.equal(config.repo?.maxToolCallsPerRole, 5000);
   assert.equal(config.repo?.maxToolCalls, 100_000);
   assert.throws(() => parseConfig({ repo: { maxToolCallsPerSlot: 100 } }), /Unknown repo field maxToolCallsPerSlot/);
-  assert.equal(config.research?.context?.maxChars, 5_000_000);
   // Node timers cannot represent longer delays; reject rather than firing almost immediately.
   assert.throws(() => parseConfig({ timeoutMs: 2 ** 31 }));
 });
 
-test("experiment policies independently configure models, scheduler, context and limits", () => {
+test("settings configure models per role and usage limits independently", () => {
   const config = parseConfig({
     models: { default: { provider: "host", id: "main", thinkingLevel: "medium" }, roles: { worker: { provider: "other", id: "cheap" } } },
     maxTokens: 12000, maxCostUsd: 0.8,
-    research: { rollback: false, scheduler: { order: "decision", manager: "never", effort: "decision", effortLevels: ["low", "medium"] },
-      context: { selection: "heuristic", compaction: "decision", minScore: 0.75, retrieve: true },
-      decision: { mode: "native-classifier", model: { provider: "decisions", id: "small" }, maxCalls: 3 } },
   });
   assert.equal(config.models?.default?.thinkingLevel, "medium");
   assert.equal(config.models?.roles?.worker?.id, "cheap");
-  assert.equal(config.research?.context?.minScore, 0.75);
-  assert.equal(config.research?.context?.compaction, "decision");
-  assert.equal(config.research?.decision.model?.id, "small");
-  assert.equal(config.research?.rollback, false);
-  assert.equal(config.research?.scheduler.manager, "never");
-  assert.deepEqual(config.research?.scheduler.effortLevels, ["low", "medium"]);
   assert.equal(config.maxTokens, 12000);
   assert.equal(config.maxCostUsd, 0.8);
 });
 
-test("invalid or incompatible research policy options fail before inference", () => {
+test("invalid settings fail before inference", () => {
   for (const config of [
-    { research: { decision: { mode: "native-classifier" } } },
-    { research: { decision: { mode: "native-classifier", model: { provider: "x", id: "y", thinkingLevel: "low" } } } },
-    { research: { context: { selection: "decision" } } },
-    { research: { scheduler: { entryRouting: true } } },
-    { research: { scheduler: { effortLevels: ["high", "high"] } } },
-    { research: { context: { maxChars: 0 } } },
-    { research: { context: { minScore: 1.2 } } },
-    { research: { scheduler: { managerRetries: 6 } } },
     { models: { default: { provider: "x", id: "y", thinkingLevel: "unsupported" } } },
-    { maxCostUsd: -1 }, { maxTokens: 4.5 }, { research: { customCode: "anything" } },
+    { maxCostUsd: -1 }, { maxTokens: 4.5 },
   ]) assert.throws(() => parseConfig(config));
 });
 
@@ -97,7 +78,7 @@ test("roles, replyFile and output checks parse", () => {
     { id: "empty", argv: ["python3", "solution.py"], stdout: "" },
   ]);
   assert.deepEqual(settingsForRole(config.roles, "worker:1"), { temperature: null });
-  assert.deepEqual(settingsForRole(config.roles, "standard:repair-2"), { tools: false, temperature: 0.2, systemPrompt: "Solve." });
+  assert.deepEqual(settingsForRole(config.roles, "standard:2"), { tools: false, temperature: 0.2, systemPrompt: "Solve." });
   assert.equal(settingsForRole(config.roles, "planner"), undefined);
 });
 

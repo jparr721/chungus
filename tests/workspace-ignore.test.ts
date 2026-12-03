@@ -26,7 +26,7 @@ async function withUserConfig(t: TestContext, files: Readonly<Record<string, str
   });
 }
 
-test("files Pi's find and grep skip are not listed but stay readable, and a role's edits to them are part of the version", async t => {
+test("files Pi's find and grep skip are not listed but stay readable, and a role's edits to them are part of the patch", async t => {
   await withUserConfig(t, { ".config/git/ignore": "*.global\n" });
   const { root, source, store, git } = await project(t, { ".gitignore": "build/\n*.tmp\n.env.local\n", "src/value.txt": "original\n" });
   await writeFiles(source, { ".env.local": "KEY=1\nSECRET=abc\nDEBUG=0\n", "build/out.js": "built\n", "src/scratch.tmp": "scratch\n",
@@ -36,7 +36,6 @@ test("files Pi's find and grep skip are not listed but stay readable, and a role
   await cp(source, found, { recursive: true });
   const before = await gitDirectory(source);
   const workspace = await openRepository(await resolveRepository(source), store);
-  const start = await workspace.patch();
   assert.deepEqual(visible(await workspace.list()), [".gitignore", "src/new.txt", "src/value.txt"]);
   assert.equal(await workspace.read("build/out.js"), "built\n");
   assert.equal(await workspace.read("excluded.dat"), "excluded\n");
@@ -61,15 +60,6 @@ test("files Pi's find and grep skip are not listed but stay readable, and a role
     assert.equal(await readFile(join(found, file), "utf8"), await readFile(join(source, file), "utf8"), file);
   }
   await assert.rejects(readFile(join(found, "notes.global")), { code: "ENOENT" });
-
-  await workspace.restoreCheckpoint(start.version);
-  const restored = await workspace.patch();
-  assert.deepEqual([restored.files, restored.digest], [[], start.digest]);
-  assert.equal(await readFile(join(source, ".env.local"), "utf8"), "KEY=1\nSECRET=abc\nDEBUG=0\n", "rollback puts back the file as found");
-  assert.equal(await readFile(join(source, "notes.global"), "utf8"), "global\n");
-  await assert.rejects(readFile(join(source, "build", "next.js")), { code: "ENOENT" }, "the file the role created goes");
-  assert.equal(await readFile(join(source, "build", "check.log"), "utf8"), "check output\n", "the check's file stays");
-  assert.equal(await readFile(join(source, "src", "value.txt"), "utf8"), "original\n");
   assert.deepEqual(await gitDirectory(source), before);
   assert.match(git("status", "--porcelain", "--ignored"), /!! build\//);
 });
@@ -159,7 +149,7 @@ test("a file not ignored when Chungus found the folder is measured from the fold
   assert.match(patch.text, /^-one\n\+ONE\n two\n\+check\n/m, "the check's earlier line is part of the change from the file as found");
 });
 
-test("a file the repository tracks stays part of every version even when an ignore rule matches it", async t => {
+test("a file the repository tracks stays part of every patch even when an ignore rule matches it", async t => {
   const { source, store, git } = await project(t, { ".gitignore": "*.log\nvendor/\n", "src/value.txt": "original\n" });
   await writeFiles(source, { "fixtures/kept.log": "tracked log\n", "vendor/patched.js": "tracked vendor file\n" });
   git("add", "--force", "--", "fixtures/kept.log", "vendor/patched.js");
@@ -168,14 +158,10 @@ test("a file the repository tracks stays part of every version even when an igno
   const before = await gitDirectory(source);
   const workspace = await openRepository(await resolveRepository(source), store);
   assert.deepEqual(visible(await workspace.list()), [".gitignore", "fixtures/kept.log", "src/value.txt", "vendor/patched.js"]);
-  const start = await workspace.patch();
   await workspace.write("fixtures/kept.log", "edited\n");
   await workspace.remove("vendor/patched.js");
   const patch = await workspace.patch();
   assert.deepEqual(patch.files, ["fixtures/kept.log", "vendor/patched.js"]);
   assert.match(patch.text, /-tracked log\n\+edited\n/);
-  await workspace.restoreCheckpoint(start.version);
-  assert.equal(await readFile(join(source, "vendor", "patched.js"), "utf8"), "tracked vendor file\n");
-  assert.deepEqual((await workspace.patch()).files, []);
   assert.deepEqual(await gitDirectory(source), before);
 });

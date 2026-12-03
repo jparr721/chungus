@@ -9,9 +9,6 @@ from unittest import mock
 from benchmark_settings import DEFAULTS, load_settings, resolve_setups
 from harbor_benchmark import BENCHMARK, describe_setups
 
-RESEARCH = {"research": {"decision": {"mode": "native-classifier", "model": {"provider": "acme", "id": "ranker"}}}}
-
-
 def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value))
@@ -125,60 +122,31 @@ class SetupsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             setups = resolve_setups(self.settings(Path(directory), [{"id": "pi", "agent": "pi"}, {"mode": "chungus-gorilla"}]))
         self.assertEqual(setups, [
-            {"id": "pi", "agent": "pi", "mode": None, "settings": None, "settingsSha256": None, "decisionModel": None,
-             "decisionMode": None},
-            {"id": "chungus-gorilla", "agent": "chungus", "mode": "chungus-gorilla", "settings": None, "settingsSha256": None,
-             "decisionModel": None, "decisionMode": None}])
+            {"id": "pi", "agent": "pi", "mode": None, "settings": None, "settingsSha256": None},
+            {"id": "chungus-gorilla", "agent": "chungus", "mode": "chungus-gorilla", "settings": None, "settingsSha256": None}])
 
-    def test_each_settings_file_in_a_folder_runs_in_every_mode_the_setup_lists(self):
-        # The files are ordinary Chungus settings, exactly what a user writes; the benchmark's own setup says
-        # which modes they run in.
+    def test_a_setup_with_a_settings_file_records_its_hash_and_is_named_after_both(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            write(root / "variants/entry.json", RESEARCH)
-            write(root / "variants/full.json", {"research": {}})
-            (root / "variants/README.md").write_text("not a settings file")
-            setups = resolve_setups(self.settings(root, [
-                {"settingsFolder": "variants", "modes": ["pi-task-driven", "pi-single-budgeted"]}]))
-            self.assertEqual([(s["id"], s["mode"], Path(s["settings"]).name, s["decisionModel"], s["decisionMode"])
-                              for s in setups], [
-                ("pi-task-driven_entry", "pi-task-driven", "entry.json", "acme/ranker", "native-classifier"),
-                ("pi-single-budgeted_entry", "pi-single-budgeted", "entry.json", "acme/ranker", "native-classifier"),
-                ("pi-task-driven_full", "pi-task-driven", "full.json", None, None),
-                ("pi-single-budgeted_full", "pi-single-budgeted", "full.json", None, None)])
-            self.assertTrue(all(s["agent"] == "chungus" and len(s["settingsSha256"]) == 64 for s in setups))
-
-    def test_a_settings_folder_setup_must_list_its_modes(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            write(root / "variants/selected.json", {"research": {}})
-            for entry in ({"settingsFolder": "variants"}, {"settingsFolder": "variants", "modes": []},
-                          {"settingsFolder": "variants", "modes": ["pi-task-driven", "pi-task-driven"]},
-                          {"settingsFolder": "variants", "modes": ["pi-task-driven"], "id": "x"}):
-                with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "settingsFolder"):
-                    resolve_setups(self.settings(root, [entry]))
-            # An explicit setup names its own mode.
-            setups = resolve_setups(self.settings(root, [{"mode": "pi-task-driven", "settings": "variants/selected.json"}]))
-            self.assertEqual(setups[0]["id"], "pi-task-driven_selected")
+            write(root / "variants/selected.json", {"maxRounds": 3})
+            setups = resolve_setups(self.settings(root, [{"mode": "chungus-gorilla", "settings": "variants/selected.json"}]))
+            self.assertEqual([(s["id"], s["agent"], s["mode"], Path(s["settings"]).name) for s in setups],
+                             [("chungus-gorilla_selected", "chungus", "chungus-gorilla", "selected.json")])
+            self.assertEqual(len(setups[0]["settingsSha256"]), 64)
 
     def test_setups_are_refused_when_ambiguous_or_outside_the_selected_model(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             write(root / "roles.json", {"models": {"roles": {}}})
-            write(root / "other.json", {"research": {
-                "decision": {"mode": "chat-json", "model": {"provider": "other", "id": "judge"}}}})
-            write(root / "entry.json", RESEARCH)
             for setups, message in (
                     ([{"mode": "pi-standard"}, {"mode": "pi-standard"}], "Duplicate setup"),
                     ([{"agent": "pi"}, {"agent": "pi"}], "Duplicate setup"),
                     ([{"agent": "claude"}], "agent"),
                     ([{"mode": "pi-standard", "agent": "pi"}], "Standalone Pi"),
                     ([{"id": "Bad Id", "mode": "pi-standard"}], "setup ID"),
-                    ([{"mode": "pi-task-driven", "settings": "roles.json"}], "models"),
-                    ([{"mode": "pi-task-driven", "settings": "missing.json"}], "missing.json"),
-                    ([{"mode": "pi-task-driven", "settings": "entry.json"},
-                      {"mode": "pi-task-driven", "settings": "other.json"}], "one decision-model provider"),
-                    ([{"settingsFolder": "nowhere", "modes": ["pi-task-driven"]}], "nowhere")):
+                    ([{"mode": "chungus-gorilla", "settings": "roles.json"}], "models"),
+                    ([{"mode": "chungus-gorilla", "settings": "missing.json"}], "missing.json"),
+                    ([{"settingsFolder": "nowhere", "modes": ["chungus-gorilla"]}], "Unknown setup field")):
                 with self.subTest(setups=setups), self.assertRaisesRegex(ValueError, message):
                     resolve_setups(self.settings(root, setups))
 

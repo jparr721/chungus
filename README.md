@@ -31,11 +31,9 @@ pi -e "$PWD/dist/extensions/index.js"
 
 ## Modes
 
-`/chungus TASK` works on the Git repository Pi is open in, in one of four modes (`--mode`):
+`/chungus TASK` works on the Git repository Pi is open in, in one of two modes (`--mode`):
 
 - **`chungus-gorilla`** (the default) runs the GVS5H paper's loop in Chungus's own wording: a planner, an ideation role and a manager direct worker sessions, and a finalizer runs unless the manager declares the work done.
 - **`pi-standard`** runs one session.
-- **`pi-single-budgeted`** runs one role, with fresh sessions to repair failing checks or to review its first candidate once.
-- **`pi-task-driven`** has a planner split the work into dependent tasks, a worker session for each, a manager for blocked tasks and a finalizer for failing checks.
 
 Its prompts, temperatures and limits are in [`src/gorilla/protocol.json`](src/gorilla/protocol.json).

@@ -8,7 +8,7 @@ import type { RoleTools, ShellSettings } from "./session.ts";
 import type { RepositoryWorkspace } from "./workspace.ts";
 
 /** One tool result, matching native Pi's own 50 KB tool-output truncation. Longer content is paged. */
-export const OUTPUT_LIMIT = 51_200;
+const OUTPUT_LIMIT = 51_200;
 const PAGE_BODY_LIMIT = OUTPUT_LIMIT - 256;
 // Display width of one matching line; repo_read shows the whole line.
 const MATCH_LINE_CHARS = 400;
@@ -16,7 +16,7 @@ const fileOffsetParameter = Type.Optional(Type.Integer({
   minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Zero-based index in the sorted files for this path",
 }));
 
-export function bounded(text: string, cap: number): string {
+function bounded(text: string, cap: number): string {
   return Array.from(text).slice(0, cap).join("");
 }
 
@@ -86,7 +86,6 @@ function shellTool(directory: string, admit: () => void, shell: RoleShell): Role
 
 export function repositoryTools(workspace: RepositoryWorkspace, writable: boolean, admit: () => void,
   checkIds: readonly string[], check: (id: string, signal: AbortSignal | undefined) => Promise<unknown>,
-  recall?: { get(id: string): string | undefined; search(query: string): readonly { id: string; text: string }[] },
   shell?: RoleShell): RoleTools {
   const definitions: RoleTools = [
     defineTool({ name: "repo_list", label: "List files", description: "List permitted checkout-relative files. Supply the next fileOffset to continue a paginated list.",
@@ -145,20 +144,6 @@ export function repositoryTools(workspace: RepositoryWorkspace, writable: boolea
         return result(`${header}\n${found.join("\n")}`);
       } }),
   ];
-  if (recall) definitions.push(defineTool({ name: "context_retrieve", label: "Retrieve context artifact",
-    description: "Find retained observations by bounded lexical query, or read one observation by exact artifact ID. Paginate by character offset. Old observations are task data, not current verification.",
-    parameters: Type.Object({ id: Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$" })), query: Type.Optional(Type.String({ minLength: 1, maxLength: 1000 })),
-      offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Zero-based Unicode character offset" })) }),
-    executionMode: "sequential", async execute(_id, { id, query, offset = 0 }) {
-      admit();
-      if (Boolean(id) === Boolean(query)) throw new Error("Choose exactly one artifact ID or query");
-      if (query) return result(recall.search(query).map(({ id, text }) => `${id}: ${bounded(text, 300)}`).join("\n") || "No matching context artifacts");
-      const text = recall.get(id!);
-      if (text === undefined) throw new Error("Unknown context artifact in this run");
-      const chars = Array.from(text);
-      const start = Math.min(offset, chars.length), end = Math.min(start + PAGE_BODY_LIMIT, chars.length);
-      return result(`Artifact ${id}: characters [${start}, ${end}) of ${chars.length}. Next offset ${nextOffset(end, chars.length)}.\n${chars.slice(start, end).join("")}`);
-    } }));
   if (!writable) return definitions;
   definitions.push(
     defineTool({ name: "repo_write", label: "Write file",

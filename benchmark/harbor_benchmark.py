@@ -8,7 +8,7 @@ through its module (SOURCES). Standalone Pi runs through Harbor's Pi agent; ever
 Phases:
   setups   [--settings FILE]                    what a settings file would run; no files written
   prepare  --output DIR [--settings FILE] --model PROVIDER/ID --thinking LEVEL --allow-host HOST [--allow-host ...]
-           --key-env NAME [--decision-key-env NAME] [--version LABEL]
+           --key-env NAME [--version LABEL]
   controls --output DIR [--parallel N]          the official controls (no model calls)
   live     --output DIR --confirm-live [--parallel N]
   resume   --output DIR                         what a live run would still do, and the frozen selection; changes nothing
@@ -49,7 +49,7 @@ from harbor.trial.trial import Trial
 
 from benchmark_settings import (COMMON, HOST as HOST_PATTERN, KIND_KEYS, MODEL as MODEL_PATTERN, UNRECORDED,
                                 load_settings, resolve_setups)
-from benchmark_usage import chungus_calls, chungus_decisions, pi_calls, trial_usage
+from benchmark_usage import chungus_calls, pi_calls, trial_usage
 from harbor_agent import chungus_argv, package_versions
 from outcomes import OUTCOMES, FINISHED_STATES, control_reward, harbor_grade, outcome
 from release_files import read_regular, sha, tree_digest
@@ -124,43 +124,36 @@ def require_docker():
         raise RuntimeError("Docker is not accessible to the Pi process; no trials started") from exc
 
 
-def check_selection(model, thinking, allowed_hosts, key_env, decision_key_env, decision_models):
+def check_selection(model, thinking, allowed_hosts, key_env):
     if not isinstance(model, str) or not MODEL_PATTERN.fullmatch(model):
         raise ValueError("Select the model as provider/id")
     if not isinstance(thinking, str) or not THINKING.fullmatch(thinking):
         raise ValueError("Select a thinking level")
     if not allowed_hosts or not all(isinstance(h, str) and HOST_PATTERN.fullmatch(h) for h in allowed_hosts):
         raise ValueError("Name each model host the trials may reach (--allow-host), as a bare host name")
-    for name in (key_env, decision_key_env):
-        if name is not None and not ENV_NAME.fullmatch(name):
-            raise ValueError(f"{name!r} is not an environment variable name")
     if key_env is None:
         raise ValueError("Name the environment variable that holds the model's key (--key-env)")
-    if decision_models and decision_key_env is None:
-        raise ValueError("Setups use a decision model (" + ", ".join(decision_models)
-                         + "); name the environment variable that holds its key (--decision-key-env)")
+    if not ENV_NAME.fullmatch(key_env):
+        raise ValueError(f"{key_env!r} is not an environment variable name")
 
 
 def describe_setups(settings_path=None):
     """What a settings file would run, without preparing anything. The Pi commands read every benchmark setting they
-    use from this: model hosts from the decision models, the release, and where runs go."""
+    use from this: the release and where runs go."""
     settings = load_settings(settings_path)
     setups = resolve_setups(settings)
     tasks = SOURCES[settings["benchmark"]].cohort_ids(settings)
     return {"benchmark": settings["benchmark"], "settings": settings["file"], "release": settings["release"], "runs": settings["runs"],
-            "setups": [{key: setup[key] for key in ("id", "agent", "mode", "settings", "decisionModel", "decisionMode")}
-                       for setup in setups],
-            "decisionModels": sorted({s["decisionModel"] for s in setups if s["decisionModel"]}),
+            "setups": [{key: setup[key] for key in ("id", "agent", "mode", "settings")} for setup in setups],
             "tasks": len(tasks), "attempts": settings["attempts"], "parallel": settings["parallel"],
             "trials": len(tasks) * len(setups) * settings["attempts"]}
 
 
-def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, decision_key_env=None, version=None):
+def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, version=None):
     loaded = load_settings(settings)
     source = SOURCES[loaded["benchmark"]]
     setups = resolve_setups(loaded)
-    decision_models = sorted({s["decisionModel"] for s in setups if s["decisionModel"]})
-    check_selection(model, thinking, allowed_hosts, key_env, decision_key_env, decision_models)
+    check_selection(model, thinking, allowed_hosts, key_env)
     version = output.name if version is None else version
     if not VERSION_PATTERN.fullmatch(version):
         raise ValueError("A version label uses letters, digits, '.', '_' and '-'")
@@ -182,8 +175,7 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
     (output / "settings").mkdir()
     for setup in setups:
         entry = {"id": setup["id"], "agent": setup["agent"], "mode": setup["mode"], "source": setup["settings"],
-                 "settingsFile": None, "settingsSha256": setup["settingsSha256"], "decisionModel": setup["decisionModel"],
-                 "command": None}
+                 "settingsFile": None, "settingsSha256": setup["settingsSha256"], "command": None}
         if setup["settings"] is not None:
             copy = output / "settings" / f"{setup['id']}.json"
             shutil.copyfile(setup["settings"], copy)
@@ -204,8 +196,7 @@ def prepare(output, *, settings=None, model, thinking, allowed_hosts, key_env, d
                        "cohort": {"path": str(cohort_path), "sha256": file_sha256(cohort_path)}},
             "settings": {"file": loaded["file"], "sha256": loaded["sha256"], "defaults": loaded["defaults"],
                          "defaultsSha256": loaded["defaultsSha256"], "values": values},
-            "model": model, "thinking": thinking, "keyEnv": key_env, "decisionKeyEnv": decision_key_env,
-            "allowedHosts": list(allowed_hosts), "decisionModels": decision_models,
+            "model": model, "thinking": thinking, "keyEnv": key_env, "allowedHosts": list(allowed_hosts),
             "attempts": loaded["attempts"], "parallel": loaded["parallel"], "tasksFilter": loaded["tasks"],
             "taskTimeLimits": loaded["taskTimeLimits"], "setupHosts": loaded["setupHosts"], "prices": loaded["prices"],
             "tasks": tasks, "setups": frozen}
@@ -280,8 +271,7 @@ def trial_config(output, plan, task, setup, attempt):
               "instruction_sha256": task["instructionSha256"], "base_commit": task["baseCommit"]}
     if setup["agent"] == "chungus":
         kwargs.update(package_root=str(ROOT), mode=setup["mode"],
-                      settings_file=None if setup["settingsFile"] is None else str(output / setup["settingsFile"]),
-                      decision_key_env=plan["decisionKeyEnv"] if setup["decisionModel"] else None)
+                      settings_file=None if setup["settingsFile"] is None else str(output / setup["settingsFile"]))
     if setup["agent"] == "pi":
         kwargs.update(answer_file=task["answerFile"])
     # Harbor reads the key named keyEnv from the live phase's environment and passes it only to the agent's run.
@@ -379,11 +369,10 @@ def optional_text(path):
 
 
 def agent_usage(setup, logs, prices):
-    """Tokens, cost and decisions from the agent's own records in a trial's agent log folder."""
+    """Tokens and cost from the agent's own records in a trial's agent log folder."""
     if setup["agent"] == "pi":
-        return trial_usage(pi_calls(optional_text(logs / "pi.txt")), prices), None
-    events = optional_text(logs / "chungus-events.jsonl")
-    return trial_usage(chungus_calls(events), prices), chungus_decisions(events) if events is not None else None
+        return trial_usage(pi_calls(optional_text(logs / "pi.txt")), prices)
+    return trial_usage(chungus_calls(optional_text(logs / "chungus-events.jsonl")), prices)
 
 
 def trial_row(output, plan, task, setup, attempt):
@@ -395,7 +384,7 @@ def trial_row(output, plan, task, setup, attempt):
     if (saved.get("task_checksum"), saved.get("task_name"), (saved.get("agent_info") or {}).get("name")) != (
             task["taskChecksum"], task["taskName"], expected_agent):
         raise ValueError(f"Trial receipt does not match its frozen setup: {config.trials_dir / config.trial_name}")
-    usage, decisions = agent_usage(setup, config.trials_dir / config.trial_name / "agent", plan["prices"])
+    usage = agent_usage(setup, config.trials_dir / config.trial_name / "agent", plan["prices"])
     agent_sec = seconds(saved.get("agent_execution"))
     limit = task.get("agentTimeoutSec")
     error = saved.get("exception_info") or {}
@@ -405,7 +394,7 @@ def trial_row(output, plan, task, setup, attempt):
             "reward": harbor_grade(saved), "error": error.get("exception_type"), "chungusState": metadata.get("state"),
             "agentSec": agent_sec, "trialSec": seconds(saved), "declaredAgentLimitSec": limit,
             "overDeclaredLimit": None if agent_sec is None or limit is None else agent_sec > limit,
-            "usage": usage, "decisions": decisions}
+            "usage": usage}
 
 
 def archived_rows(output, plan):
@@ -417,7 +406,7 @@ def archived_rows(output, plan):
                 config = trial_config(output, plan, task, setup, attempt)
                 for reason, suffix in ARCHIVES.items():
                     for archive in sorted(config.trials_dir.glob(f"{config.trial_name}.{suffix}-*")):
-                        usage, _ = agent_usage(setup, archive / "agent", plan["prices"])
+                        usage = agent_usage(setup, archive / "agent", plan["prices"])
                         # An interrupted attempt never finished; a provider failure is the outcome it was moved aside for.
                         rows.append({"task": task["id"], "setup": setup["id"], "attempt": attempt, "reason": reason,
                                      "outcome": "provider failure" if reason == "provider failure" else None,
@@ -604,9 +593,7 @@ def setup_summary(setup, rows, archived):
     harness = [failure_reason(row) for row in rows if row["outcome"] == "harness failure"]
     complete = [u for u in usage if u["costComplete"]]
     agent_sec = [row["agentSec"] for row in rows if row["agentSec"] is not None]
-    decisions = [row["decisions"] for row in rows if row.get("decisions")]
-    return {"agent": setup["agent"], "mode": setup["mode"], "settingsSha256": setup["settingsSha256"],
-            "decisionModel": setup["decisionModel"], "trials": len(rows),
+    return {"agent": setup["agent"], "mode": setup["mode"], "settingsSha256": setup["settingsSha256"], "trials": len(rows),
             "solved": counted["solved"], "modelFailures": counted["model failure"],
             "harnessFailures": counted["harness failure"], "harnessFailureTypes": merge_counts({r: 1} for r in harness) or {},
             "providerFailures": counted["provider failure"],
@@ -619,14 +606,10 @@ def setup_summary(setup, rows, archived):
             "unpricedCalls": sum(u["unpricedCalls"] or 0 for u in usage),
             "meanInputTokens": mean(u["inputTokens"] for u in usage), "meanOutputTokens": mean(u["outputTokens"] for u in usage),
             "meanCacheReadTokens": mean(u["cacheReadTokens"] for u in usage),
-            "decisionCalls": sum(u["decisionCalls"] or 0 for u in usage),
-            "decisionCostUsd": sum(u["decisionCostUsd"] or 0 for u in usage),
             "meanAgentSec": mean(agent_sec), "maxAgentSec": max(agent_sec) if agent_sec else None,
             "overDeclaredLimit": sum(row["overDeclaredLimit"] is True for row in rows),
             "rerunAttempts": merge_counts({row["reason"]: 1} for row in archived) or {},
-            "rerunCostUsd": sum(r["usage"]["costUsd"] for r in archived if r["usage"]["costUsd"] is not None),
-            "decisions": merge_counts(d["byReason"] for d in decisions),
-            "decisionsByPurpose": merge_counts(d["byPurpose"] for d in decisions)}
+            "rerunCostUsd": sum(r["usage"]["costUsd"] for r in archived if r["usage"]["costUsd"] is not None)}
 
 
 def comparison(rows, setup, baseline, kind):
@@ -670,7 +653,7 @@ def fmt(value, digits=3):
 def write_report(output, plan, rows, controls):
     archived = archived_rows(output, plan)
     summary = {"version": plan["version"], "model": plan["model"], "thinking": plan["thinking"],
-               "decisionModels": plan["decisionModels"], "attempts": plan["attempts"], "taskTimeLimits": plan["taskTimeLimits"],
+               "attempts": plan["attempts"], "taskTimeLimits": plan["taskTimeLimits"],
                "prices": plan["prices"], "phases": phases_used(output),
                "eligibleTasks": sorted(task for task, entry in controls.items() if entry["eligible"]),
                "eligibleWithoutReference": sorted(task for task, entry in controls.items()
@@ -686,7 +669,7 @@ def write_report(output, plan, rows, controls):
         f"<tr><td>{e(sid)}</td><td>{e(s['mode'] or 'standalone Pi')}</td><td>{fmt(s['solveRate'])}</td><td>{s['solved']}</td>"
         f"<td>{s['modelFailures']}</td><td>{s['harnessFailures']}</td><td>{s['providerFailures']}</td><td>{fmt(s['meanCostUsd'], 4)}</td>"
         f"<td>{s['costCompleteTrials']}/{s['trials']}</td><td>{e(', '.join(s['costSources']) or '–')}</td>"
-        f"<td>{fmt(s['decisionCostUsd'], 4)}</td><td>{fmt(s['meanInputTokens'], 0)}</td><td>{fmt(s['meanOutputTokens'], 0)}</td>"
+        f"<td>{fmt(s['meanInputTokens'], 0)}</td><td>{fmt(s['meanOutputTokens'], 0)}</td>"
         f"<td>{fmt(s['meanAgentSec'], 0)}</td><td>{fmt(s['maxAgentSec'], 0)}</td><td>{s['overDeclaredLimit']}</td>"
         f"<td>{e(reruns(s['rerunAttempts']))} · {fmt(s['rerunCostUsd'], 4)}</td></tr>"
         for sid, s in summary["setups"].items())
@@ -709,7 +692,7 @@ body{{font:14px system-ui;margin:24px;color:var(--fg);background:var(--bg)}}tabl
 td,th{{border:1px solid var(--line);padding:4px 8px;text-align:right}}td:first-child,th:first-child{{text-align:left}}</style>
 <h1>{e(plan['benchmark'])} benchmark · {e(plan['version'])}</h1>
 <p>{len(summary['eligibleTasks'])} tasks that pass the official controls{without_reference} · {plan['attempts']} attempts · {e(plan['model'])} thinking {e(plan['thinking'])}
-· decision models: {e(', '.join(plan['decisionModels']) or 'none')} · {limits}.</p>
+· {limits}.</p>
 <p>Every trial Harbor finished counts, and each one is solved or a model, harness or provider failure.
 Solved: Harbor's verifier gave reward 1.
 Provider failure: the model provider kept failing until the agent's retries ran out; Chungus records this as its run state
@@ -726,7 +709,7 @@ Each call's cost comes from the provider's bill, a price in the benchmark settin
 none is unpriced and its tokens are still counted. Mean cost covers only trials whose every call is priced.
 Price settings: {e(prices or 'none')}.</p>
 <h2>By setup</h2><table><tr><th>Setup</th><th>Mode</th><th>Solve rate</th><th>Solved</th><th>Model failures</th><th>Harness failures</th>
-<th>Provider failures</th><th>Mean cost $</th><th>Fully priced</th><th>Cost sources</th><th>Decision model $</th>
+<th>Provider failures</th><th>Mean cost $</th><th>Fully priced</th><th>Cost sources</th>
 <th>Mean input tokens</th><th>Mean output tokens</th><th>Mean agent s</th><th>Max agent s</th><th>Over declared limit</th>
 <th>Rerun attempts · known $</th></tr>{by_setup}</table>
 <h2>Comparisons (same task and attempt)</h2><table><tr><th>Setup</th><th>Baseline</th><th>Kind</th><th>Pairs</th>
@@ -758,7 +741,7 @@ def resume_plan(output):
     plan = load_plan(output)
     validate_frozen_inputs(output, plan)
     result = {"version": plan["version"], "parallel": plan["parallel"], "model": plan["model"], "thinking": plan["thinking"],
-              "keyEnv": plan["keyEnv"], "decisionKeyEnv": plan["decisionKeyEnv"], "decisionModels": plan["decisionModels"]}
+              "keyEnv": plan["keyEnv"]}
     if (output / "controls.json").is_file():
         eligible = {task for task, entry in read_controls(output, plan).items() if entry["eligible"]}
     else:
@@ -813,12 +796,9 @@ def review(settings_path, model, output=None):
 
 
 def require_keys(plan):
-    names = [plan["keyEnv"]]
-    if any(setup["decisionModel"] for setup in plan["setups"]):
-        names.append(plan["decisionKeyEnv"])
-    for name in names:
-        if not os.environ.get(name, "").strip():
-            raise ValueError(f"{name} is required for live trials; no model calls were made")
+    name = plan["keyEnv"]
+    if not os.environ.get(name, "").strip():
+        raise ValueError(f"{name} is required for live trials; no model calls were made")
 
 
 async def run_live(output, parallel):
@@ -907,9 +887,8 @@ def parser():
     prepare_phase.add_argument("--model", required=True, help="provider/id, for standalone Pi and every Chungus setup")
     prepare_phase.add_argument("--thinking", required=True, help="Thinking level, for standalone Pi and every Chungus setup")
     prepare_phase.add_argument("--allow-host", required=True, action="append", dest="allowed_hosts",
-                               help="A host the agents may reach: the model's, and each decision model's (repeat)")
+                               help="A host the agents may reach: the model's (repeat)")
     prepare_phase.add_argument("--key-env", required=True, help="Environment variable holding the model's key")
-    prepare_phase.add_argument("--decision-key-env", help="Environment variable holding the decision model's key")
     prepare_phase.add_argument("--version", help="Label for this run (default: the output folder's name)")
     for name in ("controls", "live"):
         phase = phases.add_parser(name)
@@ -955,7 +934,7 @@ def run_phase(arguments, args):
         output = args.output.resolve()
         if args.phase == "prepare":
             plan = prepare(output, settings=args.settings, model=args.model, thinking=args.thinking,
-                           allowed_hosts=args.allowed_hosts, key_env=args.key_env, decision_key_env=args.decision_key_env,
+                           allowed_hosts=args.allowed_hosts, key_env=args.key_env,
                            version=args.version)
             tasks, setups, attempts = len(plan["tasks"]), len(plan["setups"]), plan["attempts"]
             controls = sum(len(control_names(task)) for task in plan["tasks"])

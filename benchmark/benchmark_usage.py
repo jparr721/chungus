@@ -8,8 +8,7 @@ Both record each model call's provider, model, tokens and cost. Each call's cost
 - `catalog`: Pi's catalog price, when it is not zero;
 - `unpriced`: no price. The call's tokens are still counted, and the trial's cost is marked incomplete.
 
-A token count a call did not report makes the total unknown, never zero. Chungus's decision-model calls (role
-`decision:<purpose>`) are also totalled on their own.
+A token count a call did not report makes the total unknown, never zero.
 """
 import json
 
@@ -32,12 +31,12 @@ def json_lines(text):
             yield value
 
 
-def _call(provider, model, tokens, billed, catalog, role=None):
+def _call(provider, model, tokens, billed, catalog):
     tokens = {key: _number(tokens.get(key)) for key in TOKENS}
     no_tokens = all(value == 0 for value in tokens.values())
     # A zero catalog price is a missing price, unless the call used no tokens at all.
     catalog = catalog if catalog is not None and (catalog > 0 or no_tokens) else None
-    return {"model": f"{provider}/{model}", "role": role, **tokens, "billedUsd": billed, "catalogUsd": catalog}
+    return {"model": f"{provider}/{model}", **tokens, "billedUsd": billed, "catalogUsd": catalog}
 
 
 def pi_calls(text):
@@ -61,34 +60,18 @@ def chungus_calls(text):
     """Chungus's settled model calls and the number it started but never settled, or None when there is no record."""
     if text is None:
         return None
-    calls, started, ended = [], {}, set()
+    calls, started, ended = [], set(), set()
     for event in json_lines(text):
         if event.get("type") == "inference_start":
-            started[event.get("id")] = event.get("role")
+            started.add(event.get("id"))
         elif event.get("type") == "inference_end":
             ended.add(event.get("id"))
             usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
             tokens = {"input": usage.get("inputTokens"), "output": usage.get("outputTokens"),
                       "cacheRead": usage.get("cacheReadTokens"), "cacheWrite": usage.get("cacheWriteTokens")}
             calls.append(_call(event.get("provider"), event.get("model"), tokens,
-                               _number(usage.get("billedUsd")), _number(usage.get("estimatedUsd")), started.get(event.get("id"))))
-    return {"calls": calls, "unsettled": len(set(started) - ended)}
-
-
-def chungus_decisions(text):
-    """How Chungus made each decision (by the decision model, from cache, or a fallback reason), or None if it made none."""
-    by_reason, by_purpose = {}, {}
-    for event in json_lines(text):
-        if event.get("type") != "decision":
-            continue
-        reason, purpose = str(event.get("reason")), str(event.get("purpose"))
-        by_reason[reason] = by_reason.get(reason, 0) + 1
-        counts = by_purpose.setdefault(purpose, {})
-        counts[reason] = counts.get(reason, 0) + 1
-    if not by_reason:
-        return None
-    return {"byReason": dict(sorted(by_reason.items())),
-            "byPurpose": {purpose: dict(sorted(counts.items())) for purpose, counts in sorted(by_purpose.items())}}
+                               _number(usage.get("billedUsd")), _number(usage.get("estimatedUsd"))))
+    return {"calls": calls, "unsettled": len(started - ended)}
 
 
 def _price(call, prices):
@@ -111,16 +94,11 @@ def trial_usage(record, prices):
     if record is None:
         return {"calls": None, "unsettledCalls": None, "inputTokens": None, "outputTokens": None, "cacheReadTokens": None,
                 "cacheWriteTokens": None, "costUsd": None, "costComplete": False, "costSources": [], "unpricedCalls": None,
-                "decisionCalls": None, "decisionCostUsd": None, "decisionCostComplete": False, "byModel": {}}
+                "byModel": {}}
     totals = {"inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0, "cacheWriteTokens": 0}
     by_model, sources, cost, unpriced = {}, set(), 0.0, 0
-    decision = {"calls": 0, "usd": 0.0, "unpriced": 0}
     for call in record["calls"]:
         usd, source = _price(call, prices)
-        if (call.get("role") or "").startswith("decision:"):
-            decision["calls"] += 1
-            decision["usd"] += usd or 0.0
-            decision["unpriced"] += usd is None
         sources.add(source)
         model = by_model.setdefault(call["model"], {"calls": 0, "inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0,
                                                     "cacheWriteTokens": 0, "costUsd": 0.0, "costSources": [], "unpricedCalls": 0})
@@ -145,6 +123,4 @@ def trial_usage(record, prices):
     return {"calls": calls, "unsettledCalls": record["unsettled"], **totals,
             "costUsd": cost if calls > unpriced else (0.0 if calls == 0 else None),
             "costComplete": unpriced == 0 and record["unsettled"] == 0, "costSources": sorted(sources),
-            "unpricedCalls": unpriced, "decisionCalls": decision["calls"],
-            "decisionCostUsd": decision["usd"] if decision["calls"] > decision["unpriced"] or not decision["calls"] else None,
-            "decisionCostComplete": decision["unpriced"] == 0 and record["unsettled"] == 0, "byModel": by_model}
+            "unpricedCalls": unpriced, "byModel": by_model}

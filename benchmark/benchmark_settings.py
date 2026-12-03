@@ -63,9 +63,8 @@ def _setup_entry(entry, base):
     if not isinstance(entry, dict):
         raise ValueError("Each setup must be an object")
     entry = dict(entry)
-    for key in ("settings", "settingsFolder"):
-        if key in entry:
-            entry[key] = _path(entry[key], base, f"setups.{key}")
+    if "settings" in entry:
+        entry["settings"] = _path(entry["settings"], base, "setups.settings")
     return entry
 
 
@@ -159,22 +158,10 @@ def load_settings(path=None):
     return {**settings, **sources}
 
 
-def _decision_model(config, path):
-    """The decision mode and provider/id model a Chungus settings file uses, or (None, None)."""
-    research = config.get("research") or {}
-    decision = research.get("decision") or {} if isinstance(research, dict) else {}
-    if not isinstance(decision, dict) or decision.get("mode") not in ("native-classifier", "chat-json"):
-        return None, None
-    model = decision.get("model")
-    if not isinstance(model, dict) or not isinstance(model.get("provider"), str) or not isinstance(model.get("id"), str):
-        raise ValueError(f"{path} uses a decision model without naming its provider and id")
-    return decision["mode"], f"{model['provider']}/{model['id']}"
-
-
 def _chungus_setup(mode, settings_path, setup_id=None):
     if not isinstance(mode, str) or not mode:
         raise ValueError("A Chungus setup must name its mode")
-    digest = decision = decision_mode = None
+    digest = None
     if settings_path is not None:
         path = Path(settings_path)
         if not path.is_file():
@@ -182,37 +169,24 @@ def _chungus_setup(mode, settings_path, setup_id=None):
         config, digest = _read(path)
         if "models" in config:
             raise ValueError(f"{path.name} sets models; the benchmark runs every setup on the selected model")
-        decision_mode, decision = _decision_model(config, path.name)
     if setup_id is None:
         setup_id = mode if settings_path is None else f"{mode}_{Path(settings_path).stem}"
     return {"id": setup_id, "agent": "chungus", "mode": mode, "settings": None if settings_path is None else str(settings_path),
-            "settingsSha256": digest, "decisionModel": decision, "decisionMode": decision_mode}
+            "settingsSha256": digest}
 
 
 def resolve_setups(settings):
-    """Expand the settings' setups: standalone Pi, Chungus modes, and every settings file in a folder in each mode
-    the folder setup lists. The files themselves are ordinary Chungus settings, exactly what a user writes."""
+    """Expand the settings' setups: standalone Pi and Chungus modes, each with an optional settings file. The files
+    themselves are ordinary Chungus settings, exactly what a user writes."""
     setups = []
     for entry in settings["setups"]:
         keys = set(entry)
-        if "settingsFolder" in entry:
-            modes = entry.get("modes")
-            if keys != {"settingsFolder", "modes"} or not isinstance(modes, list) or not modes \
-                    or not all(isinstance(m, str) and m for m in modes) or len(set(modes)) != len(modes):
-                raise ValueError("A settingsFolder setup takes only settingsFolder and modes, a nonempty list of "
-                                 "distinct modes to run each of its files in")
-            folder = Path(entry["settingsFolder"])
-            if not folder.is_dir():
-                raise ValueError(f"Settings folder not found: {folder}")
-            for path in sorted(folder.glob("*.json")):
-                setups.extend(_chungus_setup(mode, path) for mode in modes)
-        elif "agent" in entry and entry["agent"] != "chungus":
+        if "agent" in entry and entry["agent"] != "chungus":
             if entry["agent"] != "pi":
                 raise ValueError(f"Unknown setup agent {entry['agent']!r}: use pi or a Chungus mode")
             if keys - {"id", "agent"}:
                 raise ValueError("Standalone Pi takes no mode or settings file")
-            setups.append({"id": entry.get("id", "pi"), "agent": "pi", "mode": None, "settings": None,
-                           "settingsSha256": None, "decisionModel": None, "decisionMode": None})
+            setups.append({"id": entry.get("id", "pi"), "agent": "pi", "mode": None, "settings": None, "settingsSha256": None})
         else:
             if keys - {"id", "agent", "mode", "settings"}:
                 raise ValueError(f"Unknown setup field {sorted(keys - {'id', 'agent', 'mode', 'settings'})[0]}")
@@ -223,8 +197,4 @@ def resolve_setups(settings):
             raise ValueError(f"Invalid setup ID {setup_id!r}: use lowercase letters, digits, - and single _")
     if len(set(ids)) != len(ids):
         raise ValueError(f"Duplicate setup ID {next(i for i in ids if ids.count(i) > 1)}")
-    providers = {setup["decisionModel"].split("/", 1)[0] for setup in setups if setup["decisionModel"]}
-    if len(providers) > 1:
-        raise ValueError("Setups use decision models from more than one provider; the benchmark forwards "
-                         "one decision-model provider key: " + ", ".join(sorted(providers)))
     return setups

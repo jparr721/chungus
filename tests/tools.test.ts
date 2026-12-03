@@ -35,7 +35,7 @@ async function repositoryFixture(t: TestContext, extra: Readonly<Record<string, 
   git("add", "--", "src");
   git("commit", "--quiet", "-m", "fixture");
   const workspace = await openRepository(await resolveRepository(source), join(root, "workspace"), { allowedPaths: ["src"], protectedPaths: [] });
-  const tools = repositoryTools(workspace, writable, admit, [], async () => ({}), undefined, shell ?? undefined);
+  const tools = repositoryTools(workspace, writable, admit, [], async () => ({}), shell ?? undefined);
   return {
     workspace,
     names: tools.map(({ name }) => name),

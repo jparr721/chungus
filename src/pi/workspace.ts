@@ -26,17 +26,9 @@ export interface RepositorySource {
   readonly base: string;
 }
 
-/** A version as patch() names it: its tree, and how many bases (see openRepository) were recorded when it was taken. */
-export interface Version {
-  readonly tree: string;
-  readonly bases: number;
-}
-
-/** The project folder, with every version Chungus needs recorded in a hidden Git directory outside it. A version holds
- * each path written or removed through this workspace as the folder has it now, and every other path as the path was
- * just before its first edit (its base), so rollback never undoes what a check did. The patch is measured from the
- * folder as Chungus found it, so it applies to the original checkout; a file the ignore rules hid when Chungus found the
- * folder is measured from its base instead. */
+/** The project folder, with every version Chungus needs recorded in a hidden Git directory outside it. The patch is
+ * measured from the folder as Chungus found it, so it applies to the original checkout; a file the ignore rules hid when
+ * Chungus found the folder is measured from the file as a role found it at its first edit instead. */
 export interface RepositoryWorkspace {
   /** The project folder itself. */
   readonly directory: string;
@@ -45,16 +37,12 @@ export interface RepositoryWorkspace {
   list(path?: string): Promise<readonly string[]>;
   write(path: string, text: string): Promise<void>;
   remove(path: string): Promise<void>;
-  /** Put the paths written or removed through this workspace back as `version`, one a patch was taken from, has them;
-   * nothing else in the folder changes. */
-  restoreCheckpoint(version: Version): Promise<void>;
   /** The diff from the folder as Chungus found it to the current version's changes: each path written or removed through
-   * this workspace that differs from its base. It names the version so rollback can return to it. */
-  patch(): Promise<{ readonly text: string; readonly digest: string; readonly files: readonly string[]; readonly version: Version }>;
+   * this workspace that differs from how it was just before its first edit. */
+  patch(): Promise<{ readonly text: string; readonly digest: string; readonly files: readonly string[] }>;
 }
 
 type FileMode = "100644" | "100755";
-const ABSENT = "000000";
 const regularMode = (mode: string): mode is FileMode => mode === "100644" || mode === "100755";
 interface VersionEntry {
   readonly mode: string;
@@ -343,14 +331,13 @@ type VersionRecord = ReturnType<typeof versionRecord>;
  *
  * Like Claude Code's checkpoints and Aider's commits, versions track only Chungus's own edits: the starting folder
  * plus each path written or removed through this workspace, ignored or not. Files changed any other way, such as the
- * reports and caches a check or a role's shell command writes, stay in the folder and are never part of a version, rolled back or in the patch.
+ * reports and caches a check or a role's shell command writes, stay in the folder and are never part of a version or the patch.
  * A check that rewrites a file Chungus changed (a formatter, say) does change that file's next version. Like Claude
  * Code, Chungus keeps each path as it was just before its first edit, file or nothing, whatever wrote it (an ignored
- * file, or a check): that is the path's base in the starting version rollback works from, so rollback never undoes a
- * check's change. The patch is measured from the folder as found instead, so it applies to the original checkout: a
- * changed path shows everything since the folder was found, and a path back at its base is left out. A role removing a
- * file only a check created therefore leaves the patch, and so the candidate, unchanged. For an ignored file, which the
- * folder as found has no record of, the patch is measured from the file as the role found it at its first edit.
+ * file, or a check): that is the path's base. The patch is measured from the folder as found, so it applies to the
+ * original checkout: a changed path shows everything since the folder was found, and a path back at its base is left
+ * out. A role removing a file only a check created therefore leaves the patch, and so the candidate, unchanged. For an
+ * ignored file, which the folder as found has no record of, the patch is measured from its base.
  *
  * What Chungus sees follows Pi's own tools. Like Pi's read, any file in the folder can be read, ignored files and
  * .git included. Like Pi's find and grep, listings leave out what .gitignore files, the repository's info/exclude
@@ -428,7 +415,7 @@ export async function openRepository(
 
   /** The index row that removes a path; its object ID is not read. */
   function absentRow(path: string): string {
-    return `0 ${"0".repeat(start.length)}\t${path}\0`;
+    return `0 ${"0".repeat(original.length)}\t${path}\0`;
   }
 
   /** The object for these bytes, written to the version record exactly as they are. */
@@ -463,30 +450,12 @@ export async function openRepository(
     return rows;
   }
 
-  /** The current version: the start, with each path written or removed through this workspace as the folder has it now.
-   * Whatever else changed the folder, such as a check writing reports, is left out. */
-  async function current(rows?: ReadonlyMap<string, string>): Promise<string> {
-    return overlay(start, [...(rows ?? await changedRows()).values()]);
-  }
-
-  /** A version's tree with the bases recorded since it was taken, so that, measured against the start as it is now, it
-   * holds and diffs exactly as when it was taken: both sides gain the same files, and its digest does not change. */
-  function rebased(version: Version): Promise<string> {
-    return overlay(version.tree, bases.slice(version.bases));
-  }
-
   /** Mark a path as written or removed through this workspace, just before the edit. On its first edit, the path as the
-   * folder has it then, file or nothing, becomes its base in the start. A base equal to the start changes no version.
-   * The folder as found has no record of a path the snapshot could not see when Chungus found the folder, so that base
-   * joins it too, as the best record of how the path was found. */
+   * folder has it then, file or nothing, becomes its base. The folder as found has no record of a path the snapshot could
+   * not see when Chungus found the folder, so that base joins it, as the best record of how the path was found. */
   async function edit(name: string): Promise<void> {
     if (changed.has(name)) return;
     const row = await folderRow(name);
-    const based = await overlay(start, [row]);
-    if (based !== start) {
-      start = based;
-      bases.push(row);
-    }
     if (hiddenAtOpen(name)) original = await overlay(original, [row]);
     changed.set(name, row);
   }
@@ -498,12 +467,12 @@ export async function openRepository(
     return hidden.has(name);
   }
 
-  /** Refuse, before the folder changes, a role's first write of a file no version could hold: the start has a file at
-   * one of its parent paths, or files under it, that no role changed. Only something else, such as a check, leaves the
-   * folder that way. */
+  /** Refuse, before the folder changes, a role's first write of a file no version could hold: the folder as found has a
+   * file at one of its parent paths, or files under it, that no role changed. Only something else, such as a check,
+   * leaves the folder that way. */
   async function admit(name: string, bytes: Buffer): Promise<void> {
     if (changed.has(name)) return;
-    await overlay(start, [...[...changed.keys()].map(absentRow), `100644 ${await blob(bytes)}\t${name}\0`]);
+    await overlay(original, [...[...changed.keys()].map(absentRow), `100644 ${await blob(bytes)}\t${name}\0`]);
   }
 
   async function difference(from: string, to: string): Promise<Change[]> {
@@ -654,14 +623,9 @@ export async function openRepository(
   /** The folder as Chungus found it, which every patch is measured from, so a patch applies to the original checkout; it
    * gains the first-edit base of each ignored path a role edits (see edit). */
   let original: string;
-  /** The starting version rollback works from: the folder as found, with the base of each path recorded since (see edit). */
-  let start: string;
   /** Paths, and directories ending in "/", that the ignore rules hid from the snapshot when Chungus found the folder. */
   const hidden = new Set<string>();
-  /** The index row of each base that changed the start, in the order they were recorded. */
-  const bases: string[] = [];
-  /** Every path written or removed through this workspace, with its base row: the only paths in which versions differ
-   * from the start. */
+  /** Every path written or removed through this workspace, with its base row: the only paths a patch can include. */
   const changed = new Map<string, string>();
   try {
     await git(dirname(gitDir), ["init", "--quiet", "--bare", "--template=",
@@ -692,7 +656,7 @@ export async function openRepository(
     }
     if (submodules.length) await record.run(["update-index", "-z", "--index-info"], { input: Buffer.from(submodules.join("")) });
     tracked = await excluded(committed);
-    original = start = (await snapshot()).tree;
+    original = (await snapshot()).tree;
     // What that snapshot could not see: untracked files and whole directories the ignore rules excluded.
     for (const path of gitPathRows(await record.run(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]))) {
       hidden.add(path);
@@ -748,34 +712,15 @@ export async function openRepository(
       const name = access.writable(path);
       await serial(() => removeFile(name));
     },
-    async restoreCheckpoint(version) {
-      await serial(async () => {
-        // Versions differ only in the paths in changed, so nothing else in the folder is touched.
-        const target = await rebased(version);
-        const changes = await difference(await current(), target);
-        for (const change of changes) {
-          access.writable(change.path);
-          if ([change.from, change.to].some((mode) => mode !== ABSENT && !regularMode(mode))) throw new Error(IMMUTABLE);
-        }
-        // Remove obsolete files first so file/directory replacements restore correctly.
-        for (const change of changes) if (change.to === ABSENT) await removeFile(change.path);
-        for (const change of changes) {
-          if (!regularMode(change.to)) continue;
-          await store(await place(change.path, true), await record.run(["cat-file", "blob", change.toOid]), change.to);
-        }
-        if (await current() !== target) throw new Error("Rollback did not restore the recorded version");
-      });
-    },
     async patch() {
       return serial(async () => {
         const rows = await changedRows();
-        const version = { tree: await current(rows), bases: bases.length };
         // Measured from the folder as found: each changed path the role left different from its base, as it is now. A path
         // back at its base holds only what something else did, which no patch includes.
         const tree = await overlay(original, [...rows].flatMap(([path, row]) => row === changed.get(path) ? [] : [row]));
         const changes = await difference(original, tree);
         const files = changes.map(({ path }) => path).sort();
-        if (!files.length) return { text: "", digest: createHash("sha256").digest("hex"), files, version };
+        if (!files.length) return { text: "", digest: createHash("sha256").digest("hex"), files };
         const binaryPaths: string[] = [];
         for (const { path, from, to, fromOid, toOid } of changes) {
           if ((regularMode(from) && await binaryBlob(fromOid)) || (regularMode(to) && await binaryBlob(toOid))) binaryPaths.push(path);
@@ -793,7 +738,7 @@ export async function openRepository(
         } finally {
           await rm(proof, { force: true });
         }
-        return { text: text(bytes), digest: createHash("sha256").update(bytes).digest("hex"), files, version };
+        return { text: text(bytes), digest: createHash("sha256").update(bytes).digest("hex"), files };
       });
     },
   };
