@@ -195,16 +195,13 @@ test("chungus run works for every repository mode with no settings file", async 
   const printed: string[] = [];
   t.mock.method(console, "log", (text: string) => { printed.push(text); });
   const write = () => fauxAssistantMessage(fauxToolCall("repo_write", { path: "README.md", text: "new\n" }), { stopReason: "toolUse" });
-  const reply = (value: unknown) => fauxAssistantMessage(typeof value === "string" ? value : JSON.stringify(value));
+  const reply = (text: string) => fauxAssistantMessage(text);
   const scripts = {
     "pi-standard": [write(), reply("Done.")],
-    "pi-single-budgeted": [write(), reply("Done."), reply("Reviewed; no change needed.")],
     "chungus-gorilla": [reply("### PLAN\nEdit.\n### TASKS\n- Update README.md"), reply("### NOTES\n- **README:** short\n### NEXT\n- Update README.md"),
       reply("### STATUS\ncontinue\n### NEXT\nUpdate README.md\n### TASKS\n- [todo] Update README.md"), write(),
       reply("### CODE\n```python\nprint(1)\n```\n### NOTES\n- **README:** updated\n### NEXT\nnone\n### STATUS\nsolved"),
       reply("### STATUS\ndone\n### NEXT\n\n### TASKS\n- [done] Update README.md")],
-    "pi-task-driven": [reply({ plan: "Edit", tasks: [{ id: "readme", description: "Update README.md", dependsOn: [] }] }), write(),
-      reply({ status: "done", notes: "Updated", summary: "Rewrote README.md" })],
   };
   for (const [mode, script] of Object.entries(scripts)) {
     faux.setResponses(script);

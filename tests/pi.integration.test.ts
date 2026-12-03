@@ -7,10 +7,10 @@ import test from "node:test";
 import type { FauxResponseFactory, Message } from "@earendil-works/pi-ai";
 import type { RoleTools } from "../src/pi/session.ts";
 import { parseConfig } from "../src/config.ts";
-import { BudgetExhausted, startRun } from "../src/run.ts";
+import { startRun } from "../src/run.ts";
 import { sha256 } from "../src/storage/runs.ts";
 
-test("Pi 1.7.0: real Agent, registry, faux requests, model override and projection gates", async (t) => {
+test("Pi 1.7.0: real Agent, registry, faux requests, model override and budget gates", async (t) => {
   // Only skip absent top-level dependencies. Broken installs, wrong versions and API drift must fail.
   for (const dependency of ["@earendil-works/pi-ai", "@earendil-works/pi-agent-core", "@earendil-works/pi-coding-agent"]) {
     try { import.meta.resolve(dependency); }
@@ -21,9 +21,9 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     }
   }
   t.mock.method(globalThis, "fetch", async () => { throw new Error("Network is disabled for Pi integration fixtures"); });
-  const [{ fauxProvider, fauxAssistantMessage, fauxToolCall, InMemoryCredentialStore, PI_AI_VERSION, createProvider },
-    { ModelRuntime, ModelRegistry }, { createPiSession, resolvePiSession, createPiRoleRunner }, { createDecisionRanker }] = await Promise.all([
-    import("@earendil-works/pi-ai"), import("@earendil-works/pi-coding-agent"), import("../src/pi/session.ts"), import("../src/decision.ts"),
+  const [{ fauxProvider, fauxAssistantMessage, fauxToolCall, InMemoryCredentialStore, PI_AI_VERSION },
+    { ModelRuntime, ModelRegistry }, { createPiSession, resolvePiSession, createPiRoleRunner }] = await Promise.all([
+    import("@earendil-works/pi-ai"), import("@earendil-works/pi-coding-agent"), import("../src/pi/session.ts"),
   ]);
   assert.equal(PI_AI_VERSION, "1.7.0");
   const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
@@ -45,7 +45,6 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     parameters: { type: "object", properties: {}, additionalProperties: false },
     execute: async () => ({ content: [{ type: "text", text: "raw observation" }], details: {} }) }];
   const seen: { messages: Message[]; model: string; continuation?: boolean; retries?: number }[] = [];
-  const originals: string[][] = [];
   const record = (reply: ReturnType<typeof fauxAssistantMessage>): FauxResponseFactory =>
     (context, options, _state, model) => {
       seen.push({ messages: structuredClone(context.messages), model: model.id, continuation: options?.disableContinuation, retries: options?.maxRetries });
@@ -53,22 +52,16 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     };
   const toolReply = (id: string) => fauxAssistantMessage(fauxToolCall("fixture_read", {}, { id }), { stopReason: "toolUse" });
   faux.setResponses([record(toolReply("first")), record(toolReply("second")), record(fauxAssistantMessage("finished"))]);
-  const run = await startRun("pi-task-driven", parseConfig({ output, maxCalls: 5 }), {}, async (context) => {
+  const run = await startRun("chungus-gorilla", parseConfig({ output, maxCalls: 5 }), {}, async (context) => {
     const runner = createPiRoleRunner(host, context, models, true);
     return (await runner({ role: "worker:1", prompt: "Use the fixture", instructions: ["Keep this instruction"], tools,
-      signal: context.signal, projectContext: (request) => {
-        originals.push(request.messages.flatMap((message) => message.role === "toolResult"
-          ? message.content.flatMap((part) => part.type === "text" ? [part.text] : []) : []));
-        return { ...request, messages: request.messages.map((message) => message.role === "toolResult"
-          ? { ...message, content: [{ type: "text" as const, text: "masked observation" }] } : message) };
-      } })).text.trim();
+      signal: context.signal })).text.trim();
   });
   const result = await run.result;
   assert.equal(result.state, "completed", JSON.stringify(result.summary));
   assert.equal(result.summary, "finished");
-  assert.deepEqual(originals, [[], ["raw observation"], ["raw observation", "raw observation"]]);
   assert.deepEqual(seen.map(({ model, continuation, retries }) => [model, !!continuation, retries]),
-    [["worker", false, 0], ["worker", true, 0], ["worker", true, 0]]);
+    [["worker", false, 0], ["worker", false, 0], ["worker", false, 0]], "an unchanged request keeps Pi's continuation");
   for (const messages of seen.map(({ messages }) => messages)) {
     assert.equal(messages[0]?.role, "system");
     assert.match(JSON.stringify(messages[0]), /Keep this instruction/);
@@ -76,22 +69,15 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
       ? message.content.flatMap((part) => part.type === "toolCall" ? [part.id] : []) : []));
     for (const message of messages) if (message.role === "toolResult") {
       assert.ok(calls.has(message.toolCallId));
-      assert.deepEqual(message.content, [{ type: "text", text: "masked observation" }]);
+      assert.deepEqual(message.content, [{ type: "text", text: "raw observation" }]);
     }
   }
-
-  // Agent's lifecycle may translate stream failures into messages; the original gate must survive.
-  const blocked = await startRun("pi-task-driven", parseConfig({ output }), {}, async (context) =>
-    createPiRoleRunner(host, context)({ role: "planner", prompt: "Fixture", instructions: [], tools: [],
-      signal: context.signal, projectContext: () => { throw new BudgetExhausted("projection budget fixture"); } }));
-  assert.equal((await blocked.result).state, "budget_exhausted");
-  assert.equal(faux.state.callCount, 3);
 
   // A settled-budget violation cannot execute the tool request the provider already emitted.
   let executed = 0;
   faux.setResponses([toolReply("over-budget")]);
-  const overBudget = await startRun("pi-task-driven", parseConfig({ output, maxTokens: 1 }), {}, async (context) =>
-    createPiRoleRunner(host, context)({ role: "worker", prompt: "Read the fixture only if admitted", instructions: [],
+  const overBudget = await startRun("pi-standard", parseConfig({ output, maxTokens: 1 }), {}, async (context) =>
+    createPiRoleRunner(host, context)({ role: "standard", prompt: "Read the fixture only if admitted", instructions: [],
       tools: [{ ...tools[0]!, execute: async () => { executed++; return { content: [{ type: "text", text: "unexpected" }], details: {} }; } }], signal: context.signal }));
   assert.equal((await overBudget.result).state, "budget_exhausted");
   assert.equal(executed, 0);
@@ -157,26 +143,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     .map((line) => JSON.parse(line) as Record<string, unknown>);
   assert.deepEqual(waitingEvents.filter(({ type }) => type === "provider_retry").map(({ attempt }) => attempt), [1], "cancelled in the retry wait");
 
-  // Real native classifier registry path using a locally scripted provider, not the chat faux transport.
-  const classifierProvider = "chungus-fixture-classifier";
-  runtime.registerNativeProvider(createProvider({ id: classifierProvider, auth: { apiKey: { name: "Fixture", resolve: async () => ({ auth: {} }) } },
-    models: [{ type: "classifier", api: "fixture-decision", provider: classifierProvider, id: "rank", name: "Fixture ranker",
-      baseUrl: "http://localhost:0", input: ["text"], cost, contextWindow: 1024 }],
-    classifiers: { "fixture-decision": { async classify(model, context) {
-      return { api: model.api, provider: model.provider, model: model.id, stopReason: "stop", timestamp: Date.now(),
-        answers: Object.fromEntries(Object.keys(context.questions).map((id) => [id, { type: "bool" as const, probability: 0.8 }])) };
-    } } } }));
-  const ranked = await startRun("pi-task-driven", parseConfig({ output }), {}, async (context) => {
-    const rank = createDecisionRanker(host, context, { mode: "native-classifier", model: { provider: classifierProvider, id: "rank" },
-      maxCalls: 1, threshold: 0.5 })!;
-    return rank("next_action", "Fixture task", [{ id: "candidate", text: "Fixture candidate" }], context.signal);
-  });
-  const rankedResult = await ranked.result;
-  assert.equal(rankedResult.state, "completed");
-  assert.deepEqual(rankedResult.summary, { candidate: 0.8 });
-
-  // End-to-end repository scheduling and tool/patch adapter. Chungus edits the checkout itself, so each run
-  // resets it to the commit before the next one starts.
+  // Repository runs. Chungus edits the checkout itself, so each run resets it to the commit before the next one starts.
   const { startRepository } = await import("../src/pi/repository.ts");
   const source = join(output, "source");
   await mkdir(join(source, "src"), { recursive: true });
@@ -191,51 +158,6 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     assert.equal(await readFile(original, "utf8"), "before\n");
     assert.equal(git("status", "--porcelain"), "");
   };
-  faux.setResponses([
-    fauxAssistantMessage(JSON.stringify({ plan: "Update the file", tasks: [{ id: "update", description: "Update value", dependsOn: [] }] })),
-    fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "after\n" }), { stopReason: "toolUse" }),
-    fauxAssistantMessage(JSON.stringify({ status: "done", notes: "Updated", summary: "Changed the text" })),
-  ]);
-  const repositoryRun = await startRepository("pi-task-driven", parseConfig({ output, maxCalls: 5, models, repo: { allowedPaths: ["src"] },
-    research: { context: { selection: "heuristic", retrieve: true } } }), { repo: source, task: "Update the value", pi: host });
-  const repositoryResult = await repositoryRun.result;
-  assert.equal(repositoryResult.state, "completed", JSON.stringify(repositoryResult.summary));
-  assert.equal((repositoryResult.summary as { termination: string }).termination, "tasks_done_unverified");
-  assert.match(await readFile(join(repositoryResult.directory, "attempts", "initial", "candidate", "change.patch"), "utf8"), /\+after/);
-  await reset();
-
-  // Invalid model metadata is a measured failed attempt, not an evaluator outage.
-  // A malformed second worker may not replace the last previously accepted patch.
-  const protocolConfig = parseConfig({ output, maxCalls: 12, repo: { allowedPaths: ["src"] } });
-  faux.setResponses([fauxAssistantMessage("not json")]);
-  const invalidPlanner = await startRepository("pi-task-driven", protocolConfig,
-    { repo: source, task: "Update the value", pi: host });
-  const invalidPlannerResult = await invalidPlanner.result;
-  assert.equal(invalidPlannerResult.state, "completed");
-  assert.equal((invalidPlannerResult.summary as { termination: string }).termination, "protocol_error");
-  assert.equal((invalidPlannerResult.summary as { candidateSha256: string | null }).candidateSha256, null);
-  assert.equal((invalidPlannerResult.summary as { protocolError: { role: string } }).protocolError.role, "planner");
-
-  faux.setResponses([
-    fauxAssistantMessage(JSON.stringify({ plan: "Update value", tasks: [{ id: "first", description: "Update value", dependsOn: [] },
-      { id: "second", description: "Review value", dependsOn: ["first"] }] })),
-    fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "accepted\n" }), { stopReason: "toolUse" }),
-    fauxAssistantMessage(JSON.stringify({ status: "done", notes: "Updated", summary: "First edit" })),
-    fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "unaccepted\n" }), { stopReason: "toolUse" }),
-    fauxAssistantMessage(JSON.stringify({ status: "unknown" })),
-  ]);
-  const badWorker = await startRepository("pi-task-driven", protocolConfig,
-    { repo: source, task: "Update the value", pi: host });
-  const badWorkerResult = await badWorker.result;
-  assert.equal(badWorkerResult.state, "completed", JSON.stringify(badWorkerResult.summary));
-  assert.equal((badWorkerResult.summary as { termination: string }).termination, "protocol_error");
-  assert.equal((badWorkerResult.summary as { protocolError: { role: string } }).protocolError.role, "worker:2");
-  const protocolCandidate = await readFile(join(badWorkerResult.directory, "attempts", "initial", "candidate", "change.patch"), "utf8");
-  assert.match(protocolCandidate, /\+accepted/);
-  assert.doesNotMatch(protocolCandidate, /\+unaccepted/);
-  assert.equal((badWorkerResult.summary as { candidateSha256: string }).candidateSha256, sha256(protocolCandidate));
-  await reset();
-
   // A plain Pi agent interrupted after a settled tool batch must submit its candidate too.
   faux.setResponses([fauxAssistantMessage(fauxToolCall("repo_write", { path: "src/value.txt", text: "budgeted\n" }), { stopReason: "toolUse" })]);
   const cappedRepo = await startRepository("pi-standard", parseConfig({ output, maxCalls: 1, repo: { allowedPaths: ["src"] } }),
@@ -256,16 +178,20 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
   assert.equal(roleBudgetResult.state, "budget_exhausted", JSON.stringify(roleBudgetResult.summary));
   assert.match(String((roleBudgetResult.summary as { reason?: string }).reason), /Tool call ceiling reached for standard/);
 
-  // The run's tool budget counts every role session together: two sessions of two calls each end a run whose budget is three.
-  faux.setResponses([readValue(), readValue(), fauxAssistantMessage("finished"), readValue(), readValue(), fauxAssistantMessage("finished")]);
-  const runBudget = await startRepository("pi-single-budgeted", parseConfig({ output,
+  // The run's tool budget counts every role session together: two workers of two calls each end a run whose budget is three.
+  const manage = (next: string) => fauxAssistantMessage(`### STATUS\ncontinue\n### NEXT\n${next}\n### TASKS\n- [todo] ${next}`);
+  faux.setResponses([fauxAssistantMessage("### PLAN\nRead the value.\n### TASKS\n- Read value"),
+    fauxAssistantMessage("### NOTES\n- **Value:** one file holds it\n### NEXT\n- Read value"), manage("Read value"),
+    readValue(), readValue(), fauxAssistantMessage("### CODE\n```python\nprint(1)\n```\n### NOTES\n- **Value:** read\n### NEXT\nnone\n### STATUS\nsolved"),
+    manage("Read the value again"), readValue(), readValue(), fauxAssistantMessage("never reached")]);
+  const runBudget = await startRepository("chungus-gorilla", parseConfig({ output,
     repo: { allowedPaths: ["src"], maxToolCalls: 3 } }), { repo: source, task: "Read the value", pi: host });
   const runBudgetResult = await runBudget.result;
   assert.equal(runBudgetResult.state, "budget_exhausted", JSON.stringify(runBudgetResult.summary));
   assert.equal((runBudgetResult.summary as { reason?: string }).reason, "Tool call ceiling reached for the run");
   const runBudgetRoles = (await readFile(join(runBudgetResult.directory, "events.jsonl"), "utf8")).trim().split("\n")
     .map((line) => JSON.parse(line) as { type: string; role?: string }).filter(({ type }) => type === "role").map(({ role }) => role);
-  assert.deepEqual(runBudgetRoles, ["standard", "standard:repair-2"]);
+  assert.deepEqual(runBudgetRoles, ["primary_plan", "ideation", "primary_manage", "worker:1", "primary_manage", "worker:2"]);
 
   // A long role keeps working past its context window: the oldest tool outputs are masked, like Pi's compaction trigger.
   const bigTools: RoleTools = [{ name: "big_read", label: "Read a large file", description: "Return a large offline observation",
@@ -276,7 +202,7 @@ test("Pi 1.7.0: real Agent, registry, faux requests, model override and projecti
     (context) => { windowRequests.push(structuredClone(context.messages)); return reply; };
   faux.setResponses(["w1", "w2", "w3"].map((id) => windowReply(fauxAssistantMessage(fauxToolCall("big_read", {}, { id }), { stopReason: "toolUse" })))
     .concat(windowReply(fauxAssistantMessage("read everything"))));
-  const windowRun = await startRun("pi-task-driven", parseConfig({ output }), {}, async (context) => {
+  const windowRun = await startRun("chungus-gorilla", parseConfig({ output }), {}, async (context) => {
     const runner = createPiRoleRunner(host, context, { roles: { worker: { provider, id: "small-window" } } }, true);
     return runner({ role: "worker:1", prompt: "Read the files", instructions: [], tools: bigTools, signal: context.signal });
   });

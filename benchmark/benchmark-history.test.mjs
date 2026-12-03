@@ -6,13 +6,13 @@ import { join } from "node:path";
 import { collectHistory, measurement, summarizeSlots } from "./benchmark-history.mjs";
 
 const usage = (costUsd, fields = {}) => ({ costUsd, costComplete: costUsd !== null, costSources: costUsd === null ? ["unpriced"] : ["catalog"],
-  unpricedCalls: costUsd === null ? 1 : 0, decisionCostUsd: 0, calls: 2, inputTokens: 100, outputTokens: 10, cacheReadTokens: 0, ...fields });
+  unpricedCalls: costUsd === null ? 1 : 0, calls: 2, inputTokens: 100, outputTokens: 10, cacheReadTokens: 0, ...fields });
 const row = (task, setup, outcome, costUsd = 0.01, fields = {}) => ({ task, setup, attempt: 1, outcome, error: outcome === "harness failure" ? "E" : null,
   agentSec: 120, overDeclaredLimit: false, usage: usage(costUsd), ...fields });
 
 test("a trial's measurements come from the runner's own accounting, with no built-in price", () => {
-  const solved = measurement(row("a", "pi", "solved", 0.25, { usage: usage(0.25, { decisionCostUsd: 0.05 }) }));
-  assert.deepEqual([solved.grade, solved.outcome, solved.usd, solved.complete, solved.decisionUsd, solved.minutes], [1, "solved", 0.25, true, 0.05, 2]);
+  const solved = measurement(row("a", "pi", "solved", 0.25));
+  assert.deepEqual([solved.grade, solved.outcome, solved.usd, solved.complete, solved.minutes], [1, "solved", 0.25, true, 2]);
   const unpriced = measurement(row("a", "pi", "model failure", null));
   assert.deepEqual([unpriced.grade, unpriced.usd, unpriced.complete, unpriced.input], [0, null, false, 100]);
   assert.equal(measurement(row("a", "pi", "harness failure")).grade, 0, "an errored trial counts as Harbor graded it");
@@ -39,7 +39,7 @@ test("history reads runs prepared by the runner and lists the runs it cannot rea
   const setups = [{ id: "pi", agent: "pi", mode: null, settingsSha256: null }, { id: "pi-standard", agent: "chungus", mode: "pi-standard", settingsSha256: null }];
   const tasks = ["a", "b"].map(id => ({ id, taskChecksum: "sum-" + id }));
   await writeFile(join(run, "plan.json"), JSON.stringify({ schemaVersion: 3, version: "v1", source: { dataset: "d", revision: "r" }, model: "acme/big",
-    thinking: "high", piVersion: "1.2.3", taskTimeLimits: false, attempts: 1, implementationSha256: "i", prices: {}, decisionModels: [], tasks, setups }));
+    thinking: "high", piVersion: "1.2.3", taskTimeLimits: false, attempts: 1, implementationSha256: "i", prices: {}, tasks, setups }));
   await writeFile(join(run, "controls.json"), JSON.stringify({ a: { nop: 0, oracle: 1, eligible: true }, b: { nop: 0, oracle: 0, eligible: false } }));
   await writeFile(join(run, "trials.json"), JSON.stringify({ trials: [row("a", "pi", "solved"), row("a", "pi-standard", "harness failure", null)],
     archived: [{ task: "a", setup: "pi", attempt: 1, reason: "interrupted", usage: usage(0.5) },

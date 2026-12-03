@@ -42,7 +42,7 @@ test("benchmark wait helper propagates an early cancellation and removes settled
 test("ledger snapshots preserve replaced contents without duplicating identical artifacts", async (t) => {
   const output = await mkdtemp(join(tmpdir(), "chungus-ledger-test-"));
   t.after(() => rm(output, { recursive: true, force: true }));
-  const handle = await startRun("pi-task-driven", parseConfig({ output }), {}, async (context) => {
+  const handle = await startRun("pi-standard", parseConfig({ output }), {}, async (context) => {
     await context.ledger({ "task.md": "task", "notes.md": "first" }, { phase: "one" });
     await context.ledger({ "task.md": "task", "notes.md": "second" }, { phase: "two" });
     return {};
@@ -65,7 +65,7 @@ test("existing shared dispatch ceiling refuses a call before invoking the provid
   t.after(() => rm(output, { recursive: true, force: true }));
   let dispatched = 0;
   const invoke = async () => ++dispatched;
-  const handle = await startRun("pi-task-driven", parseConfig({ output, maxCalls: 1 }), {}, async (context) => {
+  const handle = await startRun("pi-standard", parseConfig({ output, maxCalls: 1 }), {}, async (context) => {
     await context.dispatch("planner", invoke, (value) => ({ value }));
     await context.dispatch("worker:1", invoke, (value) => ({ value }));
   });
@@ -75,14 +75,14 @@ test("existing shared dispatch ceiling refuses a call before invoking the provid
   assert.equal(events.filter(({ type }) => type === "inference_start").length, 1);
 });
 
-test("settled token and cost accounting includes auxiliary calls and does not double-count reasoning", async (t) => {
+test("settled token and cost accounting includes every role's calls and does not double-count reasoning", async (t) => {
   const output = await mkdtemp(join(tmpdir(), "chungus-usage-test-"));
   t.after(() => rm(output, { recursive: true, force: true }));
   let calls = 0;
-  const handle = await startRun("pi-task-driven", parseConfig({ output, maxTokens: 12, maxCostUsd: 1 }), {}, async (context) => {
+  const handle = await startRun("pi-standard", parseConfig({ output, maxTokens: 12, maxCostUsd: 1 }), {}, async (context) => {
     await context.dispatch("worker:1", async () => ++calls, () => ({ usage: { inputTokens: 5, outputTokens: 3,
       cacheReadTokens: 2, cacheWriteTokens: 0, reasoningTokens: 2, billedUsd: 0.4 } }));
-    await context.dispatch("decision:context_relevance", async () => ++calls, () => ({ usage: { totalTokens: 2, estimatedUsd: 0.1 } }));
+    await context.dispatch("primary_manage", async () => ++calls, () => ({ usage: { totalTokens: 2, estimatedUsd: 0.1 } }));
     await context.dispatch("worker:2", async () => ++calls, () => ({}));
   });
   assert.equal((await handle.result).state, "budget_exhausted");
@@ -96,8 +96,8 @@ test("settled token and cost accounting includes auxiliary calls and does not do
 test("unknown usage cannot be treated as free under a configured budget", async (t) => {
   const output = await mkdtemp(join(tmpdir(), "chungus-unknown-usage-"));
   t.after(() => rm(output, { recursive: true, force: true }));
-  const handle = await startRun("pi-task-driven", parseConfig({ output, maxCostUsd: 1 }), {}, async (context) => {
-    await context.dispatch("decision:continue", async () => 1, () => ({ usage: { totalTokens: 10 } }));
+  const handle = await startRun("pi-standard", parseConfig({ output, maxCostUsd: 1 }), {}, async (context) => {
+    await context.dispatch("worker:1", async () => 1, () => ({ usage: { totalTokens: 10 } }));
     assert.fail("Unknown billed or estimated cost must stop the run");
   });
   assert.equal((await handle.result).state, "budget_exhausted");
@@ -109,7 +109,7 @@ test("unknown usage cannot be treated as free under a configured budget", async 
 test("a malformed receipt remains an ambiguous paid attempt rather than known zero usage", async (t) => {
   const output = await mkdtemp(join(tmpdir(), "chungus-bad-receipt-"));
   t.after(() => rm(output, { recursive: true, force: true }));
-  const handle = await startRun("pi-task-driven", parseConfig({ output }), {}, async (context) => {
+  const handle = await startRun("pi-standard", parseConfig({ output }), {}, async (context) => {
     await context.dispatch("worker", async () => 1, () => { throw new Error("malformed receipt"); });
   });
   assert.equal((await handle.result).state, "infra_error");

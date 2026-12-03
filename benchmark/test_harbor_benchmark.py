@@ -62,12 +62,10 @@ def release_fixture(root):
 
 def plan_fixture(root, **overrides):
     setups = [
-        {"id": "pi", "agent": "pi", "mode": None, "settingsFile": None, "settingsSha256": None, "decisionModel": None},
-        {"id": "pi-task-driven", "agent": "chungus", "mode": "pi-task-driven", "settingsFile": None, "settingsSha256": None,
-         "decisionModel": None},
-        {"id": "pi-task-driven_entry", "agent": "chungus", "mode": "pi-task-driven",
-         "settingsFile": "settings/pi-task-driven_entry.json", "settingsSha256": hashlib.sha256(b"{}").hexdigest(),
-         "decisionModel": "ranker/small"},
+        {"id": "pi", "agent": "pi", "mode": None, "settingsFile": None, "settingsSha256": None},
+        {"id": "chungus-gorilla", "agent": "chungus", "mode": "chungus-gorilla", "settingsFile": None, "settingsSha256": None},
+        {"id": "chungus-gorilla_entry", "agent": "chungus", "mode": "chungus-gorilla",
+         "settingsFile": "settings/chungus-gorilla_entry.json", "settingsSha256": hashlib.sha256(b"{}").hexdigest()},
     ]
     (root / "settings").mkdir(exist_ok=True)
     (root / setups[2]["settingsFile"]).write_text("{}")
@@ -79,8 +77,8 @@ def plan_fixture(root, **overrides):
         task["taskTreeSha256"] = tree_digest(root / task["package"])
     return {"schemaVersion": 3, "benchmark": "swe-rebench", "version": "fixture", "runNamespace": "123456789abc",
             "attempts": 2, "parallel": 4,
-            "model": "acme/big", "thinking": "high", "keyEnv": "ACME_KEY", "decisionKeyEnv": "RANKER_KEY",
-            "allowedHosts": ["api.acme.test", "api.ranker.test"], "decisionModels": ["ranker/small"], "piVersion": "1.2.3", "taskTimeLimits": False, "prices": {},
+            "model": "acme/big", "thinking": "high", "keyEnv": "ACME_KEY",
+            "allowedHosts": ["api.acme.test", "api.ranker.test"], "piVersion": "1.2.3", "taskTimeLimits": False, "prices": {},
             "implementationSha256": "frozen", "tasks": tasks, "setups": setups, **overrides}
 
 
@@ -90,8 +88,7 @@ INVENTORY = {"schemaVersion": 1, "dataset": "d", "revision": "r", "sourceTreeSha
 
 
 # What resume reports of the frozen selection: the model and thinking level, and the variables live reads keys from.
-FROZEN_SELECTION = {"model": "acme/big", "thinking": "high", "keyEnv": "ACME_KEY", "decisionKeyEnv": "RANKER_KEY",
-                    "decisionModels": ["ranker/small"]}
+FROZEN_SELECTION = {"model": "acme/big", "thinking": "high", "keyEnv": "ACME_KEY"}
 
 
 def cohort_of(root):
@@ -254,10 +251,10 @@ class TrialConfigTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             plan = plan_fixture(root)
-            pi, plain, decided = (trial_config(root, plan, plan["tasks"][1], setup, 2) for setup in plan["setups"])
+            pi, plain, configured = (trial_config(root, plan, plan["tasks"][1], setup, 2) for setup in plan["setups"])
             self.assertEqual(pi.agent.import_path, "harbor_agent:NativePi")
             self.assertEqual(plain.agent.import_path, "harbor_agent:ChungusPi")
-            for trial in (pi, plain, decided):
+            for trial in (pi, plain, configured):
                 self.assertEqual(trial.agent.model_name, "acme/big")
                 self.assertEqual(trial.agent.model_api_key_name, "ACME_KEY")
                 self.assertEqual(trial.agent.extra_allowed_hosts, ["api.acme.test", "api.ranker.test"])
@@ -266,10 +263,8 @@ class TrialConfigTest(unittest.TestCase):
                 self.assertEqual((kwargs["version"], kwargs["reasoning_effort"], kwargs["base_commit"], kwargs["instruction_sha256"]),
                                  ("1.2.3", "high", "1" * 40, "c" * 64))
                 self.assertNotIn("max_turns", kwargs)
-            self.assertEqual((plain.agent.kwargs["mode"], plain.agent.kwargs["settings_file"], plain.agent.kwargs["decision_key_env"]),
-                             ("pi-task-driven", None, None))
-            self.assertEqual(Path(decided.agent.kwargs["settings_file"]), root / "settings/pi-task-driven_entry.json")
-            self.assertEqual(decided.agent.kwargs["decision_key_env"], "RANKER_KEY")
+            self.assertEqual((plain.agent.kwargs["mode"], plain.agent.kwargs["settings_file"]), ("chungus-gorilla", None))
+            self.assertEqual(Path(configured.agent.kwargs["settings_file"]), root / "settings/chungus-gorilla_entry.json")
             self.assertNotIn("mode", pi.agent.kwargs)
 
     def test_standalone_pi_gets_the_task_s_answer_file_and_chungus_does_not(self):
@@ -334,13 +329,13 @@ class PrepareTest(unittest.TestCase):
         (root / "cohort.json").write_text(json.dumps(cohort))
         (root / "inventory.json").write_text(json.dumps(INVENTORY))
         (root / "variants").mkdir()
-        (root / "variants/entry.json").write_text(json.dumps({"research": {
-            "decision": {"mode": "native-classifier", "model": {"provider": "ranker", "id": "small"}}}}))
+        (root / "variants/entry.json").write_text(json.dumps({"maxRounds": 3}))
         user = root / "bench.json"
         user.write_text(json.dumps({"release": "release", "releaseInventory": "inventory.json", "cohort": "cohort.json",
                                     "attempts": 2, "parallel": 3, "setupHosts": ["registry.example.test"],
                                     "prices": {"ranker/small": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0}},
-                                    "setups": [{"id": "pi", "agent": "pi"}, {"mode": "pi-standard"}, {"settingsFolder": "variants", "modes": ["pi-task-driven"]}],
+                                    "setups": [{"id": "pi", "agent": "pi"}, {"mode": "pi-standard"},
+                                               {"mode": "chungus-gorilla", "settings": "variants/entry.json"}],
                                     **(settings or {})}))
         inventory = {row["id"]: {"baseCommit": "e" * 40} for row in cohort["tasks"]}
         derived = []
@@ -351,13 +346,13 @@ class PrepareTest(unittest.TestCase):
             return SimpleNamespace(name="fixture/" + row["id"], config=SimpleNamespace(agent=SimpleNamespace(timeout_sec=3000.0))), "sum"
 
         options = {"model": "acme/big", "thinking": "high", "allowed_hosts": ["api.acme.test", "api.ranker.test"],
-                   "key_env": "ACME_KEY", "decision_key_env": "RANKER_KEY", **selection}
+                   "key_env": "ACME_KEY", **selection}
         with mock.patch("swe_rebench.validate_source", return_value=inventory) as validate, \
              mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"), \
              mock.patch("harbor_benchmark.package_versions", return_value={"pi": "1.2.3", "bun": "4.5.6"}), \
              mock.patch("harbor_benchmark.harbor_version", return_value="9.9.9"), \
              mock.patch("swe_rebench.derived_package", side_effect=derive), \
-             mock.patch.dict(os.environ, {"ACME_KEY": SECRET, "RANKER_KEY": SECRET}):
+             mock.patch.dict(os.environ, {"ACME_KEY": SECRET}):
             plan = prepare(root / "run", settings=user, **options)
         return plan, derived, validate
 
@@ -366,8 +361,7 @@ class PrepareTest(unittest.TestCase):
             root = Path(directory).resolve()
             plan, derived, validate = self.prepare_fixture(root)
             output = root / "run"
-            self.assertEqual((plan["model"], plan["thinking"], plan["keyEnv"], plan["decisionKeyEnv"]),
-                             ("acme/big", "high", "ACME_KEY", "RANKER_KEY"))
+            self.assertEqual((plan["model"], plan["thinking"], plan["keyEnv"]), ("acme/big", "high", "ACME_KEY"))
             self.assertEqual(plan["allowedHosts"], ["api.acme.test", "api.ranker.test"])
             self.assertEqual((plan["piVersion"], plan["bunVersion"], plan["harborVersion"]), ("1.2.3", "4.5.6", "9.9.9"))
             self.assertEqual((plan["attempts"], plan["parallel"], plan["taskTimeLimits"], plan["tasksFilter"]), (2, 3, False, None))
@@ -382,8 +376,7 @@ class PrepareTest(unittest.TestCase):
                              "the source is recorded once, under source")
             self.assertEqual(plan["settings"]["sha256"], hashlib.sha256((root / "bench.json").read_bytes()).hexdigest())
             self.assertEqual(validate.call_args.args[1:], (cohort_of(root), root / "inventory.json"))
-            self.assertEqual([s["id"] for s in plan["setups"]], ["pi", "pi-standard", "pi-task-driven_entry"])
-            self.assertEqual(plan["decisionModels"], ["ranker/small"])
+            self.assertEqual([s["id"] for s in plan["setups"]], ["pi", "pi-standard", "chungus-gorilla_entry"])
             frozen = plan["setups"][2]
             self.assertEqual((output / frozen["settingsFile"]).read_bytes(), (root / "variants/entry.json").read_bytes())
             self.assertEqual(frozen["command"][:3], ["node", "dist/src/cli.js", "run"])
@@ -446,7 +439,7 @@ class PrepareTest(unittest.TestCase):
     def test_the_selection_is_checked_before_anything_is_written(self):
         for selection, message in (({"model": "big"}, "provider/id"), ({"thinking": ""}, "thinking"),
                                    ({"allowed_hosts": []}, "host"), ({"allowed_hosts": ["https://x"]}, "host"),
-                                   ({"key_env": "not a name"}, "variable"), ({"decision_key_env": None}, "decision model")):
+                                   ({"key_env": "not a name"}, "variable"), ({"key_env": None}, "--key-env")):
             with self.subTest(selection=selection), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
                 with self.assertRaisesRegex(ValueError, message):
@@ -504,31 +497,31 @@ class ReportTest(unittest.TestCase):
     def test_summary_counts_every_outcome_and_compares_setups(self):
         def row(task, setup, outcome, cost=0.01, agent_sec=10, over=False, sources=("catalog",)):
             return {"task": task, "setup": setup, "attempt": 1, "outcome": outcome, "error": "E" if outcome == "harness failure" else None,
-                    "agentSec": agent_sec, "overDeclaredLimit": over, "decisions": None,
+                    "agentSec": agent_sec, "overDeclaredLimit": over,
                     "usage": {"costUsd": cost, "costComplete": cost is not None, "costSources": list(sources), "unpricedCalls": 0,
-                              "inputTokens": 100, "outputTokens": 10, "cacheReadTokens": 0, "decisionCalls": 0, "decisionCostUsd": 0.0}}
+                              "inputTokens": 100, "outputTokens": 10, "cacheReadTokens": 0}}
         with tempfile.TemporaryDirectory() as directory:
             plan = plan_fixture(Path(directory))
         rows = [row("a", "pi", "solved"), row("b", "pi", "model failure"),
-                row("a", "pi-task-driven", "solved", 0.02), row("b", "pi-task-driven", "harness failure", None, 400, True, ("unpriced",)),
-                row("c", "pi-task-driven", "provider failure"),
-                row("a", "pi-task-driven_entry", "model failure", 0.04), row("b", "pi-task-driven_entry", "solved", 0.04)]
+                row("a", "chungus-gorilla", "solved", 0.02), row("b", "chungus-gorilla", "harness failure", None, 400, True, ("unpriced",)),
+                row("c", "chungus-gorilla", "provider failure"),
+                row("a", "chungus-gorilla_entry", "model failure", 0.04), row("b", "chungus-gorilla_entry", "solved", 0.04)]
         summary = summarize(plan, rows)
         setups = summary["setups"]
-        self.assertEqual({k: setups["pi-task-driven"][k] for k in ("trials", "solved", "modelFailures", "harnessFailures", "providerFailures")},
+        self.assertEqual({k: setups["chungus-gorilla"][k] for k in ("trials", "solved", "modelFailures", "harnessFailures", "providerFailures")},
                          {"trials": 3, "solved": 1, "modelFailures": 0, "harnessFailures": 1, "providerFailures": 1})
-        self.assertEqual(setups["pi-task-driven"]["harnessFailureTypes"], {"E": 1})
-        self.assertAlmostEqual(setups["pi-task-driven"]["solveRate"], 1 / 3, msg="provider failures are in the denominator")
-        self.assertEqual((setups["pi-task-driven"]["overDeclaredLimit"], setups["pi-task-driven"]["maxAgentSec"]), (1, 400))
-        self.assertEqual((setups["pi-task-driven"]["costCompleteTrials"], setups["pi-task-driven"]["costSources"]), (2, ["catalog", "unpriced"]))
+        self.assertEqual(setups["chungus-gorilla"]["harnessFailureTypes"], {"E": 1})
+        self.assertAlmostEqual(setups["chungus-gorilla"]["solveRate"], 1 / 3, msg="provider failures are in the denominator")
+        self.assertEqual((setups["chungus-gorilla"]["overDeclaredLimit"], setups["chungus-gorilla"]["maxAgentSec"]), (1, 400))
+        self.assertEqual((setups["chungus-gorilla"]["costCompleteTrials"], setups["chungus-gorilla"]["costSources"]), (2, ["catalog", "unpriced"]))
         self.assertAlmostEqual(setups["pi"]["solveRate"], 0.5)
         comparisons = {(c["setup"], c["baseline"]): c for c in summary["comparisons"]}
-        self.assertEqual(set(comparisons), {("pi-task-driven", "pi"), ("pi-task-driven_entry", "pi"),
-                                            ("pi-task-driven_entry", "pi-task-driven")})
-        self.assertEqual(comparisons[("pi-task-driven_entry", "pi-task-driven")]["kind"], "same mode without settings")
-        self.assertEqual(comparisons[("pi-task-driven_entry", "pi")]["pairedTrials"], 2)
-        self.assertAlmostEqual(comparisons[("pi-task-driven_entry", "pi")]["costRatio"], 4.0)
-        self.assertEqual(comparisons[("pi-task-driven", "pi")]["costPairs"], 1, "only trials with a complete cost compare cost")
+        self.assertEqual(set(comparisons), {("chungus-gorilla", "pi"), ("chungus-gorilla_entry", "pi"),
+                                            ("chungus-gorilla_entry", "chungus-gorilla")})
+        self.assertEqual(comparisons[("chungus-gorilla_entry", "chungus-gorilla")]["kind"], "same mode without settings")
+        self.assertEqual(comparisons[("chungus-gorilla_entry", "pi")]["pairedTrials"], 2)
+        self.assertAlmostEqual(comparisons[("chungus-gorilla_entry", "pi")]["costRatio"], 4.0)
+        self.assertEqual(comparisons[("chungus-gorilla", "pi")]["costPairs"], 1, "only trials with a complete cost compare cost")
 
 
 class ControlsAndResumeTest(unittest.TestCase):
@@ -654,10 +647,10 @@ class ControlsAndResumeTest(unittest.TestCase):
             plan = plan_fixture(root)
             write_plan(root, plan)
             write_control_fixture(root, plan)
-            for environ, missing in (({}, "ACME_KEY"), ({"ACME_KEY": "a"}, "RANKER_KEY")):
-                with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, f"{missing} is required.*no model calls"):
+            for environ in ({}, {"ACME_KEY": " "}):
+                with self.subTest(environ=environ), self.assertRaisesRegex(ValueError, "ACME_KEY is required.*no model calls"):
                     self.live(root, environ)
-            self.live(root, {"ACME_KEY": "a", "RANKER_KEY": "r"}).assert_called_once()
+            self.live(root, {"ACME_KEY": "a"}).assert_called_once()
 
     def test_resume_reschedules_interrupted_and_provider_failed_trials_failed_first(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -667,7 +660,7 @@ class ControlsAndResumeTest(unittest.TestCase):
             write_control_fixture(root, plan)
             items = list(work_items(root, plan, ["task-0"]))
             self.assertEqual(len(items), 6)
-            self.assertEqual((items[3][1]["id"], items[3][2]), ("pi-task-driven", 2))
+            self.assertEqual((items[3][1]["id"], items[3][2]), ("chungus-gorilla", 2))
             finished, partial, cancelled, provider = [trial_config(root, plan, *item) for item in (*items[:3], items[3])]
             dirs = [config.trials_dir / config.trial_name for config in (finished, partial, cancelled, provider)]
             for path in dirs:
@@ -691,7 +684,7 @@ class ControlsAndResumeTest(unittest.TestCase):
                 self.assertEqual(harbor_benchmark.resume_plan(root), {"version": "fixture", "parallel": 4, "remaining": 5,
                                                                       **FROZEN_SELECTION})
                 self.assertTrue(dirs[1].is_dir(), "preflight does not change trial records")
-                with mock.patch.dict(os.environ, {"ACME_KEY": "a", "RANKER_KEY": "r"}), mock.patch("harbor_benchmark.require_docker"), \
+                with mock.patch.dict(os.environ, {"ACME_KEY": "a"}), mock.patch("harbor_benchmark.require_docker"), \
                      mock.patch("harbor_benchmark.require_trial_networks"), mock.patch("harbor_benchmark.cleanup_trial_projects"), \
                      mock.patch("harbor_benchmark.collect"), mock.patch("harbor_benchmark.write_report"), \
                      mock.patch("sys.stdout", new_callable=io.StringIO), \
@@ -713,7 +706,7 @@ class ControlsAndResumeTest(unittest.TestCase):
         """run_live with fake_harbor in place of Harbor's trials. Returns the trials started and live's error, if any."""
         started, error = [], None
         with mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"), \
-             mock.patch.dict(os.environ, {"ACME_KEY": "a", "RANKER_KEY": "r"}), mock.patch("harbor_benchmark.require_docker"), \
+             mock.patch.dict(os.environ, {"ACME_KEY": "a"}), mock.patch("harbor_benchmark.require_docker"), \
              mock.patch("harbor_benchmark.require_trial_networks"), mock.patch("harbor_benchmark.cleanup_trial_projects"), \
              mock.patch("sys.stdout", new_callable=io.StringIO), \
              mock.patch("harbor_benchmark.Trial.create", new=fake_harbor(root, plan, receipt_for, started)):
@@ -733,7 +726,7 @@ class ControlsAndResumeTest(unittest.TestCase):
             items = list(work_items(root, plan, ["task-0"]))
             failed = items[1:4]
             self.assertEqual([(item[1]["id"], item[2]) for item in failed],
-                             [("pi-task-driven", 1), ("pi-task-driven_entry", 1), ("pi-task-driven", 2)])
+                             [("chungus-gorilla", 1), ("chungus-gorilla_entry", 1), ("chungus-gorilla", 2)])
             provider = {**graded(0), "agent_result": {"metadata": {"chungus": {"state": "provider_error"}}}}
             for task, setup, attempt in failed:
                 saved_trial(trial_config(root, plan, task, setup, attempt),
@@ -748,9 +741,9 @@ class ControlsAndResumeTest(unittest.TestCase):
                 self.assertTrue((config.trials_dir / config.trial_name / "result.json").is_file(),
                                 "a trial that never started keeps its receipt")
             summary = json.loads((root / "summary.json").read_text())["setups"]
-            self.assertEqual({key: summary["pi-task-driven"][key] for key in ("trials", "providerFailures", "rerunAttempts")},
+            self.assertEqual({key: summary["chungus-gorilla"][key] for key in ("trials", "providerFailures", "rerunAttempts")},
                              {"trials": 2, "providerFailures": 2, "rerunAttempts": {"provider failure": 1}})
-            self.assertEqual({key: summary["pi-task-driven_entry"][key] for key in ("trials", "providerFailures", "rerunAttempts")},
+            self.assertEqual({key: summary["chungus-gorilla_entry"][key] for key in ("trials", "providerFailures", "rerunAttempts")},
                              {"trials": 1, "providerFailures": 1, "rerunAttempts": {}})
 
             started, error = self.live_with_fake_harbor(root, plan, lambda _item: graded(1), 1)
@@ -771,10 +764,10 @@ class ControlsAndResumeTest(unittest.TestCase):
             done(*configs[0])
             return after_done(configs)
 
-        failed = {"task": "task-0", "setup": "pi-task-driven", "attempt": 1, "outcome": "provider failure", "error": None,
+        failed = {"task": "task-0", "setup": "chungus-gorilla", "attempt": 1, "outcome": "provider failure", "error": None,
                   "chungusState": "provider_error", "reward": 0, "agentSec": 30}
         with mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"), \
-             mock.patch.dict(os.environ, {"ACME_KEY": "a", "RANKER_KEY": "r"}), mock.patch("harbor_benchmark.require_docker"), \
+             mock.patch.dict(os.environ, {"ACME_KEY": "a"}), mock.patch("harbor_benchmark.require_docker"), \
              mock.patch("harbor_benchmark.require_trial_networks"), mock.patch("harbor_benchmark.cleanup_trial_projects"), \
              mock.patch("harbor_benchmark.collect"), mock.patch("harbor_benchmark.write_report") as report, \
              mock.patch("harbor_benchmark.trial_row", return_value=failed), mock.patch("sys.stdout", new_callable=io.StringIO), \
@@ -798,7 +791,7 @@ class ControlsAndResumeTest(unittest.TestCase):
             def could_not_run(_configs):
                 raise TrialsNotRun("1 trial(s) could not run; see the lines above. Settled trials are kept.")
             message, report, _ = self.live_with_a_provider_failure(root, could_not_run)
-            self.assertRegex(message, "^task-0 pi-task-driven attempt 1 failed on the model provider.*Resume.*"
+            self.assertRegex(message, "^task-0 chungus-gorilla attempt 1 failed on the model provider.*Resume.*"
                                       r" 1 trial\(s\) could not run")
             self.assertEqual(report.call_count, 2)
 
@@ -812,7 +805,7 @@ class ControlsAndResumeTest(unittest.TestCase):
             with mock.patch("harbor_benchmark.implementation_identity", return_value="frozen"), \
                  mock.patch("harbor_benchmark.require_docker"), mock.patch("harbor_benchmark.run_trials") as trials:
                 settings.write_text('{"modified": true}')
-                with self.assertRaisesRegex(ValueError, "Frozen setup settings changed: pi-task-driven_entry"):
+                with self.assertRaisesRegex(ValueError, "Frozen setup settings changed: chungus-gorilla_entry"):
                     harbor_benchmark.resume_plan(root)
                 settings.write_text("{}")
                 self.assertEqual(harbor_benchmark.resume_plan(root)["remaining"], 6)
@@ -956,8 +949,7 @@ class CommandLineTest(unittest.TestCase):
             (root / "cohort.json").write_text(json.dumps({"schemaVersion": 1, "dataset": "d", "revision": "r",
                                                           "sourceTreeSha256": "0" * 64, "networkMode": "no-network",
                                                           "tasks": [{"id": "a"}, {"id": "b"}]}))
-            (root / "s.json").write_text(json.dumps({"research": {
-                "decision": {"mode": "chat-json", "model": {"provider": "ranker", "id": "small"}}}}))
+            (root / "s.json").write_text(json.dumps({"maxRounds": 3}))
             settings = root / "bench.json"
             settings.write_text(json.dumps({"cohort": "cohort.json", "attempts": 1, "tasks": ["b"], "release": "release",
                                             "runs": "runs", "cutoffs": {"acme/big": "2026-05-18"},
@@ -969,9 +961,8 @@ class CommandLineTest(unittest.TestCase):
             self.assertFalse((root / "runs").exists(), "setups writes nothing")
         self.assertEqual(described["benchmark"], "swe-rebench")
         self.assertEqual([s["id"] for s in described["setups"]], ["pi", "chungus-gorilla_s"])
-        self.assertEqual([(s["decisionModel"], s["decisionMode"]) for s in described["setups"]],
-                         [(None, None), ("ranker/small", "chat-json")])
-        self.assertEqual((described["decisionModels"], described["tasks"], described["trials"]), (["ranker/small"], 1, 2))
+        self.assertEqual([(s["agent"], s["mode"]) for s in described["setups"]], [("pi", None), ("chungus", "chungus-gorilla")])
+        self.assertEqual((described["tasks"], described["trials"]), (1, 2))
         # What the Pi commands read: where runs go and the release. The review phase reads the cutoffs itself.
         self.assertEqual((described["settings"], described["release"], described["runs"]),
                          (str(settings), str(root / "release"), str(root / "runs")))

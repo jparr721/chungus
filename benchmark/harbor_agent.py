@@ -4,11 +4,10 @@ Both agents receive the same provider, model and thinking level, and refuse a ta
 differs from the frozen plan before running. Neither has a model, task, version or provider built in: Harbor
 passes the plan's values as agent options, and the Pi and Bun versions come from Chungus's package.json.
 Provider keys reach only the agent's run step, as environment variables, never a command line or file: Harbor
-resolves the selected model's key (`model_api_key_name`), and Chungus also gets the decision model's key by name.
+resolves the selected model's key (`model_api_key_name`).
 """
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shlex
@@ -167,10 +166,9 @@ class ChungusPi(TaskChecks, Pi):
     # Chungus's separate role sessions. Only claim supported capabilities.
     capabilities = AgentCapabilities(reasoning_effort=True, base_url=True)
 
-    def __init__(self, *args, package_root, mode, settings_file=None, decision_key_env=None, **kwargs):
+    def __init__(self, *args, package_root, mode, settings_file=None, **kwargs):
         super().__init__(*args, **self._take_checks(kwargs))
         self.package_root = Path(package_root).resolve()
-        self.decision_key_env = decision_key_env
         self.versions = package_versions(self.package_root)
         self.mode = mode
         self.settings_text = None if settings_file is None else Path(settings_file).read_text()
@@ -219,18 +217,9 @@ class ChungusPi(TaskChecks, Pi):
         return (f"runs=$(find {shlex.quote(output)} -mindepth 1 -maxdepth 1 -type d 2>/dev/null); "
                 f"[ -n \"$runs\" ] && [ \"$(printf '%s\\n' \"$runs\" | wc -l)\" -eq 1 ] || exit 0; run=$runs; {copies}")
 
-    def _run_env(self):
-        # The same key resolution Harbor's Pi uses, plus the decision model's key under its own name.
-        env = dict(self.model_connection.env)
-        if self.decision_key_env is not None:
-            key = os.environ.get(self.decision_key_env, "").strip()
-            if not key:
-                raise ValueError(f"{self.decision_key_env} is required for this setup's decision model")
-            env[self.decision_key_env] = key
-        return env
-
     async def run(self, instruction, environment, context):
-        env = self._run_env()
+        # The same key resolution Harbor's Pi uses.
+        env = dict(self.model_connection.env)
         repo = await self._checked_repository(instruction, environment)
         try:
             task_text = (await self.exec_as_agent(environment, command=f"cat {shlex.quote(f'{repo}/.chungus.json')}")).stdout

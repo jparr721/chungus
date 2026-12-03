@@ -41,5 +41,4 @@ test("without a settings file Chungus may edit any file, protects nothing and ru
   assert.equal(summary.verification, "unverified");
   const resolved = JSON.parse(await readFile(join(result.directory, "config.resolved.json"), "utf8"));
   assert.deepEqual(resolved.config.repo, { allowedPaths: ["*"], protectedPaths: [], checks: [], instructions: [] });
-  assert.equal(resolved.config.research, undefined, "no context management, decision model or map");
 });
